@@ -79,7 +79,7 @@ aegis scan <path>
 | Command | Behavior in M0 |
 |---|---|
 | `aegis version` | Prints the CLI version. |
-| `aegis config check` | Loads and validates the JSON configuration and reports the result. With no `--config`, a missing `aegis.json` falls back to built-in defaults; with `--config <PATH>`, a missing file is an error even if it is named `aegis.json`. |
+| `aegis config check` | Loads and validates the JSON configuration and reports the result. With no `--config`, a missing `aegis.json` falls back to built-in defaults; with `--config <PATH>`, a missing file is an error even if it is named `aegis.json`. It also initializes logging, so a configured log sink must be usable. |
 | `aegis scan <path>` | Placeholder only. It reports that scanning is not implemented and exits with code 3; it does not inspect the path. |
 
 Exit codes:

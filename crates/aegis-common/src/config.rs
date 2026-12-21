@@ -138,7 +138,8 @@ impl Config {
     /// attribute on [`Config`]), and unknown fields are rejected.
     ///
     /// Only regular files are read, and at most [`MAX_CONFIG_BYTES`] of them,
-    /// so a pipe or console device cannot block or exhaust memory.
+    /// so reading cannot exhaust memory. (Opening a special file such as a
+    /// FIFO can still block; pass regular configuration files.)
     ///
     /// # Errors
     /// Returns [`ConfigError`] if the file cannot be read (including when it
@@ -253,6 +254,9 @@ impl Config {
     /// The returned path is still a prefix, not the exact final file: the
     /// logging layer appends the UTC date to it (e.g.
     /// `aegis.log.2026-12-21`).
+    ///
+    /// Callers should validate the configuration first: [`Config::validate`]
+    /// rejects relative log files that would escape [`Config::data_dir`].
     #[must_use]
     pub fn log_file_path(&self) -> Option<PathBuf> {
         let log_file = self.log_file.as_ref()?;
@@ -487,6 +491,19 @@ mod tests {
                 path: error_path, ..
             }) => assert_eq!(error_path, dir.path()),
             other => panic!("expected ConfigError::Read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_non_regular_file_is_a_read_error() {
+        #[cfg(windows)]
+        let path = PathBuf::from("NUL");
+        #[cfg(not(windows))]
+        let path = PathBuf::from("/dev/null");
+
+        match Config::load(&path) {
+            Err(ConfigError::Read { .. }) => {}
+            other => panic!("expected ConfigError::Read for a device, got {other:?}"),
         }
     }
 

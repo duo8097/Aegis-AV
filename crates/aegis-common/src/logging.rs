@@ -49,9 +49,10 @@ pub struct LoggingGuard {
 pub fn init(level: LogLevel, file: Option<&Path>) -> Result<LoggingGuard, AegisError> {
     let filter = LevelFilter::from_level(level.as_tracing());
 
-    let console = fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let console = fmt::layer().with_writer(std::io::stderr).with_ansi(
+        std::io::stderr().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+    );
 
     let (file_layer, guard) = match file {
         Some(path) => {
@@ -122,15 +123,16 @@ mod tests {
             .expect("read log directory")
             .map(|entry| entry.expect("read dir entry").path())
             .collect();
-        assert_eq!(
-            entries.len(),
-            1,
-            "the daily appender should have created exactly one file, got {entries:?}"
-        );
-        let contents = std::fs::read_to_string(&entries[0]).expect("read rotated log file");
+        // The daily appender names files `<prefix>.<YYYY-MM-DD>`; do not assume
+        // a single file, a run crossing UTC midnight may have created two.
+        let found = entries.iter().any(|entry| {
+            std::fs::read_to_string(entry)
+                .expect("read rotated log file")
+                .contains("record written to the rolling log file")
+        });
         assert!(
-            contents.contains("record written to the rolling log file"),
-            "log file should contain the emitted record, got {contents:?}"
+            found,
+            "a rotated log file should contain the emitted record, got {entries:?}"
         );
     }
 }
