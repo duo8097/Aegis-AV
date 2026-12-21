@@ -1,0 +1,17 @@
+[package]
+name = "aegis-service"
+description = "Background Windows service for Aegis AV (stub, implemented in M3)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "aegis-service"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
