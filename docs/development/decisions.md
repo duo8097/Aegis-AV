@@ -102,11 +102,31 @@ missing or broken configuration. `run` is a pure dispatcher that takes the
 already-loaded `Config`, which also keeps it testable without touching the global
 tracing subscriber.
 
+## ADR-011: MIT license, no libclamav and no bundled ClamAV databases
+
+Decision (project owner, 2026-12-22): Aegis AV keeps its MIT license. It must not
+link `libclamav` and must not bundle ClamAV signature databases.
+
+Why: ClamAV is GPL-2.0. Linking it, or redistributing its databases, would impose
+GPL obligations on the distributed work and conflict with an MIT release. MIT
+keeps the project permissive and lets users combine Aegis with other tools
+themselves.
+
+Consequences:
+
+- Detection sources are Aegis-native signatures, YARA rules and our own
+  heuristics. No `clamav`/`libclamav` dependency may be added, and no ClamAV
+  `.cvd`/`.cld` files may be vendored into the repository or installers.
+- Any future ClamAV interoperability (for example reading a database the user
+  installed themselves) needs a separate legal review; it must not link GPL code
+  or redistribute GPL data.
+- Signature provenance and license tracking (PLAN.md section 5) is mandatory for
+  every imported signature set.
+
 ## Open questions (need owner approval)
 
-- License: the repository already contains an MIT `LICENSE`. Reusing ClamAV's
-  signature database may impose GPL obligations; see the M0 report for the
-  options. No license change was made.
 - When to raise the MSRV (and drop the `time` 0.3.45 pin).
+- YARA library choice for M1 (YARA-X 1.5 keeps MSRV 1.85, current YARA-X needs
+  1.95; see the M1 design proposal).
 - Signature database format and update trust model (M1/M5).
 - IPC authentication mechanism for the service (M3/M5).
