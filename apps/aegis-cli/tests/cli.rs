@@ -42,11 +42,14 @@ const EICAR: &str = concat!(
 /// Build a signature database in `dir` from `records` and return its path.
 fn write_database(dir: &Path, records: Vec<SignatureRecord>) -> PathBuf {
     let path = dir.join("signatures.db");
+    let manifest = aegis_detection::bootstrap::sidecar_manifest_path(&path);
     let mut builder = SignatureDatabaseBuilder::new("test-1", "tests");
     for record in records {
         builder.insert(record).expect("insert signature");
     }
-    builder.build(&path).expect("build signature database");
+    builder
+        .build_with_manifest(&path, &manifest)
+        .expect("build signature database");
     path
 }
 

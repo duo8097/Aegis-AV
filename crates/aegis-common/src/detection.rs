@@ -147,9 +147,16 @@ impl Severity {
 }
 
 /// How certain a detector is about a detection, in percent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Confidence(u8);
+
+impl<'de> Deserialize<'de> for Confidence {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u8::deserialize(deserializer)?;
+        Ok(Self::new(value))
+    }
+}
 
 impl Confidence {
     /// Highest allowed value.
@@ -281,6 +288,12 @@ mod tests {
     fn confidence_is_clamped() {
         assert_eq!(Confidence::new(42).get(), 42);
         assert_eq!(Confidence::new(255).get(), Confidence::MAX);
+    }
+
+    #[test]
+    fn confidence_deserialization_is_clamped() {
+        let parsed: Confidence = serde_json::from_str("255").expect("deserialize confidence");
+        assert_eq!(parsed.get(), Confidence::MAX);
     }
 
     #[test]

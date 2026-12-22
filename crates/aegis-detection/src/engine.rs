@@ -37,6 +37,14 @@ pub trait Detector: Send + Sync {
     /// Stable detector name used in reports.
     fn name(&self) -> &'static str;
 
+    /// Whether the detector needs the file contents.
+    ///
+    /// Detectors that only need the digest (hash lookups) return `false` so
+    /// they still run when a file is too large to materialize in memory.
+    fn requires_data(&self) -> bool {
+        true
+    }
+
     /// Run the detector on one file.
     ///
     /// # Errors
@@ -78,28 +86,83 @@ impl DetectionEngine {
 
     /// Run all detectors on one file.
     ///
-    /// Infallible by design: a failing detector must never abort the others,
-    /// and an unanalyzed file must never be reported as clean.
+    /// Infallible by design: a failing or panicking detector must never abort
+    /// the others, and an unanalyzed file must never be reported as clean.
     #[must_use]
     pub fn scan(&self, input: &ScanInput<'_>) -> EngineOutcome {
+        self.run_detectors(input, false)
+    }
+
+    /// Run only detectors that do not need the file contents.
+    ///
+    /// Used when a file exceeds `max_analysis_size`: digest-based detectors
+    /// still run, content detectors are skipped, and the outcome is always at
+    /// least `Partial` (a file whose contents were not analyzed is never
+    /// `Complete`).
+    #[must_use]
+    pub fn scan_digest(&self, path: &Path, sha256: Sha256Digest) -> EngineOutcome {
+        let input = ScanInput {
+            path,
+            data: &[],
+            sha256,
+        };
+        let mut outcome = self.run_detectors(&input, true);
+        outcome.status = ScanStatus::Partial;
+        if !outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("max_analysis_size"))
+        {
+            outcome
+                .errors
+                .push("file exceeds max_analysis_size: content detectors skipped".to_owned());
+        }
+        outcome.verdict = verdict_for(&outcome.detections, outcome.status);
+        outcome
+    }
+
+    /// Run detectors, isolating failures and panics.
+    ///
+    /// When `digest_only` is set, detectors that require the file contents are
+    /// skipped and marked as such.
+    fn run_detectors(&self, input: &ScanInput<'_>, digest_only: bool) -> EngineOutcome {
         let mut detections = Vec::new();
         let mut errors = Vec::new();
         let mut status = ScanStatus::Complete;
+        let mut ran = 0usize;
 
         for detector in &self.detectors {
-            match detector.detect(input) {
-                Ok(found) => detections.extend(found),
-                Err(error) => {
+            if digest_only && detector.requires_data() {
+                status = ScanStatus::Partial;
+                errors.push(format!(
+                    "{}: skipped, file exceeds max_analysis_size",
+                    detector.name()
+                ));
+                continue;
+            }
+
+            ran += 1;
+            // A detector is untrusted code from the engine's point of view: a
+            // panic must not discard the detections of the others.
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detector.detect(input)));
+            match result {
+                Ok(Ok(found)) => detections.extend(found),
+                Ok(Err(error)) => {
                     status = ScanStatus::Partial;
                     errors.push(format!("{}: {error}", detector.name()));
+                }
+                Err(_) => {
+                    status = ScanStatus::Partial;
+                    errors.push(format!("{}: detector panicked", detector.name()));
                 }
             }
         }
 
         // An engine that analyzed nothing must not claim Complete.
-        if self.detectors.is_empty() {
+        if ran == 0 {
             status = ScanStatus::Partial;
-            errors.push("no detectors registered".to_owned());
+            errors.push("no detectors ran".to_owned());
         }
 
         let verdict = verdict_for(&detections, status);
@@ -165,6 +228,8 @@ mod tests {
         name: &'static str,
         detections: Vec<Detection>,
         failure: Option<String>,
+        panics: bool,
+        requires_data: bool,
     }
 
     impl MockDetector {
@@ -173,14 +238,29 @@ mod tests {
                 name,
                 detections,
                 failure: None,
+                panics: false,
+                requires_data: true,
+            }
+        }
+
+        fn digest_only(name: &'static str, detections: Vec<Detection>) -> Self {
+            Self {
+                requires_data: false,
+                ..Self::returning(name, detections)
             }
         }
 
         fn failing(name: &'static str, message: &str) -> Self {
             Self {
-                name,
-                detections: Vec::new(),
                 failure: Some(message.to_owned()),
+                ..Self::returning(name, Vec::new())
+            }
+        }
+
+        fn panicking(name: &'static str) -> Self {
+            Self {
+                panics: true,
+                ..Self::returning(name, Vec::new())
             }
         }
     }
@@ -190,7 +270,14 @@ mod tests {
             self.name
         }
 
+        fn requires_data(&self) -> bool {
+            self.requires_data
+        }
+
         fn detect(&self, _input: &ScanInput<'_>) -> Result<Vec<Detection>, DetectionError> {
+            if self.panics {
+                panic!("mock detector panic");
+            }
             match &self.failure {
                 Some(message) => Err(DetectionError::Detector(message.clone())),
                 None => Ok(self.detections.clone()),
@@ -286,6 +373,48 @@ mod tests {
         assert_eq!(outcome.status, ScanStatus::Partial);
         assert_eq!(outcome.verdict, Verdict::Unknown);
         assert_eq!(outcome.errors.len(), 1);
+    }
+
+    #[test]
+    fn digest_only_scan_runs_hash_detectors_and_stays_partial() {
+        let hash = detection(DetectionSource::Hash, Severity::High, 90);
+        let outcome = engine(vec![MockDetector::digest_only("hash", vec![hash])])
+            .scan_digest(Path::new("big.bin"), Sha256Digest::from_bytes([0u8; 32]));
+
+        assert_eq!(outcome.status, ScanStatus::Partial);
+        assert_eq!(outcome.verdict, Verdict::Malicious);
+        assert_eq!(outcome.detections.len(), 1);
+    }
+
+    #[test]
+    fn digest_only_scan_skips_content_detectors() {
+        let outcome = engine(vec![MockDetector::returning("yara", Vec::new())])
+            .scan_digest(Path::new("big.bin"), Sha256Digest::from_bytes([0u8; 32]));
+
+        assert_eq!(outcome.status, ScanStatus::Partial);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("max_analysis_size")));
+    }
+
+    #[test]
+    fn panicking_detector_keeps_other_detections() {
+        let hash = detection(DetectionSource::Hash, Severity::High, 90);
+        let outcome = engine(vec![
+            MockDetector::returning("hash", vec![hash]),
+            MockDetector::panicking("boom"),
+        ])
+        .scan(&input());
+
+        assert_eq!(outcome.status, ScanStatus::Partial);
+        assert_eq!(outcome.verdict, Verdict::Malicious);
+        assert_eq!(outcome.detections.len(), 1);
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("panicked")));
     }
 
     #[test]

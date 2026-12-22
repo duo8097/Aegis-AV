@@ -117,7 +117,7 @@ Concurrency is derived, not configured: `workers = clamp(memory_budget /
 (2 * max_analysis_size), 1, available_parallelism)`. The factor 2 accounts for the
 read buffer plus parser/YARA overhead. Validation requires every size limit to
 be positive, `max_analysis_size <= max_file_size` and
-`memory_budget >= max_analysis_size`.
+`memory_budget >= 2 * max_analysis_size`.
 
 Files between `max_analysis_size` and `max_file_size` are hashed and checked
 against hash signatures, but PE/YARA analysis is skipped: the report is `Partial`,
@@ -191,7 +191,8 @@ files are untrusted. Rule compilation and scanning both get fuzz targets.
 
 ## Untrusted input rules
 
-- Open, check regular file, read through `take(max_file_size)`, no mmap.- Stream SHA-256 in 1 MiB chunks; only one bounded buffer is materialized.
+- Open, check regular file, read through `take(max_file_size)`, no mmap.
+- Stream SHA-256 in 1 MiB chunks; only one bounded buffer is materialized.
 - No `unwrap`/`expect`/`panic!`/raw indexing in production code; checked
   arithmetic; no unbounded allocation from attacker-controlled lengths.
 - Per-file isolation in a worker; `catch_unwind` at the boundary is

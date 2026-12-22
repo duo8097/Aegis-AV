@@ -223,7 +223,8 @@ impl Config {
     ///   never written relative to the current working directory.
     /// - `max_file_size`, `max_analysis_size` and `memory_budget` must be
     ///   positive; `max_analysis_size` must not exceed `max_file_size`, and
-    ///   `memory_budget` must be at least `max_analysis_size`.
+    ///   `memory_budget` must be at least twice `max_analysis_size` (one
+    ///   analysis buffer plus parser/YARA overhead per worker).
     /// - when `log_file`, `signature_db` or `yara_rules_dir` is set, it must
     ///   not be empty; the first two must name a file, i.e. not end in a
     ///   directory separator.
@@ -269,9 +270,9 @@ impl Config {
             )));
         }
 
-        if self.memory_budget < self.max_analysis_size {
+        if self.memory_budget < self.max_analysis_size.saturating_mul(2) {
             return Err(ConfigError::Invalid(format!(
-                "memory_budget ({}) must be at least max_analysis_size ({})",
+                "memory_budget ({}) must be at least twice max_analysis_size ({})",
                 self.memory_budget, self.max_analysis_size
             )));
         }
@@ -828,7 +829,7 @@ mod tests {
             },
             Config {
                 max_analysis_size: 50,
-                memory_budget: 49,
+                memory_budget: 99,
                 ..valid_config()
             },
         ];

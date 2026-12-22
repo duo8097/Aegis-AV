@@ -4,9 +4,11 @@
 //! any detector that cannot be initialized aborts the scan instead of quietly
 //! producing a clean verdict.
 
+use std::path::{Path, PathBuf};
+
 use aegis_common::{Confidence, Config, Detection, DetectionSource};
 use aegis_heuristics::pe::{self, PeError};
-use aegis_signatures::{Signature, SignatureStore, SqliteSignatureStore};
+use aegis_signatures::{DatabaseManifest, Signature, SignatureStore, SqliteSignatureStore};
 use thiserror::Error;
 
 use crate::engine::{DetectionEngine, DetectionError, Detector, ScanInput};
@@ -18,6 +20,9 @@ pub enum BootstrapError {
     /// The signature database could not be opened.
     #[error("signature database: {0}")]
     Signature(#[from] aegis_signatures::SignatureError),
+    /// The signature manifest is missing, so the database cannot be trusted.
+    #[error("signature manifest not found at {0}; refusing to trust the database")]
+    ManifestMissing(PathBuf),
     /// YARA rules could not be loaded.
     #[error("YARA: {0}")]
     Yara(#[from] YaraError),
@@ -26,10 +31,19 @@ pub enum BootstrapError {
     Detector(String),
 }
 
+/// Sidecar manifest path for a signature database: `<database>.manifest`.
+#[must_use]
+pub fn sidecar_manifest_path(database: &Path) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push(".manifest");
+    PathBuf::from(path)
+}
+
 /// Build the engine used by `aegis scan`.
 ///
-/// The signature database must exist; a missing or invalid database is an error,
-/// not an empty detector. YARA rules are loaded when `yara_rules_dir` is set.
+/// The signature database and its sidecar manifest (`<database>.manifest`) must
+/// exist; a missing or mismatched pair is an error, not an empty detector. YARA
+/// rules are loaded when `yara_rules_dir` is set.
 ///
 /// # Errors
 /// Returns [`BootstrapError`] if a detector cannot be initialized. Callers must
@@ -37,7 +51,13 @@ pub enum BootstrapError {
 pub fn default_engine(config: &Config) -> Result<DetectionEngine, BootstrapError> {
     let mut engine = DetectionEngine::new();
 
-    let store = SqliteSignatureStore::open(&config.signature_db_path())?;
+    let database_path = config.signature_db_path();
+    let manifest_path = sidecar_manifest_path(&database_path);
+    if !manifest_path.is_file() {
+        return Err(BootstrapError::ManifestMissing(manifest_path));
+    }
+    let manifest = DatabaseManifest::from_file(&manifest_path)?;
+    let store = SqliteSignatureStore::open_verified(&database_path, &manifest)?;
     engine.register(Box::new(HashSignatureDetector::new(store)));
 
     if let Some(rules_dir) = config.yara_rules_path() {
@@ -66,6 +86,10 @@ impl<S: SignatureStore> HashSignatureDetector<S> {
 impl<S: SignatureStore + Send + Sync> Detector for HashSignatureDetector<S> {
     fn name(&self) -> &'static str {
         "hash-signatures"
+    }
+
+    fn requires_data(&self) -> bool {
+        false
     }
 
     fn detect(&self, input: &ScanInput<'_>) -> Result<Vec<Detection>, DetectionError> {
@@ -154,6 +178,19 @@ mod tests {
         }
     }
 
+    /// Build a database and its sidecar manifest for `config`.
+    fn build_database(config: &Config, records: Vec<SignatureRecord>) {
+        let database = config.signature_db_path();
+        let manifest = sidecar_manifest_path(&database);
+        let mut builder = SignatureDatabaseBuilder::new("test-1", "tests");
+        for record in records {
+            builder.insert(record).expect("insert signature");
+        }
+        builder
+            .build_with_manifest(&database, &manifest)
+            .expect("build signature database");
+    }
+
     fn eicar_input() -> (ScanInput<'static>, Sha256Digest) {
         let sha256 = digest_of(EICAR.as_bytes());
         (
@@ -172,6 +209,23 @@ mod tests {
         let config = config_in(dir.path());
         assert!(matches!(
             default_engine(&config),
+            Err(BootstrapError::ManifestMissing(_))
+        ));
+    }
+
+    #[test]
+    fn tampered_database_is_rejected() {
+        let dir = tempdir().expect("temp dir");
+        let config = config_in(dir.path());
+        build_database(&config, Vec::new());
+
+        let database = config.signature_db_path();
+        let mut bytes = std::fs::read(&database).expect("read database");
+        bytes.push(0);
+        std::fs::write(&database, bytes).expect("write tampered database");
+
+        assert!(matches!(
+            default_engine(&config),
             Err(BootstrapError::Signature(_))
         ));
     }
@@ -182,9 +236,9 @@ mod tests {
         let config = config_in(dir.path());
         let (input, sha256) = eicar_input();
 
-        let mut builder = SignatureDatabaseBuilder::new("test-1", "tests");
-        builder
-            .insert(SignatureRecord {
+        build_database(
+            &config,
+            vec![SignatureRecord {
                 sha256,
                 name: "EICAR-Test-File".to_owned(),
                 severity: Severity::High,
@@ -192,11 +246,8 @@ mod tests {
                 source: "tests".to_owned(),
                 first_seen: None,
                 last_verified: None,
-            })
-            .expect("insert signature");
-        builder
-            .build(&config.signature_db_path())
-            .expect("build signature database");
+            }],
+        );
 
         let engine = default_engine(&config).expect("engine builds");
         let outcome = engine.scan(&input);
@@ -231,9 +282,7 @@ mod tests {
             ..config_in(dir.path())
         };
         // An empty signature database is still a valid database.
-        SignatureDatabaseBuilder::new("test-1", "tests")
-            .build(&config.signature_db_path())
-            .expect("build empty signature database");
+        build_database(&config, Vec::new());
 
         let (input, _) = eicar_input();
         let engine = default_engine(&config).expect("engine builds");
@@ -249,9 +298,7 @@ mod tests {
     fn benign_file_is_clean() {
         let dir = tempdir().expect("temp dir");
         let config = config_in(dir.path());
-        SignatureDatabaseBuilder::new("test-1", "tests")
-            .build(&config.signature_db_path())
-            .expect("build empty signature database");
+        build_database(&config, Vec::new());
 
         let data = b"harmless fixture";
         let input = ScanInput {
