@@ -28,6 +28,19 @@ cargo run -p aegis-cli -- version
 cargo run -p aegis-cli -- config check
 ```
 
+Build a signature database and its sidecar manifest from a text file of SHA-256
+hashes (development tool; one hash per line, `#` comments and blank lines are
+ignored, duplicates are skipped):
+
+```powershell
+cargo run -p aegis-signatures --bin aegis-sigbuild -- hashes.txt signatures.db signatures.db.manifest
+```
+
+Test data uses only EICAR (generated at runtime) and harmless fixtures - never
+real malware. Some filesystem tests are `#[ignore]`d on Windows because the
+environment can deny symlink/junction/ACL setup; run them with
+`cargo test --workspace -- --ignored` (CI does).
+
 ## Checks CI runs
 
 Every pull request must pass the same checks that run in CI:

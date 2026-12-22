@@ -2,6 +2,8 @@
 
 Covers the service ↔ update source boundary (TB2, A6, A1) and the apply path on disk (TB7). The update manager is planned for M5; nothing exists in M0.
 
+**Current M1 integrity limit:** the signature database is checked against a sidecar SHA-256 manifest before loading, but that protects against **corruption, not tampering**. Anyone who can write the database can also rewrite the manifest and its hash. Authenticity (a signed manifest with a pinned key) arrives with the M5 update work (UPD-1/UPD-2).
+
 ## Design assumptions
 
 - Update content is authoritative: a malicious signature database can disable detection or flag arbitrary clean files, and updated rules are effectively code-like input to the detector.

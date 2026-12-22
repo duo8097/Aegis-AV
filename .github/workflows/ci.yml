@@ -39,6 +39,11 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
+      - name: Run ignored filesystem tests
+        # Symlink/junction/ACL tests are #[ignore]d because the environment can
+        # deny the setup; running them here turns such a denial into a failure.
+        run: cargo test --workspace --locked -- --ignored
+
       - name: Build workspace
         run: cargo build --workspace --locked
 

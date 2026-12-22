@@ -833,15 +833,16 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn excluded_reparse_points_do_not_produce_reports() {
         let dir = tempdir();
         let target = write_file(&dir, "target.txt", b"data");
         let link = dir.path().join("link.txt");
-        if let Err(error) = file_symlink(&target, &link) {
-            eprintln!("skipping excluded_reparse_points_do_not_produce_reports: {error}");
-            return;
-        }
+        file_symlink(&target, &link).expect("this test requires link-creation rights");
 
         let engine = MockEngine::clean();
         let report =
@@ -859,15 +860,16 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn excluded_root_produces_a_skipped_report() {
         let dir = tempdir();
         let target = write_file(&dir, "target.txt", b"data");
         let link = dir.path().join("link.txt");
-        if let Err(error) = file_symlink(&target, &link) {
-            eprintln!("skipping excluded_root_produces_a_skipped_report: {error}");
-            return;
-        }
+        file_symlink(&target, &link).expect("this test requires link-creation rights");
 
         let engine = MockEngine::clean();
         let report = scan_path_with(&link, &test_config(), &engine).expect("scan should succeed");
@@ -931,23 +933,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[ignore = "requires a deny-read ACE; CI runs ignored tests"]
     #[test]
     fn unreadable_nested_directory_is_reported_as_skipped() {
         let dir = tempdir();
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).expect("locked directory");
-        let Some(_denied) = crate::test_support::DeniedRead::new(&locked) else {
-            eprintln!(
-                "skipping unreadable_nested_directory_is_reported_as_skipped: could not deny read access"
-            );
-            return;
-        };
-        if std::fs::read_dir(&locked).is_ok() {
-            eprintln!(
-                "skipping unreadable_nested_directory_is_reported_as_skipped: the deny ACE did not take effect"
-            );
-            return;
-        }
+        let _denied = crate::test_support::DeniedRead::new(&locked)
+            .expect("this test requires the ability to deny read access");
+        assert!(
+            std::fs::read_dir(&locked).is_err(),
+            "the deny ACE must take effect"
+        );
 
         let engine = MockEngine::clean();
         let report =

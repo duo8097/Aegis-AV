@@ -438,15 +438,15 @@ mod tests {
         }
     }
 
-    /// Returns `true` when the link was created; otherwise prints a clear
-    /// skip message and returns `false` (Windows may deny link creation).
-    fn created(result: std::io::Result<()>, what: &str) -> bool {
-        match result {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("skipping {what} test: could not create the link ({error})");
-                false
-            }
+    /// Require that a link was created.
+    ///
+    /// The tests using this are ignored by default on Windows because the
+    /// environment may deny link creation; CI runs ignored tests, so a denied
+    /// environment fails there instead of counting as a pass.
+    #[track_caller]
+    fn created(result: std::io::Result<()>, what: &str) {
+        if let Err(error) = result {
+            panic!("could not create {what} ({error}); this test requires link-creation rights");
         }
     }
 
@@ -496,15 +496,17 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn file_symlink_is_excluded_by_default() {
         let dir = root_dir();
         let target = dir.path().join("target.txt");
         write_file(&target, b"data");
         let link = dir.path().join("link.txt");
-        if !created(file_symlink(&target, &link), "file symlink") {
-            return;
-        }
+        created(file_symlink(&target, &link), "file symlink");
 
         let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
         assert_eq!(
@@ -514,6 +516,10 @@ mod tests {
         assert_eq!(kind_of(&entries, &target), Some(WalkEntryKind::File));
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn dir_symlink_is_excluded_by_default() {
         let dir = root_dir();
@@ -521,9 +527,7 @@ mod tests {
         create_dir(&target);
         write_file(&target.join("inner.txt"), b"data");
         let link = dir.path().join("link");
-        if !created(dir_symlink(&target, &link), "directory symlink") {
-            return;
-        }
+        created(dir_symlink(&target, &link), "directory symlink");
 
         let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
         assert_eq!(
@@ -538,15 +542,17 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn explicit_symlink_root_is_excluded_by_default() {
         let dir = root_dir();
         let target = dir.path().join("target.txt");
         write_file(&target, b"data");
         let link = dir.path().join("link.txt");
-        if !created(file_symlink(&target, &link), "file symlink") {
-            return;
-        }
+        created(file_symlink(&target, &link), "file symlink");
 
         let entries = walk(&link, &policy(false)).expect("walk should succeed");
         assert_eq!(entries.len(), 1);
@@ -554,21 +560,27 @@ mod tests {
         assert_eq!(entries[0].path, link);
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn follows_file_symlink_when_enabled() {
         let dir = root_dir();
         let target = dir.path().join("target.txt");
         write_file(&target, b"data");
         let link = dir.path().join("link.txt");
-        if !created(file_symlink(&target, &link), "file symlink") {
-            return;
-        }
+        created(file_symlink(&target, &link), "file symlink");
 
         let entries = walk(dir.path(), &policy(true)).expect("walk should succeed");
         assert_eq!(kind_of(&entries, &link), Some(WalkEntryKind::File));
         assert_eq!(kind_of(&entries, &target), Some(WalkEntryKind::File));
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn follows_dir_symlink_and_visits_target_once() {
         let dir = root_dir();
@@ -576,9 +588,7 @@ mod tests {
         create_dir(&target);
         write_file(&target.join("inner.txt"), b"data");
         let link = dir.path().join("link");
-        if !created(dir_symlink(&target, &link), "directory symlink") {
-            return;
-        }
+        created(dir_symlink(&target, &link), "directory symlink");
 
         let entries = walk(dir.path(), &policy(true)).expect("walk should succeed");
         let inner: Vec<&WalkEntry> = entries
@@ -589,6 +599,10 @@ mod tests {
         assert_eq!(inner[0].kind, WalkEntryKind::File);
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn symlink_loop_terminates() {
         let dir = root_dir();
@@ -596,9 +610,7 @@ mod tests {
         create_dir(&sub);
         write_file(&sub.join("file.txt"), b"data");
         let link = sub.join("loop");
-        if !created(dir_symlink(dir.path(), &link), "directory symlink loop") {
-            return;
-        }
+        created(dir_symlink(dir.path(), &link), "directory symlink loop");
 
         let entries = walk(dir.path(), &policy(true)).expect("walk should terminate");
         assert!(
@@ -611,6 +623,10 @@ mod tests {
             .any(|entry| entry.path == sub.join("file.txt")));
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "link creation may be denied on Windows; CI runs ignored tests"
+    )]
     #[test]
     fn escaping_symlink_is_excluded_when_following() {
         let base = root_dir();
@@ -621,9 +637,7 @@ mod tests {
         let secret = outside.join("secret.txt");
         write_file(&secret, b"secret");
         let link = root.join("escape");
-        if !created(dir_symlink(&outside, &link), "escaping directory symlink") {
-            return;
-        }
+        created(dir_symlink(&outside, &link), "escaping directory symlink");
 
         let entries = walk(&root, &policy(true)).expect("walk should succeed");
         assert_eq!(
@@ -695,19 +709,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[ignore = "requires a deny-read ACE; CI runs ignored tests"]
     #[test]
     fn unreadable_root_is_an_error() {
         let dir = root_dir();
         let locked = dir.path().join("locked");
         create_dir(&locked);
-        let Some(_denied) = crate::test_support::DeniedRead::new(&locked) else {
-            eprintln!("skipping unreadable_root_is_an_error: could not deny read access");
-            return;
-        };
-        if std::fs::read_dir(&locked).is_ok() {
-            eprintln!("skipping unreadable_root_is_an_error: the deny ACE did not take effect");
-            return;
-        }
+        let _denied = crate::test_support::DeniedRead::new(&locked)
+            .expect("this test requires the ability to deny read access");
+        assert!(
+            std::fs::read_dir(&locked).is_err(),
+            "the deny ACE must take effect"
+        );
 
         match walk(&locked, &policy(false)) {
             Err(WalkError::Io { path, .. }) => assert_eq!(path, locked),
@@ -716,6 +729,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[ignore = "requires a deny-read ACE; CI runs ignored tests"]
     #[test]
     fn unreadable_nested_directory_is_surfaced() {
         let dir = root_dir();
@@ -723,18 +737,12 @@ mod tests {
         create_dir(&locked);
         let visible = dir.path().join("visible.txt");
         write_file(&visible, b"data");
-        let Some(_denied) = crate::test_support::DeniedRead::new(&locked) else {
-            eprintln!(
-                "skipping unreadable_nested_directory_is_surfaced: could not deny read access"
-            );
-            return;
-        };
-        if std::fs::read_dir(&locked).is_ok() {
-            eprintln!(
-                "skipping unreadable_nested_directory_is_surfaced: the deny ACE did not take effect"
-            );
-            return;
-        }
+        let _denied = crate::test_support::DeniedRead::new(&locked)
+            .expect("this test requires the ability to deny read access");
+        assert!(
+            std::fs::read_dir(&locked).is_err(),
+            "the deny ACE must take effect"
+        );
 
         let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
         assert!(
@@ -768,9 +776,7 @@ mod tests {
         create_dir(&target);
         write_file(&target.join("inside.txt"), b"data");
         let link = dir.path().join("junction");
-        if !created(junction(&link, &target), "junction") {
-            return;
-        }
+        created(junction(&link, &target), "junction");
 
         let excluded = walk(dir.path(), &policy(false)).expect("walk should succeed");
         assert_eq!(

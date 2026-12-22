@@ -16,6 +16,8 @@ pub use manifest::{file_sha256, DatabaseManifest, ManifestError};
 pub use schema::{SCHEMA_V1, SCHEMA_VERSION};
 pub use store::SqliteSignatureStore;
 
+pub mod devtool;
+
 use aegis_common::{Confidence, Severity, Sha256Digest};
 
 /// Upper bound for every free-form text field read from a database or

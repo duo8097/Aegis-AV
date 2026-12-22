@@ -232,6 +232,17 @@ as a file; plus harmless fixtures: handcrafted/minimal PE files (`object::write`
 as a dev-dependency), truncated and corrupted variants, and fuzz corpus seeds.
 Never real malware.
 
+A signature database and its manifest can be provisioned from a plain hash list
+with the development tool `aegis-sigbuild` (`crates/aegis-signatures/src/bin`):
+one SHA-256 digest per line, blank lines and `#` comments ignored, duplicates
+skipped. It is for tests and local development only, never part of the product
+detection path.
+
+Tests that need privileged filesystem setup (creating symlinks/junctions,
+denying read access) are `#[ignore]`d with a reason on Windows. CI runs
+`cargo test -- --ignored` after the normal suite, so a denied environment fails
+the build instead of counting as a pass.
+
 ## Parallel work split (Phase 0 interfaces are fixed first)
 
 | Phase | Owner | Work |

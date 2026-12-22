@@ -15,6 +15,8 @@ Status: implementation complete locally. CI for M1 has **not** run (nothing was 
 - **Signature database** (`aegis-database`, `aegis-signatures`): hardened read-only
   SQLite open, schema v1, manifest-verified loading, digest lookup, deterministic
   builder with atomic publish.
+- **Signature dev tool**: `aegis-sigbuild` builds a database + manifest from a text
+  file of SHA-256 hashes (`crates/aegis-signatures/src/bin/`).
 - **PE parsing and heuristics** (`aegis-heuristics`): bounded `object`-based
   extraction and seven conservative heuristics; bounded entropy sampling.
 - **Detection engine** (`aegis-detection`): detector contract, aggregation with
@@ -40,8 +42,6 @@ Status: implementation complete locally. CI for M1 has **not** run (nothing was 
   `cargo-fuzz`, which are not installed here.
 - **MSRV 1.95 was not built locally**: no 1.95 toolchain is installed; the declared
   MSRVs were checked with `cargo metadata` and the CI job covers the real build.
-- Skippable tests (Windows symlink/ACL creation) may report a pass when the
-  environment denies the setup; they print a skip message with `--nocapture`.
 
 ## Real command output (local, stable 1.100.1, GNU toolchain)
 
@@ -50,23 +50,31 @@ cargo fmt --all -- --check
 fmt: OK
 
 cargo clippy --workspace --all-targets -- -D warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 36.21s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 31.43s
 
 cargo test --workspace
     aegis-cli unit ................ 19 passed
-    aegis-cli integration ......... 16 passed
+    aegis-cli integration ......... 16 passed, 1 ignored
     aegis-common unit ............ 39 passed
     aegis-common logging ........... 1 passed
     aegis-database ................ 5 passed
     aegis-detection .............. 37 passed
     aegis-heuristics ............. 32 passed
-    aegis-scanner ................ 38 passed
-    aegis-signatures ............. 20 passed
-    = 207 passed; 0 failed
+    aegis-scanner ................ 26 passed, 12 ignored
+    aegis-signatures ............. 23 passed
+    = 198 passed; 0 failed; 13 ignored
+
+cargo test --workspace -- --ignored
+    12 scanner tests passed (7 symlink, 2 ACL, 2 excluded-reparse, 1 ACL scan)
+     1 CLI symlink-root test passed
+    = 13 passed; 0 failed
+    (the junction test is not ignored and runs in the normal suite)
 
 cargo build --workspace
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 30s
 ```
+
+The 13 ignored tests really executed and passed on this machine.
 
 ## Independent review
 
@@ -109,7 +117,13 @@ cargo build --workspace
    the std volume-serial/file-index APIs are still unstable; unreadable nested
    directories and depth-limit drops become `Skipped` reports; an explicitly
    requested root with no scannable entry exits 5.
-10. **Fuzzing** runs as a bounded CI smoke test on ubuntu-latest (ADR-013); the fuzz
+10. **Privileged-setup tests are `#[ignore]`d with a reason** instead of silently
+    skipping; CI runs `cargo test -- --ignored` so a denied environment fails.
+11. **Dev tool schema**: `aegis-sigbuild` names imported records
+    `Aegis.Hash.<first 12 hex>`, severity High, confidence 90, provenance
+    `aegis-sigbuild`. Simple fixed values are enough for test provisioning; the
+    real updater will bring its own metadata.
+12. **Fuzzing** runs as a bounded CI smoke test on ubuntu-latest (ADR-013); the fuzz
     crate is outside the workspace.
 
 ## Open questions needing approval
@@ -130,6 +144,7 @@ git diff origin/main...main
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo test --workspace -- --ignored
 cargo build --workspace
 # after approval:
 git push origin main

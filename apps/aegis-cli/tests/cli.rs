@@ -233,16 +233,17 @@ fn scan_signature_above_analysis_limit_exits_malicious() {
         .stdout(predicate::str::contains("malicious"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "link creation may be denied on Windows; CI runs ignored tests"
+)]
 #[test]
 fn scan_of_an_excluded_symlink_root_is_incomplete() {
     let dir = tempdir();
     let target = dir.path().join("target.txt");
     std::fs::write(&target, b"data").expect("write target");
     let link = dir.path().join("link.txt");
-    if let Err(error) = file_symlink(&target, &link) {
-        eprintln!("skipping scan_of_an_excluded_symlink_root_is_incomplete: {error}");
-        return;
-    }
+    file_symlink(&target, &link).expect("this test requires link-creation rights");
 
     write_database(dir.path(), Vec::new());
     let config = write_config(
@@ -371,4 +372,60 @@ fn version_bypasses_a_missing_config() {
         .assert()
         .code(SUCCESS)
         .stdout(predicate::str::contains("aegis "));
+}
+
+#[test]
+fn hash_list_tool_end_to_end_detects_eicar_and_clean() {
+    let dir = tempdir();
+    let samples = dir.path().join("samples");
+    std::fs::create_dir_all(&samples).expect("create samples directory");
+    let eicar = samples.join("eicar.com");
+    let clean = samples.join("clean.txt");
+    std::fs::write(&eicar, EICAR).expect("write EICAR sample");
+    std::fs::write(&clean, b"harmless fixture").expect("write clean sample");
+
+    // The dev tool reads a plain hash list; EICAR is generated above at runtime.
+    let hashes = dir.path().join("hashes.txt");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# dev hashes\n{}\n",
+            aegis_scanner::hash_bytes(EICAR.as_bytes()).to_hex()
+        ),
+    )
+    .expect("write hash list");
+
+    let database = dir.path().join("signatures.db");
+    let manifest = aegis_detection::bootstrap::sidecar_manifest_path(&database);
+    let file = std::fs::File::open(&hashes).expect("open hash list");
+    let imported = aegis_signatures::devtool::build_database_from_hash_list(
+        std::io::BufReader::new(file),
+        &database,
+        &manifest,
+    )
+    .expect("build database from hash list");
+    assert_eq!(imported, 1);
+
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({ "signature_db": database }).to_string(),
+    );
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&eicar)
+        .assert()
+        .code(MALICIOUS)
+        .stdout(predicate::str::contains("malicious"));
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&clean)
+        .assert()
+        .code(SUCCESS)
+        .stdout(predicate::str::contains("clean"));
 }
