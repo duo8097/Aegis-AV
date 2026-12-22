@@ -1,10 +1,23 @@
 //! Deterministic, bounded directory walking.
 //!
-//! The scanner workstream owns this module; Phase 0 fixes the interface.
+//! The walk is iterative (an explicit stack, never recursion) and returns
+//! entries sorted by path, so the same tree always yields the same result.
+//! Reparse points (symbolic links, junctions, mount points) are a policy
+//! decision, not a failure: by default they are reported as
+//! [`WalkEntryKind::ExcludedReparsePoint`] and never traversed. With
+//! [`WalkOptions::follow_links`] they are resolved only when the target stays
+//! inside the scan root and has not been visited before, which also breaks
+//! cycles.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+/// Default directory depth cap.
+pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// One entry produced by the walker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +52,7 @@ impl Default for WalkOptions {
     fn default() -> Self {
         Self {
             follow_links: false,
-            max_depth: 64,
+            max_depth: DEFAULT_MAX_DEPTH,
         }
     }
 }
@@ -56,16 +69,593 @@ pub enum WalkError {
         #[source]
         source: std::io::Error,
     },
-    /// Work scheduled for a later phase.
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
 }
 
-/// Walk `root`, returning entries in deterministic order.
+/// Walk `root`, returning entries in deterministic (sorted) order.
+///
+/// The root itself is always included. Without
+/// [`WalkOptions::follow_links`], symbolic links, junctions and other reparse
+/// points are reported as [`WalkEntryKind::ExcludedReparsePoint`] and never
+/// traversed - including when the root itself is a link. With it, a reparse
+/// point is followed only when its canonical target stays inside the
+/// canonical root and was not visited yet; otherwise it is reported as
+/// excluded. Unreadable entries below the root are logged and skipped.
 ///
 /// # Errors
-/// Returns [`WalkError`] if the root cannot be read.
+/// Returns [`WalkError`] if the root cannot be inspected or read.
 pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkError> {
-    let _ = (root, options);
-    Err(WalkError::NotImplemented("walker workstream"))
+    // The root is not optional: failing to resolve it is an error, unlike an
+    // unreadable entry deeper in the tree.
+    std::fs::symlink_metadata(root).map_err(|source| WalkError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let canonical_root = if options.follow_links {
+        Some(root.canonicalize().map_err(|source| WalkError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?)
+    } else {
+        None
+    };
+
+    let mut entries: Vec<WalkEntry> = Vec::new();
+    let mut visited: HashSet<FileId> = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((path, depth)) = stack.pop() {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(source) if path.as_path() == root => {
+                return Err(WalkError::Io { path, source });
+            }
+            Err(source) => {
+                tracing::warn!(path = %path.display(), error = %source, "skipping unreadable entry");
+                continue;
+            }
+        };
+
+        if is_reparse_point(&metadata) {
+            if !options.follow_links {
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::ExcludedReparsePoint,
+                });
+                continue;
+            }
+
+            let canonical = match path.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(source) => {
+                    tracing::warn!(path = %path.display(), error = %source, "excluding unresolvable reparse point");
+                    entries.push(WalkEntry {
+                        path,
+                        kind: WalkEntryKind::ExcludedReparsePoint,
+                    });
+                    continue;
+                }
+            };
+            if !canonical_root
+                .as_ref()
+                .is_some_and(|root| canonical.starts_with(root))
+            {
+                tracing::warn!(path = %path.display(), target = %canonical.display(), "excluding reparse point that escapes the scan root");
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::ExcludedReparsePoint,
+                });
+                continue;
+            }
+
+            let target = match std::fs::metadata(&canonical) {
+                Ok(target) => target,
+                Err(source) => {
+                    tracing::warn!(path = %path.display(), error = %source, "excluding reparse point with unreadable target");
+                    entries.push(WalkEntry {
+                        path,
+                        kind: WalkEntryKind::ExcludedReparsePoint,
+                    });
+                    continue;
+                }
+            };
+            if !visited.insert(file_id(&target, &canonical)) {
+                // The target was already walked: this is a cycle or a
+                // duplicate route to the same directory.
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::ExcludedReparsePoint,
+                });
+                continue;
+            }
+            if target.is_dir() {
+                entries.push(WalkEntry {
+                    path: path.clone(),
+                    kind: WalkEntryKind::Directory,
+                });
+                if depth < options.max_depth {
+                    push_children(&path, depth, &mut stack);
+                }
+            } else if target.is_file() {
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::File,
+                });
+            } else {
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::ExcludedReparsePoint,
+                });
+            }
+        } else if metadata.is_dir() {
+            if options.follow_links && !visited.insert(file_id(&metadata, &path)) {
+                // Already descended into through a reparse point.
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::Directory,
+                });
+                continue;
+            }
+            entries.push(WalkEntry {
+                path: path.clone(),
+                kind: WalkEntryKind::Directory,
+            });
+            if depth < options.max_depth {
+                push_children(&path, depth, &mut stack);
+            }
+        } else if metadata.is_file() {
+            entries.push(WalkEntry {
+                path,
+                kind: WalkEntryKind::File,
+            });
+        } else {
+            tracing::debug!(path = %path.display(), "skipping non-regular entry");
+        }
+    }
+
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
+}
+
+/// Queue the children of `path` for a depth-first walk.
+///
+/// Names are sorted and pushed in reverse so the stack pops them in ascending
+/// order, which makes the traversal deterministic.
+fn push_children(path: &Path, depth: usize, stack: &mut Vec<(PathBuf, usize)>) {
+    let read_dir = match std::fs::read_dir(path) {
+        Ok(read_dir) => read_dir,
+        Err(source) => {
+            tracing::warn!(path = %path.display(), error = %source, "cannot read directory");
+            return;
+        }
+    };
+
+    let mut names: Vec<OsString> = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(source) => {
+                tracing::warn!(path = %path.display(), error = %source, "skipping unreadable directory entry");
+            }
+        }
+    }
+    names.sort();
+
+    let child_depth = depth.saturating_add(1);
+    for name in names.into_iter().rev() {
+        stack.push((path.join(name), child_depth));
+    }
+}
+
+/// Whether `metadata` describes a reparse point (symlink, junction, ...).
+fn is_reparse_point(metadata: &Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_REPARSE_POINT` from `winnt.h`.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Identity of a filesystem object, used to detect cycles.
+///
+/// Unix uses the native device and inode. Windows has no stable
+/// `MetadataExt` file ID on this toolchain (`volume_serial_number` and
+/// `file_index` are still unstable), so the canonical path is used instead:
+/// it is unique per target and normalizes junctions, which is all cycle
+/// detection needs.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+/// Stable identity of `path` for cycle detection.
+#[cfg(unix)]
+fn file_id(metadata: &Metadata, path: &Path) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    let _ = path;
+    (metadata.dev(), metadata.ino())
+}
+
+/// Stable identity of `path` for cycle detection.
+#[cfg(not(unix))]
+fn file_id(_metadata: &Metadata, path: &Path) -> FileId {
+    canonical_or_original(path)
+}
+
+/// `path.canonicalize()`, falling back to `path` itself.
+fn canonical_or_original(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn policy(follow_links: bool) -> WalkOptions {
+        WalkOptions {
+            follow_links,
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
+
+    fn write_file(path: &Path, contents: &[u8]) {
+        fs::write(path, contents).expect("test file should be written");
+    }
+
+    fn create_dir(path: &Path) {
+        fs::create_dir_all(path).expect("test directory should be created");
+    }
+
+    fn kind_of(entries: &[WalkEntry], path: &Path) -> Option<WalkEntryKind> {
+        entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.kind)
+    }
+
+    fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::other("symbolic links are unsupported"))
+        }
+    }
+
+    fn dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::other("symbolic links are unsupported"))
+        }
+    }
+
+    fn junction(link: &Path, target: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "mklink /J exited with {status}"
+                )))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (link, target);
+            Err(std::io::Error::other("junctions are Windows-only"))
+        }
+    }
+
+    /// Returns `true` when the link was created; otherwise prints a clear
+    /// skip message and returns `false` (Windows may deny link creation).
+    fn created(result: std::io::Result<()>, what: &str) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipping {what} test: could not create the link ({error})");
+                false
+            }
+        }
+    }
+
+    fn root_dir() -> TempDir {
+        tempfile::tempdir().expect("temporary directory should be created")
+    }
+
+    #[test]
+    fn walks_tree_in_sorted_order() {
+        let dir = root_dir();
+        create_dir(&dir.path().join("beta"));
+        write_file(&dir.path().join("beta").join("two.txt"), b"2");
+        write_file(&dir.path().join("alpha.txt"), b"1");
+
+        let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted, "entries must be sorted by path");
+
+        assert_eq!(
+            kind_of(&entries, dir.path()),
+            Some(WalkEntryKind::Directory)
+        );
+        assert_eq!(
+            kind_of(&entries, &dir.path().join("alpha.txt")),
+            Some(WalkEntryKind::File)
+        );
+        assert_eq!(
+            kind_of(&entries, &dir.path().join("beta")),
+            Some(WalkEntryKind::Directory)
+        );
+        assert_eq!(
+            kind_of(&entries, &dir.path().join("beta").join("two.txt")),
+            Some(WalkEntryKind::File)
+        );
+    }
+
+    #[test]
+    fn repeated_walks_are_deterministic() {
+        let dir = root_dir();
+        for name in ["b", "a", "c"] {
+            write_file(&dir.path().join(name), b"x");
+        }
+        let first = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        let second = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn file_symlink_is_excluded_by_default() {
+        let dir = root_dir();
+        let target = dir.path().join("target.txt");
+        write_file(&target, b"data");
+        let link = dir.path().join("link.txt");
+        if !created(file_symlink(&target, &link), "file symlink") {
+            return;
+        }
+
+        let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        assert_eq!(
+            kind_of(&entries, &link),
+            Some(WalkEntryKind::ExcludedReparsePoint)
+        );
+        assert_eq!(kind_of(&entries, &target), Some(WalkEntryKind::File));
+    }
+
+    #[test]
+    fn dir_symlink_is_excluded_by_default() {
+        let dir = root_dir();
+        let target = dir.path().join("target");
+        create_dir(&target);
+        write_file(&target.join("inner.txt"), b"data");
+        let link = dir.path().join("link");
+        if !created(dir_symlink(&target, &link), "directory symlink") {
+            return;
+        }
+
+        let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        assert_eq!(
+            kind_of(&entries, &link),
+            Some(WalkEntryKind::ExcludedReparsePoint)
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.path == link.join("inner.txt")),
+            "excluded directory links must not be traversed"
+        );
+    }
+
+    #[test]
+    fn explicit_symlink_root_is_excluded_by_default() {
+        let dir = root_dir();
+        let target = dir.path().join("target.txt");
+        write_file(&target, b"data");
+        let link = dir.path().join("link.txt");
+        if !created(file_symlink(&target, &link), "file symlink") {
+            return;
+        }
+
+        let entries = walk(&link, &policy(false)).expect("walk should succeed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, WalkEntryKind::ExcludedReparsePoint);
+        assert_eq!(entries[0].path, link);
+    }
+
+    #[test]
+    fn follows_file_symlink_when_enabled() {
+        let dir = root_dir();
+        let target = dir.path().join("target.txt");
+        write_file(&target, b"data");
+        let link = dir.path().join("link.txt");
+        if !created(file_symlink(&target, &link), "file symlink") {
+            return;
+        }
+
+        let entries = walk(dir.path(), &policy(true)).expect("walk should succeed");
+        assert_eq!(kind_of(&entries, &link), Some(WalkEntryKind::File));
+        assert_eq!(kind_of(&entries, &target), Some(WalkEntryKind::File));
+    }
+
+    #[test]
+    fn follows_dir_symlink_and_visits_target_once() {
+        let dir = root_dir();
+        let target = dir.path().join("target");
+        create_dir(&target);
+        write_file(&target.join("inner.txt"), b"data");
+        let link = dir.path().join("link");
+        if !created(dir_symlink(&target, &link), "directory symlink") {
+            return;
+        }
+
+        let entries = walk(dir.path(), &policy(true)).expect("walk should succeed");
+        let inner: Vec<&WalkEntry> = entries
+            .iter()
+            .filter(|entry| entry.path.file_name() == Some("inner.txt".as_ref()))
+            .collect();
+        assert_eq!(inner.len(), 1, "the target must be walked exactly once");
+        assert_eq!(inner[0].kind, WalkEntryKind::File);
+    }
+
+    #[test]
+    fn symlink_loop_terminates() {
+        let dir = root_dir();
+        let sub = dir.path().join("sub");
+        create_dir(&sub);
+        write_file(&sub.join("file.txt"), b"data");
+        let link = sub.join("loop");
+        if !created(dir_symlink(dir.path(), &link), "directory symlink loop") {
+            return;
+        }
+
+        let entries = walk(dir.path(), &policy(true)).expect("walk should terminate");
+        assert!(
+            entries.len() < 100,
+            "cycle detection should bound the walk, got {} entries",
+            entries.len()
+        );
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == sub.join("file.txt")));
+    }
+
+    #[test]
+    fn escaping_symlink_is_excluded_when_following() {
+        let base = root_dir();
+        let root = base.path().join("root");
+        let outside = base.path().join("outside");
+        create_dir(&root);
+        create_dir(&outside);
+        let secret = outside.join("secret.txt");
+        write_file(&secret, b"secret");
+        let link = root.join("escape");
+        if !created(dir_symlink(&outside, &link), "escaping directory symlink") {
+            return;
+        }
+
+        let entries = walk(&root, &policy(true)).expect("walk should succeed");
+        assert_eq!(
+            kind_of(&entries, &link),
+            Some(WalkEntryKind::ExcludedReparsePoint)
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.path == secret || entry.path.ends_with("secret.txt")),
+            "a link escaping the root must not be traversed"
+        );
+    }
+
+    #[test]
+    fn depth_cap_stops_descent() {
+        let dir = root_dir();
+        let level1 = dir.path().join("level1");
+        let level2 = level1.join("level2");
+        create_dir(&level2);
+        write_file(&level2.join("deep.txt"), b"data");
+
+        let options = WalkOptions {
+            follow_links: false,
+            max_depth: 1,
+        };
+        let entries = walk(dir.path(), &options).expect("walk should succeed");
+        assert_eq!(
+            kind_of(&entries, dir.path()),
+            Some(WalkEntryKind::Directory)
+        );
+        assert_eq!(kind_of(&entries, &level1), Some(WalkEntryKind::Directory));
+        assert!(
+            !entries.iter().any(|entry| entry.path == level2),
+            "entries below the depth cap must not be enumerated"
+        );
+    }
+
+    #[test]
+    fn root_file_yields_a_single_entry() {
+        let dir = root_dir();
+        let file = dir.path().join("single.txt");
+        write_file(&file, b"data");
+
+        let entries = walk(&file, &policy(false)).expect("walk should succeed");
+        assert_eq!(
+            entries,
+            vec![WalkEntry {
+                path: file,
+                kind: WalkEntryKind::File
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let dir = root_dir();
+        let missing = dir.path().join("missing");
+        match walk(&missing, &policy(false)) {
+            Err(WalkError::Io { path, .. }) => assert_eq!(path, missing),
+            other => panic!("expected WalkError::Io, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_is_excluded_by_default_and_followed_when_enabled() {
+        let dir = root_dir();
+        let target = dir.path().join("target");
+        create_dir(&target);
+        write_file(&target.join("inside.txt"), b"data");
+        let link = dir.path().join("junction");
+        if !created(junction(&link, &target), "junction") {
+            return;
+        }
+
+        let excluded = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        assert_eq!(
+            kind_of(&excluded, &link),
+            Some(WalkEntryKind::ExcludedReparsePoint)
+        );
+        assert!(!excluded
+            .iter()
+            .any(|entry| entry.path == link.join("inside.txt")));
+
+        let followed = walk(dir.path(), &policy(true)).expect("walk should succeed");
+        let inside: Vec<&WalkEntry> = followed
+            .iter()
+            .filter(|entry| entry.path.file_name() == Some("inside.txt".as_ref()))
+            .collect();
+        assert_eq!(inside.len(), 1, "the junction target must be walked once");
+        assert_eq!(inside[0].kind, WalkEntryKind::File);
+    }
 }

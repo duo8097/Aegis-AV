@@ -32,7 +32,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 yara-x = "1.25"
 
 # Dev-dependencies
-arbitrary = { version = "1", features = ["derive"] }
 assert_cmd = "2.0"
 predicates = "3.1"
 proptest = "1.12"

@@ -39,7 +39,7 @@ not solve that. rustup resolves a bare channel against its host triple, which is
 MSVC on a standard install, so the file would break plain `cargo build` on this
 machine. Pinning the GNU channel instead would force GNU on the MSVC CI runner.
 Decision: still no toolchain file. CI installs its toolchain explicitly (stable for
-the main job, 1.85 for the MSRV job), and developers use their installed stable
+the main job, 1.95 for the MSRV job), and developers use their installed stable
 toolchain (MSVC or GNU). Revisit if the project standardizes on one toolchain.
 
 ## ADR-004: Configuration is small, strict and default-filled
@@ -141,6 +141,37 @@ is an application, not a library, so a recent MSRV is an acceptable cost. The
 Consequences: `Cargo.toml` (`rust-version`), the CI MSRV job and this ADR move
 together. Dependencies requiring more than 1.95 must be pinned or rejected in
 review.
+
+## ADR-013: Bounded fuzz smoke tests in CI
+
+Decision (2026-12-22): CI runs a `fuzz-smoke` job on `ubuntu-latest` with nightly
+Rust. It installs `cargo-fuzz`, builds every target in the non-workspace `fuzz/`
+crate (`cargo fuzz build`), and runs each target with libFuzzer bounded by
+`-runs=2000 -max_total_time=60 -timeout=25 -rss_limit_mb=2048`. The job has a
+30-minute ceiling.
+
+Why: fuzz targets are a control only if they run. A short bounded run catches
+immediate panics, hangs and build breakage on every pull request without turning
+CI into a long-running fuzzing farm. Full fuzzing stays local or scheduled,
+where it can run for minutes to hours against a persistent corpus. A Linux
+runner is used because the fuzz crate needs nightly/clang, and nothing in M1 is
+Windows-specific yet.
+
+Consequences: new targets must be added to the CI loop; a crashing input fails
+the pull request. Nightly is required only for the `fuzz/` crate, not for the
+workspace. Corpus and artifacts stay gitignored (`fuzz/.gitignore`) and are
+never committed.
+
+## ADR-014: A scan requires a provisioned signature database
+
+Decision (2026-12-22): `aegis scan` fails with exit code 1 when the configured
+signature database is missing or invalid; it does not silently scan without
+hash detection.
+
+Why: an engine that quietly drops a detector would report files as clean
+without checking them against known hashes. Failing closed is the only honest
+option. YARA rules remain optional because they are an additional layer, not a
+replacement for the native database.
 
 ## Open questions (need owner approval)
 

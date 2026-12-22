@@ -16,12 +16,14 @@ workspace = true
 
 [dependencies]
 aegis-common.workspace = true
+aegis-detection.workspace = true
 aegis-scanner.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+aegis-signatures.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true

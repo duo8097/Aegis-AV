@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use aegis_common::{Confidence, Severity};
+use aegis_signatures::{SignatureDatabaseBuilder, SignatureRecord};
 use assert_cmd::Command;
 use predicates::prelude::*;
 
@@ -12,7 +14,8 @@ use predicates::prelude::*;
 const SUCCESS: i32 = 0;
 const ERROR: i32 = 1;
 const USAGE: i32 = 2;
-const NOT_IMPLEMENTED: i32 = 3;
+const MALICIOUS: i32 = 4;
+const INCOMPLETE: i32 = 5;
 
 fn aegis() -> Command {
     Command::new(env!("CARGO_BIN_EXE_aegis"))
@@ -29,6 +32,44 @@ fn write_config(dir: &Path, contents: &str) -> PathBuf {
     path
 }
 
+/// EICAR, assembled from fragments so no complete test string is committed.
+const EICAR: &str = concat!(
+    "X5O!P%@AP[4\\P",
+    "ZX54(P^)7CC)7}$EICAR-",
+    "STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+);
+
+/// Build a signature database in `dir` from `records` and return its path.
+fn write_database(dir: &Path, records: Vec<SignatureRecord>) -> PathBuf {
+    let path = dir.join("signatures.db");
+    let mut builder = SignatureDatabaseBuilder::new("test-1", "tests");
+    for record in records {
+        builder.insert(record).expect("insert signature");
+    }
+    builder.build(&path).expect("build signature database");
+    path
+}
+
+fn eicar_record() -> SignatureRecord {
+    SignatureRecord {
+        sha256: aegis_scanner::hash_bytes(EICAR.as_bytes()),
+        name: "EICAR-Test-File".to_owned(),
+        severity: Severity::High,
+        confidence: Confidence::new(90),
+        source: "tests".to_owned(),
+        first_seen: None,
+        last_verified: None,
+    }
+}
+
+/// Create a `samples` directory containing `name` and return both paths.
+fn sample(dir: &Path, name: &str, contents: &[u8]) -> (PathBuf, PathBuf) {
+    let samples = dir.join("samples");
+    std::fs::create_dir_all(&samples).expect("create samples directory");
+    std::fs::write(samples.join(name), contents).expect("write sample");
+    (samples, dir.join("signatures.db"))
+}
+
 #[test]
 fn version_exits_successfully() {
     aegis()
@@ -42,15 +83,95 @@ fn version_exits_successfully() {
 }
 
 #[test]
-fn scan_reports_not_implemented() {
+fn scan_detects_eicar_and_exits_malicious() {
     let dir = tempdir();
+    let (samples, database) = sample(dir.path(), "eicar.com", EICAR.as_bytes());
+    write_database(dir.path(), vec![eicar_record()]);
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({ "signature_db": database }).to_string(),
+    );
+
     aegis()
-        .current_dir(dir.path())
-        .args(["scan", "samples"])
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&samples)
         .assert()
-        .code(NOT_IMPLEMENTED)
-        .stderr(predicate::str::contains("not implemented"))
-        .stderr(predicate::str::contains("samples"));
+        .code(MALICIOUS)
+        .stdout(predicate::str::contains("malicious"));
+}
+
+#[test]
+fn scan_clean_file_succeeds() {
+    let dir = tempdir();
+    let (samples, database) = sample(dir.path(), "harmless.txt", b"harmless fixture");
+    write_database(dir.path(), Vec::new());
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({ "signature_db": database }).to_string(),
+    );
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&samples)
+        .assert()
+        .code(SUCCESS)
+        .stdout(predicate::str::contains("clean"));
+}
+
+#[test]
+fn scan_oversized_file_is_incomplete() {
+    let dir = tempdir();
+    let (samples, database) = sample(dir.path(), "large.bin", &[0u8; 64]);
+    write_database(dir.path(), Vec::new());
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({
+            "signature_db": database,
+            "max_file_size": 8,
+            "max_analysis_size": 4,
+            "memory_budget": 16,
+        })
+        .to_string(),
+    );
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&samples)
+        .assert()
+        .code(INCOMPLETE)
+        .stdout(predicate::str::contains("skipped"));
+}
+
+#[test]
+fn scan_file_above_analysis_limit_is_incomplete() {
+    let dir = tempdir();
+    let (samples, database) = sample(dir.path(), "medium.bin", &[0u8; 16]);
+    write_database(dir.path(), Vec::new());
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({
+            "signature_db": database,
+            "max_file_size": 64,
+            "max_analysis_size": 4,
+            "memory_budget": 16,
+        })
+        .to_string(),
+    );
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&samples)
+        .assert()
+        .code(INCOMPLETE)
+        .stdout(predicate::str::contains("partial"));
 }
 
 #[test]

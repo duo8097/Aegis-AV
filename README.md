@@ -8,20 +8,28 @@ See [PLAN.md](PLAN.md) for the full architecture and roadmap.
 
 ## Status
 
-**M0 (Foundation) only. Not production ready.**
+**M1 (Detection Engine) in progress. Not production ready.**
 
-This repository currently contains the project skeleton: a Rust Cargo workspace, shared error/configuration types, and the CLI foundation. There is **no detection engine, scanner, real-time protection, quarantine, updater, or recovery engine yet** — those arrive in later milestones. Do not rely on Aegis AV to protect a machine today.
+M1 is local, on-demand file detection: SHA-256 hashing, a native SQLite signature database, YARA rules through YARA-X, bounded PE metadata parsing, detection aggregation and per-file reports. It adds no real-time protection, quarantine, service or remediation.
 
-The signature/rule database, service, kernel driver, and dashboard described in PLAN.md are planned, not implemented.
+The M1 crates and interfaces are in place, but the milestone is not finished. As of this writing:
+
+- `aegis scan <path>` still exits with code 3 until the scanner workstream wires it to the detection engine.
+- Detection aggregation and the YARA-X wrapper are implemented; scan orchestration and directory walking (`aegis-scanner`), PE metadata extraction (`aegis-heuristics`), signature loading (`aegis-signatures`) and the engine bootstrap are still stubs.
+- Fuzz targets exist for every parser, but targets whose parser is still a stub (for example `pe_parse` and `signature_record`) do not exercise real parsing yet.
+
+Do not rely on Aegis AV to protect a machine today.
+
+The Windows service, kernel driver and dashboard described in PLAN.md are planned, not implemented.
 
 ## Repository layout
 
 ```text
 apps/
-  aegis-cli/          Command-line interface (M0 foundation)
+  aegis-cli/          Command-line interface
   aegis-service/      Windows background service (placeholder, planned M3)
 crates/
-  aegis-common/       Shared errors, configuration, logging (M0)
+  aegis-common/       Shared errors, configuration, logging
   aegis-core/         Core engine types
   aegis-scanner/      Scanning
   aegis-detection/    Detection engine
@@ -36,11 +44,11 @@ crates/
 platform/windows/     Windows API integration (process, filesystem, ETW, AMSI; kernel driver planned)
 rules/                YARA rules and native signatures
 tests/                Unit, integration, detection, performance, compatibility assets
-docs/                 Development and threat-model documentation (architecture and security docs are planned)
+docs/                 Architecture, security, development and threat-model documentation
 installer/            Installer (planned)
 ```
 
-Only `apps/aegis-cli` and `crates/aegis-common` have M0 code; the other crates are stubs that fix the workspace layout.
+`apps/aegis-cli` and `crates/aegis-common` are implemented; the M1 crates (`aegis-detection`, `aegis-heuristics`, `aegis-signatures`, `aegis-database`, `aegis-scanner`) are being filled in, and the remaining crates are stubs that fix the workspace layout.
 
 ## Requirements
 
@@ -67,7 +75,7 @@ cargo run -p aegis-cli -- version
 
 ## CLI usage
 
-The M0 CLI binary is named `aegis`:
+The CLI binary is named `aegis`:
 
 ```powershell
 aegis version
@@ -76,21 +84,24 @@ aegis --config <path> config check
 aegis scan <path>
 ```
 
-| Command | Behavior in M0 |
+| Command | Behavior |
 |---|---|
 | `aegis version` | Prints the CLI version. |
 | `aegis config check` | Loads and validates the JSON configuration and reports the result. With no `--config`, a missing `aegis.json` falls back to built-in defaults; with `--config <PATH>`, a missing file is an error even if it is named `aegis.json`. It also initializes logging, so a configured log sink must be usable. |
-| `aegis scan <path>` | Placeholder only. It reports that scanning is not implemented and exits with code 3; it does not inspect the path. |
+| `aegis scan <path>` | Scans a file or directory and prints a per-file report, then exits with the scan status (see below). Until the M1 scanner wiring lands it reports that scanning is not implemented and exits with code 3. |
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
-| `0` | Success. |
-| `1` | Runtime error (invalid or unreadable configuration, I/O failure). |
+| `0` | Scan completed, no malicious detection (Clean or Suspicious). |
+| `1` | Runtime error (configuration, I/O setup, logging). |
 | `2` | Reserved for command-line usage errors (reported by clap). |
-| `3` | Not implemented (`scan` in M0). |
-| `4` | Reserved for "threat detected" (future scanner). |
+| `3` | Command recognized but not implemented. |
+| `4` | Malicious detected. |
+| `5` | Scan incomplete (skipped or partial files) and no malicious detection. |
+
+Code `4` wins over `5`, and `5` wins over `0`: a scan that could not fully analyze its input never exits `0`. See [docs/security/detection-policy.md](docs/security/detection-policy.md) for the full verdict and exit-code policy.
 
 ## Configuration
 
@@ -101,6 +112,12 @@ Aegis reads JSON configuration from `aegis.json` in the current directory when n
 | `log_level` | `"trace"` \| `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | Minimum severity written to the log sinks. |
 | `log_file` | path string or `null` | `null` | When set, logs go to the console **and** to a daily-rotating log file at this path. A relative path is resolved against `data_dir`. When `null`, logging is console-only. |
 | `data_dir` | absolute path string | `%PROGRAMDATA%\Aegis` on Windows (absolute fallback elsewhere) | Directory for persistent Aegis data (logs, database, quarantine in later milestones). Must be absolute. |
+| `max_file_size` | byte count (u64) | `134217728` (128 MiB) | Hard cap for streamed hashing and signature lookup. Larger files are reported as skipped, never as clean. |
+| `max_analysis_size` | byte count (u64) | `16777216` (16 MiB) | Cap for the in-memory buffer handed to the PE and YARA detectors. Must not exceed `max_file_size`. |
+| `memory_budget` | byte count (u64) | `268435456` (256 MiB) | Memory budget shared by all scan workers. Must be at least `max_analysis_size`. |
+| `yara_rules_dir` | path string or `null` | `null` | Directory containing YARA rules. `null` disables YARA detection. A relative path is resolved against `data_dir`. |
+| `signature_db` | path string or `null` | `null` | Signature database file. `null` uses `<data_dir>/signatures/aegis.db`. A relative path is resolved against `data_dir`. |
+| `follow_links` | boolean | `false` | Whether directory walks follow symbolic links, junctions and other reparse points. |
 
 Example:
 
@@ -108,11 +125,19 @@ Example:
 {
   "log_level": "info",
   "log_file": "logs/aegis.log",
-  "data_dir": "C:/ProgramData/Aegis"
+  "data_dir": "C:/ProgramData/Aegis",
+  "max_file_size": 134217728,
+  "max_analysis_size": 16777216,
+  "memory_budget": 268435456,
+  "yara_rules_dir": "rules/yara",
+  "signature_db": "signatures/aegis.db",
+  "follow_links": false
 }
 ```
 
-An empty object (`{}`) is valid and uses all defaults. `data_dir` must be absolute: a relative value is rejected, so nothing is resolved against the current working directory. A relative `log_file` (`logs/aegis.log` above) is resolved against `data_dir`.
+An empty object (`{}`) is valid and uses all defaults. `data_dir` must be absolute: a relative value is rejected, so nothing is resolved against the current working directory. Relative `log_file`, `signature_db` and `yara_rules_dir` values must stay inside `data_dir`.
+
+`max_file_size`, `max_analysis_size` and `memory_budget` must be positive, `max_analysis_size` must not exceed `max_file_size`, and `memory_budget` must be at least `max_analysis_size`. Worker concurrency is derived, not configured: `workers = clamp(memory_budget / (2 * max_analysis_size), 1, available_parallelism)`.
 
 ## Roadmap
 
@@ -133,8 +158,11 @@ Milestone estimates are development goals, not commitments. See PLAN.md section 
 
 - [PLAN.md](PLAN.md) — full project plan.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and contribution guidance.
+- [docs/architecture/m1-detection-design.md](docs/architecture/m1-detection-design.md) — M1 detection engine design.
+- [docs/security/detection-policy.md](docs/security/detection-policy.md) — verdict, incomplete-scan and exit-code policy.
+- [docs/development/fuzzing.md](docs/development/fuzzing.md) — fuzz targets and how to run them.
 - [docs/threat-model/README.md](docs/threat-model/README.md) — threat model overview.
-- [docs/development/decisions.md](docs/development/decisions.md) — M0 architecture decision record.
+- [docs/development/decisions.md](docs/development/decisions.md) — architecture decision record.
 
 ## License
 

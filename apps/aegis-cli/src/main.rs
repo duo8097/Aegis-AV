@@ -1,11 +1,13 @@
 //! Command-line interface for Aegis AV.
 
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use aegis_common::logging::{self, LoggingGuard};
-use aegis_common::{Config, ConfigError};
+use aegis_common::{Config, ConfigError, FileReport, ScanStatus, Severity, Verdict};
+use aegis_scanner::ScanReport;
 use clap::{Parser, Subcommand};
 
 /// Process exit codes used by the CLI.
@@ -15,7 +17,7 @@ use clap::{Parser, Subcommand};
 /// detected threat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(dead_code)] // `Usage` and `ThreatDetected` are reserved, documented codes.
+#[allow(dead_code)] // `Usage` and `NotImplemented` are reserved, documented codes.
 enum CliExitCode {
     /// The command completed successfully.
     Success = 0,
@@ -25,8 +27,11 @@ enum CliExitCode {
     Usage = 2,
     /// The command is recognized but not implemented yet.
     NotImplemented = 3,
-    /// Reserved for a future scanner that detected a threat.
+    /// A scanned file was classified malicious.
     ThreatDetected = 4,
+    /// The scan was incomplete (skipped or partially analyzed files) and
+    /// nothing malicious was found.
+    Incomplete = 5,
 }
 
 impl CliExitCode {
@@ -141,7 +146,7 @@ fn run(command: Command, config: &Config) -> CliExitCode {
         Command::Config {
             command: ConfigCommand::Check,
         } => config_check(config),
-        Command::Scan { path } => scan(&path),
+        Command::Scan { path } => scan(&path, config),
     }
 }
 
@@ -159,11 +164,141 @@ fn config_check(config: &Config) -> CliExitCode {
     }
 }
 
-/// Placeholder scan: M0 has no detection engine.
-fn scan(path: &Path) -> CliExitCode {
+/// Scan a path and print the per-file report plus a summary.
+fn scan(path: &Path, config: &Config) -> CliExitCode {
     tracing::info!(path = %path.display(), "scan requested");
-    eprintln!("scan is not implemented yet (path: {})", path.display());
-    CliExitCode::NotImplemented
+
+    let engine = match aegis_detection::default_engine(config) {
+        Ok(engine) => engine,
+        Err(error) => {
+            eprintln!("failed to initialize detection engine: {error}");
+            return CliExitCode::Error;
+        }
+    };
+
+    let report = match aegis_scanner::scan_path(path, config, &engine) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("scan failed: {error}");
+            return CliExitCode::Error;
+        }
+    };
+
+    print!("{}", render_report(&report));
+    exit_code_for(&report)
+}
+
+/// Map a scan report to the documented exit code.
+///
+/// Priority: a malicious detection (`4`) wins over an incomplete scan (`5`),
+/// which wins over success (`0`).
+fn exit_code_for(report: &ScanReport) -> CliExitCode {
+    if report.has_malicious() {
+        CliExitCode::ThreatDetected
+    } else if report.has_incomplete() {
+        CliExitCode::Incomplete
+    } else {
+        CliExitCode::Success
+    }
+}
+
+/// Render the per-file report and summary printed by `aegis scan`.
+fn render_report(report: &ScanReport) -> String {
+    let mut output = String::new();
+    for file in &report.files {
+        render_file(&mut output, file);
+    }
+
+    let mut malicious = 0usize;
+    let mut suspicious = 0usize;
+    let mut clean = 0usize;
+    let mut unknown = 0usize;
+    let mut incomplete = 0usize;
+    for file in &report.files {
+        match file.verdict {
+            Verdict::Malicious => malicious = malicious.saturating_add(1),
+            Verdict::Suspicious => suspicious = suspicious.saturating_add(1),
+            Verdict::Clean => clean = clean.saturating_add(1),
+            Verdict::Unknown => unknown = unknown.saturating_add(1),
+        }
+        if file.status != ScanStatus::Complete {
+            incomplete = incomplete.saturating_add(1);
+        }
+    }
+
+    let _ = writeln!(
+        output,
+        "summary: {} file(s), {malicious} malicious, {suspicious} suspicious, {clean} clean, {unknown} unknown, {incomplete} incomplete",
+        report.files.len()
+    );
+    output
+}
+
+/// Render one file report.
+fn render_file(output: &mut String, file: &FileReport) {
+    let _ = writeln!(
+        output,
+        "{}: {} / {}",
+        file.path.display(),
+        status_label(file.status),
+        verdict_label(file.verdict)
+    );
+    if let Some(size) = file.size {
+        let _ = writeln!(output, "  size: {size} bytes");
+    }
+    if let Some(digest) = &file.sha256 {
+        let _ = writeln!(output, "  sha256: {digest}");
+    }
+    for detection in &file.detections {
+        let _ = writeln!(
+            output,
+            "  detection: {} [{}] severity={} confidence={} ({}) - {}",
+            detection.name,
+            source_label(detection.source),
+            severity_label(detection.severity),
+            detection.confidence.get(),
+            detection.rule_id,
+            detection.description
+        );
+    }
+    for error in &file.errors {
+        let _ = writeln!(output, "  error: {error}");
+    }
+}
+
+fn status_label(status: ScanStatus) -> &'static str {
+    match status {
+        ScanStatus::Complete => "complete",
+        ScanStatus::Partial => "partial",
+        ScanStatus::Skipped => "skipped",
+    }
+}
+
+fn verdict_label(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Clean => "clean",
+        Verdict::Suspicious => "suspicious",
+        Verdict::Malicious => "malicious",
+        Verdict::Unknown => "unknown",
+    }
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Info => "info",
+        Severity::Low => "low",
+        Severity::Medium => "medium",
+        Severity::High => "high",
+        Severity::Critical => "critical",
+    }
+}
+
+fn source_label(source: aegis_common::DetectionSource) -> &'static str {
+    match source {
+        aegis_common::DetectionSource::Hash => "hash",
+        aegis_common::DetectionSource::Yara => "yara",
+        aegis_common::DetectionSource::Heuristic => "heuristic",
+    }
 }
 
 /// Resolve the configuration.
@@ -201,6 +336,7 @@ mod tests {
         assert_eq!(CliExitCode::Usage.code(), 2);
         assert_eq!(CliExitCode::NotImplemented.code(), 3);
         assert_eq!(CliExitCode::ThreatDetected.code(), 4);
+        assert_eq!(CliExitCode::Incomplete.code(), 5);
     }
 
     #[test]
@@ -267,13 +403,84 @@ mod tests {
         assert_eq!(run(cli.command, &Config::default()), CliExitCode::Success);
     }
 
+    fn report_file(status: ScanStatus, verdict: Verdict) -> FileReport {
+        FileReport {
+            path: PathBuf::from("sample.bin"),
+            sha256: None,
+            size: Some(3),
+            status,
+            verdict,
+            detections: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn report(files: Vec<FileReport>) -> ScanReport {
+        ScanReport { files }
+    }
+
     #[test]
-    fn run_scan_reports_not_implemented() {
-        let cli = Cli::try_parse_from(["aegis", "scan", "samples"]).expect("scan should parse");
+    fn exit_code_priority_is_malicious_then_incomplete_then_success() {
+        let clean = report(vec![report_file(ScanStatus::Complete, Verdict::Clean)]);
+        assert_eq!(exit_code_for(&clean), CliExitCode::Success);
+
+        let suspicious = report(vec![report_file(ScanStatus::Complete, Verdict::Suspicious)]);
+        assert_eq!(exit_code_for(&suspicious), CliExitCode::Success);
+
+        let empty = report(Vec::new());
+        assert_eq!(exit_code_for(&empty), CliExitCode::Success);
+
+        let skipped = report(vec![report_file(ScanStatus::Skipped, Verdict::Unknown)]);
+        assert_eq!(exit_code_for(&skipped), CliExitCode::Incomplete);
+
+        let partial = report(vec![report_file(ScanStatus::Partial, Verdict::Unknown)]);
+        assert_eq!(exit_code_for(&partial), CliExitCode::Incomplete);
+
+        let malicious = report(vec![report_file(ScanStatus::Complete, Verdict::Malicious)]);
+        assert_eq!(exit_code_for(&malicious), CliExitCode::ThreatDetected);
+
+        let malicious_and_incomplete = report(vec![
+            report_file(ScanStatus::Skipped, Verdict::Unknown),
+            report_file(ScanStatus::Complete, Verdict::Malicious),
+        ]);
         assert_eq!(
-            run(cli.command, &Config::default()),
-            CliExitCode::NotImplemented
+            exit_code_for(&malicious_and_incomplete),
+            CliExitCode::ThreatDetected,
+            "a malicious detection must win over an incomplete scan"
         );
+    }
+
+    #[test]
+    fn rendered_report_contains_status_verdict_and_summary() {
+        let mut malicious = report_file(ScanStatus::Complete, Verdict::Malicious);
+        malicious.detections = vec![aegis_common::Detection {
+            rule_id: "test:rule".to_owned(),
+            name: "Test.Rule".to_owned(),
+            severity: Severity::High,
+            confidence: aegis_common::Confidence::new(80),
+            source: aegis_common::DetectionSource::Yara,
+            description: "mock detection".to_owned(),
+        }];
+        let skipped = report_file(ScanStatus::Skipped, Verdict::Unknown);
+        let rendered = render_report(&report(vec![malicious, skipped]));
+
+        assert!(rendered.contains("complete / malicious"), "{rendered}");
+        assert!(rendered.contains("skipped / unknown"), "{rendered}");
+        assert!(
+            rendered.contains("detection: Test.Rule [yara]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("summary: 2 file(s), 1 malicious"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("1 incomplete"), "{rendered}");
+    }
+
+    #[test]
+    fn run_scan_of_a_missing_path_is_an_error() {
+        let cli = Cli::try_parse_from(["aegis", "scan", "samples"]).expect("scan should parse");
+        assert_eq!(run(cli.command, &Config::default()), CliExitCode::Error);
     }
 
     #[test]

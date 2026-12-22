@@ -1,6 +1,6 @@
 # Contributing to Aegis AV
 
-Thanks for your interest. Aegis AV is an early-stage (M0) project, so the architecture and APIs are still changing. Opening an issue to discuss a larger change before writing code is usually the fastest path.
+Thanks for your interest. Aegis AV is an early-stage (M1) project, so the architecture and APIs are still changing. Opening an issue to discuss a larger change before writing code is usually the fastest path.
 
 ## Prerequisites
 
@@ -8,6 +8,7 @@ Thanks for your interest. Aegis AV is an early-stage (M0) project, so the archit
 - Rust stable. The workspace declares MSRV 1.95 in `Cargo.toml`; newer stable toolchains work.
 - A linker: either the MSVC Build Tools (Visual Studio Build Tools with the C++ workload) or a GNU toolchain such as the `x86_64-pc-windows-gnu` target.
 - Git.
+- Nightly Rust and `cargo-fuzz` only if you want to fuzz (see [Fuzzing](#fuzzing)).
 
 No toolchain is pinned in the repository, so the stable toolchain you have installed is used. CI installs stable explicitly.
 
@@ -51,6 +52,38 @@ CI also has an MSRV job that builds the workspace with Rust 1.95 (`cargo build -
 - **Errors:** use the typed enums in `aegis-common` (`AegisError`, `ConfigError`) with `thiserror`; avoid stringly-typed errors in library code.
 - **Public items** should have doc comments (public items are documented in `aegis-common`).
 - Keep changes consistent with the structure, naming, and patterns of the surrounding code.
+
+## Parsing untrusted input
+
+Every scanned file, YARA rule, signature record and configuration file is attacker-controlled:
+
+- Never `unwrap`, `expect` or panic on input-derived data; return a typed error instead.
+- Use checked arithmetic (`checked_add`, `checked_mul`) for every offset, length and count, and validate each against the remaining buffer before use.
+- Cap allocations and recursion depth; never `Vec::with_capacity(untrusted_length)`.
+- Treat an unparseable input as "not clean", never as benign.
+- Add or extend a fuzz target for every new parser, and a regression test for every crash found.
+
+## Fuzzing
+
+Fuzz targets live in the separate `fuzz/` crate (not a workspace member) and use `cargo-fuzz` with libFuzzer, which require **nightly** Rust:
+
+```powershell
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+
+cd fuzz
+cargo fuzz list                                              # config_parse, pe_parse, signature_record, yara_compile, yara_scan
+cargo fuzz run pe_parse                                      # runs until you stop it
+cargo fuzz run pe_parse -- -runs=2000 -max_total_time=60     # bounded smoke run
+```
+
+- `fuzz/corpus/<target>/` holds the seed corpus and inputs libFuzzer finds interesting; `fuzz/artifacts/<target>/` receives crashing inputs. Both are gitignored by `fuzz/.gitignore`, so never commit them. Only small, harmless seeds belong in the corpus.
+- Reproduce a crash by passing the artifact file: `cargo fuzz run <target> path/to/crash-...`.
+- Minimize with `cargo fuzz tmin <target> path/to/crash-...`, then add a regression test to the owning crate before fixing the bug.
+- CI runs only a bounded smoke test (a few thousand runs and a short time limit per target) in the `fuzz-smoke` job; that is not long-running fuzzing. Run longer locally when you touch a parser.
+- Never put live malware in the corpus; use EICAR generated at runtime or inert crafted fixtures.
+
+See [docs/development/fuzzing.md](docs/development/fuzzing.md) for the target list and corpus handling.
 
 ## Where code lives
 

@@ -1,9 +1,9 @@
 #![no_main]
 
+use aegis_detection::yara::compile_rules;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // Filled in by the YARA workstream: compiling untrusted rule text must
-    // never panic.
-    let _ = data;
+    // Untrusted rule text must be rejected cleanly, never panic.
+    let _ = compile_rules(data);
 });

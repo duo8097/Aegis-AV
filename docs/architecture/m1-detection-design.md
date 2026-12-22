@@ -21,6 +21,7 @@ and detection reports. No real-time protection, quarantine or service.
 | YARA | `yara-x` 1.25 (BSD-3-Clause, MSRV 1.95) |
 | SHA-256 | `sha2` 0.11 (MIT OR Apache-2.0) |
 | Signature store | SQLite through `rusqlite` 0.44 with bundled SQLite (MIT; SQLite is public domain) |
+| Bootstrap | `aegis scan` requires a provisioned signature database; a missing or invalid database exits 1 instead of scanning without hash detection |
 | Property tests | `proptest` 1.12 (MIT OR Apache-2.0) |
 | Fuzzing | `cargo-fuzz` + `libfuzzer-sys` in a separate non-workspace crate |
 
@@ -98,7 +99,7 @@ the other detectors and never yields `Clean`.
 |---|---|
 | `Complete` | Every applicable detector ran on the whole file |
 | `Partial` | At least one detector errored or was skipped for this file, others ran |
-| `Skipped` | Nothing was analyzed: too large, unreadable, non-regular, excluded by policy |
+| `Skipped` | Nothing was analyzed: too large, unreadable, non-regular, excluded by an explicit policy (walk-level reparse-point exclusions are informational, see below) |
 
 Reasons are always recorded in `errors` (e.g. `file exceeds max_file_size`,
 `yara: scan timed out`, `read: access denied`).
@@ -114,8 +115,9 @@ Reasons are always recorded in `errors` (e.g. `file exceeds max_file_size`,
 
 Concurrency is derived, not configured: `workers = clamp(memory_budget /
 (2 * max_analysis_size), 1, available_parallelism)`. The factor 2 accounts for the
-read buffer plus parser/YARA overhead. Validation requires
-`max_analysis_size <= max_file_size` and `memory_budget >= max_analysis_size`.
+read buffer plus parser/YARA overhead. Validation requires every size limit to
+be positive, `max_analysis_size <= max_file_size` and
+`memory_budget >= max_analysis_size`.
 
 Files between `max_analysis_size` and `max_file_size` are hashed and checked
 against hash signatures, but PE/YARA analysis is skipped: the report is `Partial`,
@@ -177,8 +179,9 @@ files are untrusted. Rule compilation and scanning both get fuzz targets.
   not as `Skipped`-incomplete, so a repo containing a symlink does not fail a
   scan. If the user passes a link explicitly, the same policy applies.
 - `follow_links = true`: the target is canonicalized and must stay inside the
-  scan root (prefix check after canonicalization); a visited set of file IDs
-  prevents cycles; depth is still capped.
+  scan root (prefix check after canonicalization); a visited set prevents cycles
+  (Unix `dev`+`inode`; on Windows canonical-path identity, because the
+  volume-serial/file-index APIs are still unstable); depth is still capped.
 - Reparse-point detection uses `symlink_metadata` plus, on Windows,
   `FILE_ATTRIBUTE_REPARSE_POINT` (`std::os::windows::fs::MetadataExt`).
 - Tests: symlink to a file and to a directory, loop, escape outside the root,
@@ -188,8 +191,7 @@ files are untrusted. Rule compilation and scanning both get fuzz targets.
 
 ## Untrusted input rules
 
-- Open, check regular file, read through `take(max_file_size)`, no mmap.
-- Stream SHA-256 in 1 MiB chunks; only one bounded buffer is materialized.
+- Open, check regular file, read through `take(max_file_size)`, no mmap.- Stream SHA-256 in 1 MiB chunks; only one bounded buffer is materialized.
 - No `unwrap`/`expect`/`panic!`/raw indexing in production code; checked
   arithmetic; no unbounded allocation from attacker-controlled lengths.
 - Per-file isolation in a worker; `catch_unwind` at the boundary is
