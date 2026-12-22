@@ -36,6 +36,12 @@ pub const MAX_RESOURCE_DEPTH: u32 = 8;
 /// Maximum number of resource directory entries inspected in one file.
 const MAX_RESOURCE_ENTRIES: usize = 4096;
 
+/// Maximum bytes sampled for entropy from one section.
+pub const MAX_ENTROPY_SAMPLE_PER_SECTION: usize = 1024 * 1024;
+
+/// Maximum bytes sampled for entropy across all sections of one file.
+pub const MAX_ENTROPY_SAMPLE_TOTAL: usize = 16 * 1024 * 1024;
+
 /// A section at or above this entropy is treated as packed/encrypted.
 const HIGH_ENTROPY_THRESHOLD: f32 = 7.2;
 
@@ -122,7 +128,9 @@ struct PeDetails {
 /// At most [`MAX_SECTIONS`] sections are kept, imports and exports are
 /// counted up to [`MAX_IMPORTS`] / [`MAX_EXPORTS`], names are truncated to
 /// [`MAX_NAME_LEN`] bytes and the resource walk never descends deeper than
-/// [`MAX_RESOURCE_DEPTH`].
+/// [`MAX_RESOURCE_DEPTH`]. Section entropy is computed over a bounded sample
+/// (at most [`MAX_ENTROPY_SAMPLE_PER_SECTION`] bytes per section and
+/// [`MAX_ENTROPY_SAMPLE_TOTAL`] per file), never over every raw slice in full.
 ///
 /// # Errors
 /// Returns [`PeError`] for non-PE or malformed input.
@@ -185,6 +193,7 @@ where
 
     let declared_sections = usize::from(file_header.number_of_sections.get(LE));
     let mut sections = Vec::with_capacity(declared_sections.min(MAX_SECTIONS));
+    let mut entropy_budget = EntropyBudget::new();
     for section in file.sections().take(MAX_SECTIONS) {
         let header = section.pe_section();
         let name = match section.name_bytes() {
@@ -198,7 +207,7 @@ where
             virtual_size: header.virtual_size.get(LE),
             raw_size,
             characteristics: header.characteristics.get(LE).0,
-            entropy: entropy(raw_data),
+            entropy: entropy_budget.entropy(raw_data),
         });
     }
 
@@ -397,8 +406,41 @@ fn raw_section_data(data: &[u8], offset: u32, size: u32) -> &[u8] {
     }
 }
 
+/// Entropy sampling budget shared by every section of one file.
+///
+/// A PE header can declare up to [`MAX_SECTIONS`] sections and sections may
+/// overlap, so computing Shannon entropy over every full raw slice would let a
+/// crafted 16 MiB file force gigabytes of byte counting. Each section is
+/// sampled for at most [`MAX_ENTROPY_SAMPLE_PER_SECTION`] bytes and the whole
+/// file for at most [`MAX_ENTROPY_SAMPLE_TOTAL`]; once the total budget is
+/// exhausted later sections report an entropy of 0 without being read.
+struct EntropyBudget {
+    remaining: usize,
+}
+
+impl EntropyBudget {
+    fn new() -> Self {
+        Self {
+            remaining: MAX_ENTROPY_SAMPLE_TOTAL,
+        }
+    }
+
+    /// Entropy over the bounded sample of `data`, spending from the budget.
+    fn entropy(&mut self, data: &[u8]) -> f32 {
+        let allowed = data
+            .len()
+            .min(MAX_ENTROPY_SAMPLE_PER_SECTION)
+            .min(self.remaining);
+        self.remaining = self.remaining.saturating_sub(allowed);
+        match data.get(..allowed) {
+            Some(sample) => shannon_entropy(sample),
+            None => 0.0,
+        }
+    }
+}
+
 /// Shannon entropy in bits per byte (0.0 for empty input).
-fn entropy(data: &[u8]) -> f32 {
+fn shannon_entropy(data: &[u8]) -> f32 {
     if data.is_empty() {
         return 0.0;
     }
@@ -850,6 +892,35 @@ mod tests {
         let zeros = parse(&pe32_with_section(b".bss", 0xC000_0080, vec![0; 4096]).build())
             .expect("valid PE");
         assert_eq!(zeros.sections[0].entropy, 0.0);
+    }
+
+    #[test]
+    fn entropy_is_sampled_with_bounded_budgets() {
+        // An oversized section is sampled only up to the per-section cap: the
+        // first 1 MiB is uniform (entropy 8.0) and the rest is zeros, so
+        // counting every byte would report a much lower value.
+        let mut data: Vec<u8> = (0..=255u8)
+            .cycle()
+            .take(MAX_ENTROPY_SAMPLE_PER_SECTION)
+            .collect();
+        data.resize(MAX_ENTROPY_SAMPLE_PER_SECTION * 2, 0);
+        let info = parse(&pe32_with_section(b".big", 0x4000_0040, data).build()).expect("valid PE");
+        assert_eq!(
+            info.sections[0].raw_size as usize,
+            MAX_ENTROPY_SAMPLE_PER_SECTION * 2
+        );
+        assert!((info.sections[0].entropy - 8.0).abs() < 0.01);
+
+        // The total budget is shared and short-circuits once exhausted.
+        let uniform: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+        let mut budget = EntropyBudget { remaining: 16 };
+        assert!((budget.entropy(&uniform) - 4.0).abs() < 0.01);
+        assert_eq!(budget.remaining, 0);
+        assert_eq!(
+            budget.entropy(&uniform),
+            0.0,
+            "an exhausted budget must sample nothing"
+        );
     }
 
     #[test]

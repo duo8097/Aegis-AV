@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use aegis_common::{Confidence, Severity, Sha256Digest};
 use aegis_database::require_user_version;
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, Row};
 
 use crate::schema::{
@@ -140,13 +141,10 @@ fn load_metadata(connection: &Connection) -> Result<DatabaseMetadata, SignatureE
     {
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let value: String = row.get(1)?;
-            if key.len() > MAX_TEXT_LEN || value.len() > MAX_TEXT_LEN {
-                return Err(SignatureError::Invalid(
-                    "metadata key or value exceeds the size limit".to_owned(),
-                ));
-            }
+            // Length is validated on the borrowed `ValueRef` before any
+            // `String` is allocated from the untrusted row.
+            let key = bounded_text(row.get_ref(0)?, "metadata key")?;
+            let value = bounded_text(row.get_ref(1)?, "metadata value")?;
             if !METADATA_KEYS.contains(&key.as_str()) {
                 return Err(SignatureError::Invalid(format!(
                     "unknown metadata key {key:?}"
@@ -201,6 +199,19 @@ fn metadata_text(
     Ok(value.clone())
 }
 
+/// Read a text column, rejecting oversized values before allocating.
+fn bounded_text(value: ValueRef<'_>, field: &'static str) -> Result<String, SignatureError> {
+    match value {
+        ValueRef::Text(bytes) if bytes.len() <= MAX_TEXT_LEN => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| SignatureError::Invalid(format!("{field} is not valid UTF-8"))),
+        ValueRef::Text(_) => Err(SignatureError::Invalid(format!(
+            "{field} exceeds the size limit"
+        ))),
+        _ => Err(SignatureError::Invalid(format!("{field} is not text"))),
+    }
+}
+
 fn signature_from_row(row: &Row<'_>) -> Result<Signature, SignatureError> {
     let id: i64 = row.get(0)?;
     if id <= 0 {
@@ -209,12 +220,20 @@ fn signature_from_row(row: &Row<'_>) -> Result<Signature, SignatureError> {
         )));
     }
 
-    let digest: Vec<u8> = row.get(1)?;
-    let digest: [u8; 32] = digest
-        .try_into()
-        .map_err(|_| SignatureError::Invalid("signature digest is not 32 bytes".to_owned()))?;
+    // Validate the blob length on the borrowed value, so a crafted row cannot
+    // make us copy an arbitrary amount of data into a Vec first.
+    let digest: [u8; 32] = match row.get_ref(1)? {
+        ValueRef::Blob(bytes) => bytes
+            .try_into()
+            .map_err(|_| SignatureError::Invalid("signature digest is not 32 bytes".to_owned()))?,
+        _ => {
+            return Err(SignatureError::Invalid(
+                "signature digest is not a blob".to_owned(),
+            ))
+        }
+    };
 
-    let name: String = row.get(2)?;
+    let name = bounded_text(row.get_ref(2)?, "name")?;
     crate::validate_text("name", &name)?;
 
     let severity_raw: i64 = row.get(3)?;
@@ -241,7 +260,7 @@ fn signature_from_row(row: &Row<'_>) -> Result<Signature, SignatureError> {
     // The value is already validated, so `new` cannot clamp here.
     let confidence = Confidence::new(confidence_value);
 
-    let source: String = row.get(5)?;
+    let source = bounded_text(row.get_ref(5)?, "source")?;
     crate::validate_text("source", &source)?;
 
     let first_seen: Option<i64> = row.get(6)?;
@@ -264,4 +283,147 @@ fn signature_from_row(row: &Row<'_>) -> Result<Signature, SignatureError> {
         first_seen,
         last_verified,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use aegis_common::Sha256Digest;
+
+    use super::*;
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn digest(byte: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([byte; 32])
+    }
+
+    /// Create a schema-v1-shaped database without CHECK constraints, the shape
+    /// a tampered or third-party file can have. Metadata starts valid.
+    fn tampered_database(path: &Path) {
+        let connection = aegis_database::open_read_write(path).expect("read-write open");
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE signatures (
+                     id INTEGER PRIMARY KEY,
+                     sha256 BLOB NOT NULL UNIQUE,
+                     name TEXT NOT NULL,
+                     severity INTEGER NOT NULL,
+                     confidence INTEGER NOT NULL,
+                     source TEXT NOT NULL,
+                     first_seen INTEGER,
+                     last_verified INTEGER
+                 );
+                 CREATE INDEX signatures_sha256 ON signatures(sha256);",
+            )
+            .expect("schema");
+        for (key, value) in [
+            ("format_version", "1"),
+            ("database_version", "tampered"),
+            ("generated_at", "0"),
+            ("source", "unit-test"),
+            ("signature_count", "0"),
+            ("content_sha256", HEX),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )
+                .expect("metadata row");
+        }
+    }
+
+    #[test]
+    fn oversized_metadata_key_and_value_are_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let huge = "a".repeat(MAX_TEXT_LEN + 1);
+
+        let path = dir.path().join("oversized-value.db");
+        tampered_database(&path);
+        {
+            let connection = aegis_database::open_read_write(&path).expect("read-write open");
+            connection
+                .execute(
+                    "UPDATE metadata SET value = ?1 WHERE key = 'source'",
+                    params![huge],
+                )
+                .expect("oversized value");
+        }
+        let error = SqliteSignatureStore::open(&path).expect_err("oversized value");
+        assert!(matches!(error, SignatureError::Invalid(_)));
+
+        let path = dir.path().join("oversized-key.db");
+        tampered_database(&path);
+        {
+            let connection = aegis_database::open_read_write(&path).expect("read-write open");
+            connection
+                .execute(
+                    "INSERT INTO metadata (key, value) VALUES (?1, '1')",
+                    params!["k".repeat(MAX_TEXT_LEN + 1)],
+                )
+                .expect("oversized key");
+        }
+        let error = SqliteSignatureStore::open(&path).expect_err("oversized key");
+        assert!(matches!(error, SignatureError::Invalid(_)));
+    }
+
+    #[test]
+    fn oversized_signature_fields_are_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("oversized-signature.db");
+        tampered_database(&path);
+        let huge = "x".repeat(MAX_TEXT_LEN + 1);
+        {
+            let connection = aegis_database::open_read_write(&path).expect("read-write open");
+            connection
+                .execute(
+                    "INSERT INTO signatures (sha256, name, severity, confidence, source) \
+                     VALUES (?1, ?2, 1, 50, 'unit-test')",
+                    params![digest(1).as_bytes().as_slice(), huge],
+                )
+                .expect("oversized name");
+            connection
+                .execute(
+                    "INSERT INTO signatures (sha256, name, severity, confidence, source) \
+                     VALUES (?1, 'Ok.Name', 1, 50, ?2)",
+                    params![digest(2).as_bytes().as_slice(), huge],
+                )
+                .expect("oversized source");
+            connection
+                .execute(
+                    "INSERT INTO signatures (sha256, name, severity, confidence, source) \
+                     VALUES (?1, 'Huge.Digest', 1, 50, 'unit-test')",
+                    params![vec![0u8; 1024]],
+                )
+                .expect("oversized digest");
+            connection
+                .execute(
+                    "UPDATE metadata SET value = '3' WHERE key = 'signature_count'",
+                    [],
+                )
+                .expect("fix count");
+        }
+
+        let store = SqliteSignatureStore::open(&path).expect("metadata is valid");
+        for byte in [1u8, 2] {
+            let error = store.lookup(&digest(byte)).expect_err("oversized text");
+            assert!(matches!(error, SignatureError::Invalid(_)));
+        }
+
+        // A lookup can never match an oversized digest (the query parameter is
+        // 32 bytes), so exercise the row mapper directly.
+        let connection = aegis_database::open_read_only(&path).expect("read-only open");
+        let mut statement = connection
+            .prepare(
+                "SELECT id, sha256, name, severity, confidence, source, first_seen, last_verified \
+                 FROM signatures WHERE name = 'Huge.Digest'",
+            )
+            .expect("prepare");
+        let mut rows = statement.query([]).expect("query");
+        let row = rows.next().expect("one row").expect("row");
+        let error = signature_from_row(row).expect_err("oversized digest");
+        assert!(matches!(error, SignatureError::Invalid(_)));
+    }
 }

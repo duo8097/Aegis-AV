@@ -173,6 +173,34 @@ without checking them against known hashes. Failing closed is the only honest
 option. YARA rules remain optional because they are an additional layer, not a
 replacement for the native database.
 
+## ADR-015: PE extraction scope for M1
+
+Decision (2026-12-22): the M1 PE layer exposes only bounded metadata:
+machine, subsystem, timestamp, entry point, image base, per-section name,
+sizes, characteristics and entropy, import/export counts, Authenticode
+presence, overlay size and a resource summary (data-entry count, depth-limited
+flag). It does not retain import/export names, the debug/PDB path, TLS callback
+data or resource names/strings, even though `object` can read them.
+
+Why: every string in a PE file is attacker-controlled and becomes a place to
+allocate, copy and later log unbounded data. Counts and presence flags are
+enough for the M1 heuristics (no imports, unsigned binary, high-entropy
+section, large overlay, deep resources), so keeping only bounded data shrinks
+the parser's attack surface. Section names are the single exception: they are
+kept, truncated to 256 bytes and lossily decoded, because the suspicious-name
+heuristic needs them. Section entropy is computed over a bounded sample
+(1 MiB per section, 16 MiB per file), because sections can overlap and the
+full-slice computation was a CPU amplification vector.
+
+Deferred: richer extraction (PDB path, TLS callbacks, import/export names,
+resource strings) returns when a heuristic or report actually consumes it,
+with its own bounds and tests.
+
+Also deferred: the YARA rule-set hash manifest. The design says rules stay
+files with a hash manifest, but M1 only loads reviewed local rules; the
+manifest belongs to the M5 signed-update work, which will cover both the
+signature database and the rule set.
+
 ## Open questions (need owner approval)
 
 - Signature database format details and update trust model (M1/M5).

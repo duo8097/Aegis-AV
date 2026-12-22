@@ -57,8 +57,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "signature_record"
-path = "fuzz_targets/signature_record.rs"
+name = "manifest_parse"
+path = "fuzz_targets/manifest_parse.rs"
 test = false
 doc = false
 bench = false

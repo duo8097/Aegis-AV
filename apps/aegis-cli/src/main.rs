@@ -171,7 +171,10 @@ fn scan(path: &Path, config: &Config) -> CliExitCode {
     let engine = match aegis_detection::default_engine(config) {
         Ok(engine) => engine,
         Err(error) => {
-            eprintln!("failed to initialize detection engine: {error}");
+            eprintln!(
+                "failed to initialize detection engine: {}",
+                sanitize(&error.to_string())
+            );
             return CliExitCode::Error;
         }
     };
@@ -179,7 +182,7 @@ fn scan(path: &Path, config: &Config) -> CliExitCode {
     let report = match aegis_scanner::scan_path(path, config, &engine) {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("scan failed: {error}");
+            eprintln!("scan failed: {}", sanitize(&error.to_string()));
             return CliExitCode::Error;
         }
     };
@@ -231,6 +234,16 @@ fn render_report(report: &ScanReport) -> String {
         "summary: {} file(s), {malicious} malicious, {suspicious} suspicious, {clean} clean, {unknown} unknown, {incomplete} incomplete",
         report.files.len()
     );
+    if report.excluded_reparse_points > 0 {
+        let _ = writeln!(
+            output,
+            "excluded reparse points: {}",
+            report.excluded_reparse_points
+        );
+    }
+    for warning in &report.warnings {
+        let _ = writeln!(output, "warning: {}", sanitize(warning));
+    }
     output
 }
 
@@ -239,7 +252,7 @@ fn render_file(output: &mut String, file: &FileReport) {
     let _ = writeln!(
         output,
         "{}: {} / {}",
-        file.path.display(),
+        sanitize(&file.path.display().to_string()),
         status_label(file.status),
         verdict_label(file.verdict)
     );
@@ -253,17 +266,48 @@ fn render_file(output: &mut String, file: &FileReport) {
         let _ = writeln!(
             output,
             "  detection: {} [{}] severity={} confidence={} ({}) - {}",
-            detection.name,
+            sanitize(&detection.name),
             source_label(detection.source),
             severity_label(detection.severity),
             detection.confidence.get(),
-            detection.rule_id,
-            detection.description
+            sanitize(&detection.rule_id),
+            sanitize(&detection.description)
         );
     }
     for error in &file.errors {
-        let _ = writeln!(output, "  error: {error}");
+        let _ = writeln!(output, "  error: {}", sanitize(error));
     }
+}
+
+/// Escape control and format characters in untrusted text.
+///
+/// Paths, detection names, descriptions and error messages can be derived from
+/// attacker-controlled files. Raw control characters would let them rewrite
+/// the terminal (escape sequences, carriage returns, bidirectional overrides),
+/// so they are rendered in their escaped form instead.
+fn sanitize(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || is_format_control(ch) {
+            output.extend(ch.escape_debug());
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+/// Bidirectional and zero-width format characters that can reorder or hide
+/// terminal output.
+fn is_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 fn status_label(status: ScanStatus) -> &'static str {
@@ -416,7 +460,11 @@ mod tests {
     }
 
     fn report(files: Vec<FileReport>) -> ScanReport {
-        ScanReport { files }
+        ScanReport {
+            files,
+            excluded_reparse_points: 0,
+            warnings: Vec::new(),
+        }
     }
 
     #[test]
@@ -479,8 +527,64 @@ mod tests {
 
     #[test]
     fn run_scan_of_a_missing_path_is_an_error() {
-        let cli = Cli::try_parse_from(["aegis", "scan", "samples"]).expect("scan should parse");
-        assert_eq!(run(cli.command, &Config::default()), CliExitCode::Error);
+        // Give the engine a real database and manifest, so the only possible
+        // failure left is the missing scan path itself.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let database = dir.path().join("signatures.db");
+        let manifest = aegis_detection::bootstrap::sidecar_manifest_path(&database);
+        aegis_signatures::SignatureDatabaseBuilder::new("test-1", "tests")
+            .build_with_manifest(&database, &manifest)
+            .expect("build signature database");
+        let config = Config {
+            signature_db: Some(database),
+            ..Config::default()
+        };
+
+        let missing = dir.path().join("does-not-exist");
+        assert!(!missing.exists(), "the scan path must really be missing");
+        let cli = Cli::try_parse_from([
+            std::ffi::OsString::from("aegis"),
+            std::ffi::OsString::from("scan"),
+            missing.into_os_string(),
+        ])
+        .expect("scan should parse");
+        assert_eq!(run(cli.command, &config), CliExitCode::Error);
+    }
+
+    #[test]
+    fn sanitize_escapes_control_and_format_characters() {
+        assert_eq!(sanitize("\u{1b}[31mred"), "\\u{1b}[31mred");
+        assert_eq!(sanitize("line\nbreak"), "line\\nbreak");
+        assert_eq!(sanitize("carriage\rreturn"), "carriage\\rreturn");
+        assert_eq!(sanitize("nul\0byte"), "nul\\0byte");
+        assert_eq!(sanitize("bidi\u{202e}override"), "bidi\\u{202e}override");
+        assert_eq!(
+            sanitize("plain/path/file.txt"),
+            "plain/path/file.txt",
+            "ordinary text must be left untouched"
+        );
+    }
+
+    #[test]
+    fn rendered_report_escapes_untrusted_strings() {
+        let mut file = report_file(ScanStatus::Partial, Verdict::Unknown);
+        file.path = PathBuf::from("evil\u{1b}[2J.bin");
+        file.errors.push("bad\nline".to_owned());
+        file.detections = vec![aegis_common::Detection {
+            rule_id: "rule\u{1b}]0;title".to_owned(),
+            name: "Name\nInjected".to_owned(),
+            severity: Severity::High,
+            confidence: aegis_common::Confidence::new(80),
+            source: aegis_common::DetectionSource::Yara,
+            description: "desc\0with nul".to_owned(),
+        }];
+
+        let rendered = render_report(&report(vec![file]));
+        assert!(!rendered.contains('\u{1b}'), "raw ESC leaked: {rendered}");
+        assert!(!rendered.contains('\0'), "raw NUL leaked: {rendered}");
+        assert!(rendered.contains("Name\\nInjected"), "{rendered}");
+        assert!(rendered.contains("bad\\nline"), "{rendered}");
+        assert!(rendered.contains("evil\\u{1b}[2J.bin"), "{rendered}");
     }
 
     #[test]

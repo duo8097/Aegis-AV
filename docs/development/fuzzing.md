@@ -1,7 +1,7 @@
 # Fuzzing
 
 Aegis parses attacker-controlled data (scanned files, YARA rules, signature
-records, JSON configuration). Fuzzing is how we check that those parsers never
+manifests, JSON configuration). Fuzzing is how we check that those parsers never
 panic, hang or allocate without bound. See
 [`docs/threat-model/parsers.md`](../threat-model/parsers.md) for the threats
 this addresses.
@@ -30,10 +30,16 @@ The workspace itself stays on stable; nightly is only for the `fuzz/` crate.
 | `pe_parse` | Arbitrary bytes | `aegis_heuristics::pe::parse` PE extraction | panic; allocate from untrusted sizes; loop forever |
 | `yara_compile` | Arbitrary bytes | Compiling rule text with YARA-X | panic |
 | `yara_scan` | Arbitrary bytes | Scanning bytes with a fixed rule set | panic; hang |
-| `signature_record` | Arbitrary bytes | Parsing a signature database record | panic |
+| `manifest_parse` | Arbitrary bytes | `aegis_signatures::DatabaseManifest::parse` (sidecar manifest text) | panic; allocate without bound |
 
 List them with `cargo fuzz list` (from `fuzz/`). Every new parser should get a
 target, or extend an existing one.
+
+SQLite row parsing is **not** fuzzed: SQLite itself is fuzzed upstream, and our
+row mapping in `aegis-signatures` is unit-tested against tampered databases
+(oversized text/blob values, out-of-range severity/confidence). The
+`manifest_parse` target covers the text manifest that is verified before the
+database is opened.
 
 ## Running
 

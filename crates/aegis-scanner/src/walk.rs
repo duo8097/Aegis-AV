@@ -29,7 +29,7 @@ pub struct WalkEntry {
 }
 
 /// Classification of a walked entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalkEntryKind {
     /// A regular file.
     File,
@@ -37,6 +37,14 @@ pub enum WalkEntryKind {
     Directory,
     /// A symbolic link, junction or other reparse point excluded by policy.
     ExcludedReparsePoint,
+    /// An entry that could not be inspected, read or scanned (a directory
+    /// whose contents cannot be listed, a non-regular file, ...). The reason
+    /// is recorded so the scanner reports it as skipped instead of silently
+    /// dropping it.
+    Unreadable(String),
+    /// A directory whose contents were not walked because
+    /// [`WalkOptions::max_depth`] was reached.
+    DepthLimit,
 }
 
 /// Walk policy.
@@ -79,7 +87,9 @@ pub enum WalkError {
 /// traversed - including when the root itself is a link. With it, a reparse
 /// point is followed only when its canonical target stays inside the
 /// canonical root and was not visited yet; otherwise it is reported as
-/// excluded. Unreadable entries below the root are logged and skipped.
+/// excluded. Unreadable entries below the root are reported as
+/// [`WalkEntryKind::Unreadable`] instead of being silently dropped, and a
+/// directory at the depth cap is reported as [`WalkEntryKind::DepthLimit`].
 ///
 /// # Errors
 /// Returns [`WalkError`] if the root cannot be inspected or read.
@@ -104,13 +114,14 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((path, depth)) = stack.pop() {
+        let is_root = path.as_path() == root;
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(source) if path.as_path() == root => {
+            Err(source) if is_root => {
                 return Err(WalkError::Io { path, source });
             }
             Err(source) => {
-                tracing::warn!(path = %path.display(), error = %source, "skipping unreadable entry");
+                entries.push(unreadable(&path, format!("metadata: {source}")));
                 continue;
             }
         };
@@ -173,7 +184,12 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
                     kind: WalkEntryKind::Directory,
                 });
                 if depth < options.max_depth {
-                    push_children(&path, depth, &mut stack);
+                    push_children(&path, depth, is_root, &mut stack, &mut entries)?;
+                } else {
+                    entries.push(WalkEntry {
+                        path,
+                        kind: WalkEntryKind::DepthLimit,
+                    });
                 }
             } else if target.is_file() {
                 entries.push(WalkEntry {
@@ -200,7 +216,12 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
                 kind: WalkEntryKind::Directory,
             });
             if depth < options.max_depth {
-                push_children(&path, depth, &mut stack);
+                push_children(&path, depth, is_root, &mut stack, &mut entries)?;
+            } else {
+                entries.push(WalkEntry {
+                    path,
+                    kind: WalkEntryKind::DepthLimit,
+                });
             }
         } else if metadata.is_file() {
             entries.push(WalkEntry {
@@ -208,7 +229,7 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
                 kind: WalkEntryKind::File,
             });
         } else {
-            tracing::debug!(path = %path.display(), "skipping non-regular entry");
+            entries.push(unreadable(&path, "not a regular file".to_owned()));
         }
     }
 
@@ -220,12 +241,29 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
 ///
 /// Names are sorted and pushed in reverse so the stack pops them in ascending
 /// order, which makes the traversal deterministic.
-fn push_children(path: &Path, depth: usize, stack: &mut Vec<(PathBuf, usize)>) {
+///
+/// A failure to read the root directory is fatal, because the user explicitly
+/// asked to scan it. Deeper failures are recorded as
+/// [`WalkEntryKind::Unreadable`] entries so the report can mark the scan
+/// incomplete instead of pretending the missing subtree was clean.
+fn push_children(
+    path: &Path,
+    depth: usize,
+    is_root: bool,
+    stack: &mut Vec<(PathBuf, usize)>,
+    entries: &mut Vec<WalkEntry>,
+) -> Result<(), WalkError> {
     let read_dir = match std::fs::read_dir(path) {
         Ok(read_dir) => read_dir,
         Err(source) => {
-            tracing::warn!(path = %path.display(), error = %source, "cannot read directory");
-            return;
+            if is_root {
+                return Err(WalkError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            entries.push(unreadable(path, format!("cannot read directory: {source}")));
+            return Ok(());
         }
     };
 
@@ -234,7 +272,16 @@ fn push_children(path: &Path, depth: usize, stack: &mut Vec<(PathBuf, usize)>) {
         match entry {
             Ok(entry) => names.push(entry.file_name()),
             Err(source) => {
-                tracing::warn!(path = %path.display(), error = %source, "skipping unreadable directory entry");
+                if is_root {
+                    return Err(WalkError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+                entries.push(unreadable(
+                    path,
+                    format!("cannot read directory entry: {source}"),
+                ));
             }
         }
     }
@@ -243,6 +290,15 @@ fn push_children(path: &Path, depth: usize, stack: &mut Vec<(PathBuf, usize)>) {
     let child_depth = depth.saturating_add(1);
     for name in names.into_iter().rev() {
         stack.push((path.join(name), child_depth));
+    }
+    Ok(())
+}
+
+/// An entry that could not be scanned, with the reason kept for the report.
+fn unreadable(path: &Path, reason: String) -> WalkEntry {
+    WalkEntry {
+        path: path.to_path_buf(),
+        kind: WalkEntryKind::Unreadable(reason),
     }
 }
 
@@ -321,7 +377,7 @@ mod tests {
         entries
             .iter()
             .find(|entry| entry.path == path)
-            .map(|entry| entry.kind)
+            .map(|entry| entry.kind.clone())
     }
 
     fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
@@ -598,6 +654,12 @@ mod tests {
         );
         assert_eq!(kind_of(&entries, &level1), Some(WalkEntryKind::Directory));
         assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == level1 && entry.kind == WalkEntryKind::DepthLimit),
+            "hitting the depth cap must be surfaced, not silently dropped"
+        );
+        assert!(
             !entries.iter().any(|entry| entry.path == level2),
             "entries below the depth cap must not be enumerated"
         );
@@ -627,6 +689,72 @@ mod tests {
             Err(WalkError::Io { path, .. }) => assert_eq!(path, missing),
             other => panic!("expected WalkError::Io, got {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_root_is_an_error() {
+        let dir = root_dir();
+        let locked = dir.path().join("locked");
+        create_dir(&locked);
+        let Some(_denied) = crate::test_support::DeniedRead::new(&locked) else {
+            eprintln!("skipping unreadable_root_is_an_error: could not deny read access");
+            return;
+        };
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("skipping unreadable_root_is_an_error: the deny ACE did not take effect");
+            return;
+        }
+
+        match walk(&locked, &policy(false)) {
+            Err(WalkError::Io { path, .. }) => assert_eq!(path, locked),
+            other => panic!("expected WalkError::Io for an unreadable root, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_nested_directory_is_surfaced() {
+        let dir = root_dir();
+        let locked = dir.path().join("locked");
+        create_dir(&locked);
+        let visible = dir.path().join("visible.txt");
+        write_file(&visible, b"data");
+        let Some(_denied) = crate::test_support::DeniedRead::new(&locked) else {
+            eprintln!(
+                "skipping unreadable_nested_directory_is_surfaced: could not deny read access"
+            );
+            return;
+        };
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!(
+                "skipping unreadable_nested_directory_is_surfaced: the deny ACE did not take effect"
+            );
+            return;
+        }
+
+        let entries = walk(dir.path(), &policy(false)).expect("walk should succeed");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == locked
+                    && matches!(entry.kind, WalkEntryKind::Unreadable(_))),
+            "an unreadable nested directory must be surfaced, got {entries:?}"
+        );
+        assert_eq!(kind_of(&entries, &visible), Some(WalkEntryKind::File));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_root_is_surfaced() {
+        // `/dev/null` is a character device: not a file, directory or link.
+        let entries = walk(Path::new("/dev/null"), &policy(false)).expect("walk should succeed");
+        assert_eq!(entries.len(), 1);
+        assert!(
+            matches!(entries[0].kind, WalkEntryKind::Unreadable(_)),
+            "a non-regular root must be surfaced, got {:?}",
+            entries[0].kind
+        );
     }
 
     #[cfg(windows)]

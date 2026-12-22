@@ -151,7 +151,9 @@ CREATE INDEX signatures_sha256 ON signatures(sha256);
 M1 verifies the database SHA-256 against a sidecar manifest before opening it;
 M5 adds Ed25519 signatures and rollback protection. Updates are atomic (temp
 file, fsync, rename) and keep the previous file for rollback. YARA rules stay
-files under `rules/yara/` with a hash manifest. Provenance and license of every
+files under `rules/yara/`; the hash manifest for them is **not** implemented in
+M1 and is deferred to the M5 signed-update work (ADR-015), which will sign the
+rule set together with the signature database. Provenance and license of every
 imported signature set are mandatory metadata.
 
 ## PE parsing
@@ -159,11 +161,20 @@ imported signature set are mandatory metadata.
 `object` provides memory-safe structure parsing. Our `aegis-heuristics::pe` layer
 extracts, with checked arithmetic and fixed caps: machine, subsystem, timestamp,
 entry point, image base, sections (name, sizes, characteristics, entropy),
-imports/exports (counts and names), resource summary, debug/PDB path, TLS
-callbacks, Authenticode presence, overlay size and packed indicators. Caps:
-96 sections, 4096 imports/exports, 256-byte names, resource depth 8. The parser
-never recurses without bound and never trusts a size field before checking it
-against the remaining buffer.
+import/export counts, Authenticode presence, overlay size and a resource summary
+(data-entry count and a depth-limited flag). M1 deliberately does not retain
+import/export names, the debug/PDB path, TLS callback data or resource strings
+(ADR-015): counts and presence flags are what the heuristics consume, and every
+retained string is attacker-controlled data. Section names are the one string
+kept, truncated to 256 bytes.
+
+Caps: 96 sections, 4096 imports/exports, 256-byte names, resource depth 8.
+Section entropy is computed over a bounded sample, never a full raw slice: at
+most 1 MiB per section and 16 MiB per file, because sections may overlap and a
+crafted header could otherwise force byte counting quadratic in the file size.
+Once the total budget is exhausted, later sections report entropy 0 instead of
+being read. The parser never recurses without bound and never trusts a size
+field before checking it against the remaining buffer.
 
 ## YARA
 
@@ -207,7 +218,7 @@ Separate `fuzz/` crate (not a workspace member), nightly toolchain:
 - `yara_compile` - arbitrary bytes as rule text.
 - `yara_scan` - arbitrary bytes scanned with a fixed rule set.
 - `config_parse` - arbitrary bytes as JSON configuration.
-- `signature_record` - arbitrary bytes as a signature database record.
+- `manifest_parse` - arbitrary bytes as a signature database manifest.
 
 CI adds a `fuzz-smoke` job on **ubuntu-latest** (nightly): build all targets and
 run each for a bounded number of runs/time. Full fuzzing stays local/scheduled.

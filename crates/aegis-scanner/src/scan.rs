@@ -17,7 +17,7 @@ use aegis_detection::{DetectionEngine, EngineOutcome, ScanInput};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::walk::{walk, WalkEntryKind, WalkError, WalkOptions};
+use crate::walk::{walk, WalkEntry, WalkEntryKind, WalkError, WalkOptions};
 
 /// Size of one streaming read buffer.
 const READ_CHUNK: usize = 1024 * 1024;
@@ -38,6 +38,12 @@ pub enum ScanError {
 pub struct ScanReport {
     /// One entry per file that was examined or skipped.
     pub files: Vec<FileReport>,
+    /// Reparse points excluded by the walk policy. Informational only: they
+    /// do not make the scan incomplete.
+    pub excluded_reparse_points: usize,
+    /// Informational notes about the walk (excluded paths, ...). They never
+    /// affect the exit code.
+    pub warnings: Vec<String>,
 }
 
 impl ScanReport {
@@ -73,8 +79,10 @@ pub fn hash_bytes(data: &[u8]) -> Sha256Digest {
 ///
 /// Directories are walked with the policy from `config` (`follow_links`,
 /// depth cap). Reparse points excluded by the walk policy are informational
-/// and produce no report. Every regular file becomes one [`FileReport`],
-/// returned sorted by path.
+/// and produce no report - unless the root itself is one, which yields a
+/// skipped report so the scan does not look successful. Unreadable entries and
+/// depth-limit drops are likewise reported as skipped files. Every regular file
+/// becomes one [`FileReport`], returned sorted by path.
 ///
 /// # Errors
 /// Returns [`ScanError`] when the scan cannot be started at all, for example
@@ -98,20 +106,86 @@ fn scan_path_with<E: AnalysisEngine + ?Sized>(
         ..WalkOptions::default()
     };
     let entries = walk(path, &options)?;
+    Ok(scan_entries(
+        entries,
+        path,
+        options.max_depth,
+        config,
+        engine,
+    ))
+}
 
-    let mut paths: Vec<PathBuf> = entries
-        .into_iter()
-        .filter_map(|entry| match entry.kind {
-            WalkEntryKind::File => Some(entry.path),
-            WalkEntryKind::Directory | WalkEntryKind::ExcludedReparsePoint => None,
-        })
-        .collect();
+/// Turn walk entries into a report.
+///
+/// Regular files are scanned. Unreadable entries and depth-limit drops become
+/// `Skipped` reports, so an incomplete walk is never presented as a clean
+/// scan. Excluded reparse points are informational and only counted.
+fn scan_entries<E: AnalysisEngine + ?Sized>(
+    entries: Vec<WalkEntry>,
+    root: &Path,
+    max_depth: usize,
+    config: &Config,
+    engine: &E,
+) -> ScanReport {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut problems: Vec<FileReport> = Vec::new();
+    let mut excluded_reparse_points: usize = 0;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut root_kind: Option<WalkEntryKind> = None;
+
+    for entry in entries {
+        if entry.path == root && root_kind.is_none() {
+            root_kind = Some(entry.kind.clone());
+        }
+        match entry.kind {
+            WalkEntryKind::File => paths.push(entry.path),
+            WalkEntryKind::Directory => {}
+            WalkEntryKind::ExcludedReparsePoint => {
+                excluded_reparse_points = excluded_reparse_points.saturating_add(1);
+                warnings.push(format!("excluded reparse point: {}", entry.path.display()));
+            }
+            WalkEntryKind::Unreadable(reason) => {
+                problems.push(skipped_file(&entry.path, None, reason));
+            }
+            WalkEntryKind::DepthLimit => {
+                problems.push(skipped_file(
+                    &entry.path,
+                    None,
+                    format!("directory exceeds max_depth ({max_depth}); contents not scanned"),
+                ));
+            }
+        }
+    }
+
+    // An explicitly requested root that produced nothing scannable must not
+    // look like a successful empty scan.
+    match root_kind {
+        Some(WalkEntryKind::ExcludedReparsePoint) => problems.push(skipped_file(
+            root,
+            None,
+            "root is a reparse point excluded by the walk policy".to_owned(),
+        )),
+        Some(
+            WalkEntryKind::File
+            | WalkEntryKind::Directory
+            | WalkEntryKind::Unreadable(_)
+            | WalkEntryKind::DepthLimit,
+        ) => {}
+        None => problems.push(skipped_file(root, None, "not a regular file".to_owned())),
+    }
+
     paths.sort();
     paths.dedup();
 
-    Ok(ScanReport {
-        files: scan_files(&paths, config, engine),
-    })
+    let mut files = scan_files(&paths, config, engine);
+    files.extend(problems);
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+
+    ScanReport {
+        files,
+        excluded_reparse_points,
+        warnings,
+    }
 }
 
 /// The part of a detection engine the scan core depends on.
@@ -120,11 +194,18 @@ fn scan_path_with<E: AnalysisEngine + ?Sized>(
 /// depending on the aggregation engine, which is owned by another workstream.
 trait AnalysisEngine: Sync {
     fn analyze(&self, input: &ScanInput<'_>) -> EngineOutcome;
+
+    /// Run only detectors that do not need the file contents.
+    fn analyze_digest(&self, path: &Path, sha256: Sha256Digest) -> EngineOutcome;
 }
 
 impl AnalysisEngine for DetectionEngine {
     fn analyze(&self, input: &ScanInput<'_>) -> EngineOutcome {
         self.scan(input)
+    }
+
+    fn analyze_digest(&self, path: &Path, sha256: Sha256Digest) -> EngineOutcome {
+        self.scan_digest(path, sha256)
     }
 }
 
@@ -256,15 +337,7 @@ fn stream_and_scan<E: AnalysisEngine + ?Sized>(
         } else {
             "analysis buffer truncated; PE/YARA analysis skipped".to_owned()
         };
-        return FileReport {
-            path: path.to_path_buf(),
-            sha256: Some(sha256),
-            size: Some(total),
-            status: ScanStatus::Partial,
-            verdict: Verdict::Unknown,
-            detections: Vec::new(),
-            errors: vec![reason],
-        };
+        return digest_only_report(path, sha256, total, reason, engine);
     }
 
     let input = ScanInput {
@@ -306,6 +379,60 @@ fn stream_and_scan<E: AnalysisEngine + ?Sized>(
     }
 }
 
+/// Report for a file whose contents were not (fully) analyzed.
+///
+/// Digest-only detectors still run, so hash signatures are not missed just
+/// because PE/YARA analysis was skipped. The status is always `Partial` and a
+/// clean digest outcome becomes `Unknown`: the contents were not analyzed.
+fn digest_only_report<E: AnalysisEngine + ?Sized>(
+    path: &Path,
+    sha256: Sha256Digest,
+    size: u64,
+    reason: String,
+    engine: &E,
+) -> FileReport {
+    let outcome = match catch_unwind(AssertUnwindSafe(|| engine.analyze_digest(path, sha256))) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return FileReport {
+                path: path.to_path_buf(),
+                sha256: Some(sha256),
+                size: Some(size),
+                status: ScanStatus::Partial,
+                verdict: Verdict::Unknown,
+                detections: Vec::new(),
+                errors: vec![reason, "detection engine panicked".to_owned()],
+            };
+        }
+    };
+
+    let mut errors = outcome.errors;
+    // The engine already explains why content detectors were skipped; keep the
+    // scanner's reason only when the outcome does not mention it.
+    let reason_recorded = errors.iter().any(|error| {
+        error.contains("max_analysis_size") || error.contains("analysis buffer truncated")
+    });
+    if !reason_recorded {
+        errors.push(reason);
+    }
+
+    let verdict = if outcome.verdict == Verdict::Clean {
+        Verdict::Unknown
+    } else {
+        outcome.verdict
+    };
+
+    FileReport {
+        path: path.to_path_buf(),
+        sha256: Some(sha256),
+        size: Some(size),
+        status: ScanStatus::Partial,
+        verdict,
+        detections: outcome.detections,
+        errors,
+    }
+}
+
 /// A report for a file that was not analyzed at all.
 fn skipped_file(path: &Path, size: Option<u64>, error: String) -> FileReport {
     FileReport {
@@ -329,17 +456,21 @@ mod tests {
 
     use super::*;
 
-    /// Engine double: returns a fixed outcome and counts how often it ran.
+    /// Engine double: returns fixed outcomes and counts how often it ran.
     struct MockEngine {
         outcome: EngineOutcome,
+        digest_outcome: EngineOutcome,
         calls: AtomicUsize,
+        digest_calls: AtomicUsize,
     }
 
     impl MockEngine {
         fn new(outcome: EngineOutcome) -> Self {
             Self {
+                digest_outcome: outcome.clone(),
                 outcome,
                 calls: AtomicUsize::new(0),
+                digest_calls: AtomicUsize::new(0),
             }
         }
 
@@ -380,12 +511,21 @@ mod tests {
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+
+        fn digest_calls(&self) -> usize {
+            self.digest_calls.load(Ordering::SeqCst)
+        }
     }
 
     impl AnalysisEngine for MockEngine {
         fn analyze(&self, _input: &ScanInput<'_>) -> EngineOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.outcome.clone()
+        }
+
+        fn analyze_digest(&self, _path: &Path, _sha256: Sha256Digest) -> EngineOutcome {
+            self.digest_calls.fetch_add(1, Ordering::SeqCst);
+            self.digest_outcome.clone()
         }
     }
 
@@ -465,7 +605,9 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Malicious);
         assert_eq!(report.detections.len(), 1);
         assert!(ScanReport {
-            files: vec![report]
+            files: vec![report],
+            excluded_reparse_points: 0,
+            warnings: Vec::new(),
         }
         .has_malicious());
     }
@@ -519,10 +661,11 @@ mod tests {
             report.errors
         );
         assert_eq!(engine.calls(), 0, "an oversized file must not be analyzed");
+        assert_eq!(engine.digest_calls(), 0);
     }
 
     #[test]
-    fn file_between_limits_is_hash_only_partial() {
+    fn file_between_limits_runs_digest_detectors_and_stays_partial() {
         let dir = tempdir();
         let contents = [7u8; 10];
         let path = write_file(&dir, "middle.bin", &contents);
@@ -530,11 +673,15 @@ mod tests {
 
         let report = scan_file(&path, &limited_config(100, 4), &engine);
         assert_eq!(report.status, ScanStatus::Partial);
-        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(
+            report.verdict,
+            Verdict::Malicious,
+            "hash detections above the analysis limit must be kept"
+        );
         assert_ne!(report.verdict, Verdict::Clean);
         assert_eq!(report.sha256, Some(hash_bytes(&contents)));
         assert_eq!(report.size, Some(10));
-        assert!(report.detections.is_empty());
+        assert_eq!(report.detections.len(), 1);
         assert!(
             report
                 .errors
@@ -548,6 +695,23 @@ mod tests {
             0,
             "PE/YARA detectors must not run between the limits"
         );
+        assert_eq!(
+            engine.digest_calls(),
+            1,
+            "digest detectors must still run between the limits"
+        );
+    }
+
+    #[test]
+    fn file_between_limits_with_clean_digest_is_unknown_not_clean() {
+        let dir = tempdir();
+        let path = write_file(&dir, "middle.bin", &[7u8; 10]);
+        let engine = MockEngine::clean();
+
+        let report = scan_file(&path, &limited_config(100, 4), &engine);
+        assert_eq!(report.status, ScanStatus::Partial);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(engine.digest_calls(), 1);
     }
 
     #[test]
@@ -652,26 +816,29 @@ mod tests {
         }
     }
 
+    /// Create a symbolic link to `target`, or return the platform error.
+    fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::other("symbolic links are unsupported"))
+        }
+    }
+
     #[test]
     fn excluded_reparse_points_do_not_produce_reports() {
         let dir = tempdir();
         let target = write_file(&dir, "target.txt", b"data");
         let link = dir.path().join("link.txt");
-        let created = {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target, &link)
-            }
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::symlink_file(&target, &link)
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                Err(std::io::Error::other("symbolic links are unsupported"))
-            }
-        };
-        if let Err(error) = created {
+        if let Err(error) = file_symlink(&target, &link) {
             eprintln!("skipping excluded_reparse_points_do_not_produce_reports: {error}");
             return;
         }
@@ -681,6 +848,119 @@ mod tests {
             scan_path_with(dir.path(), &test_config(), &engine).expect("scan should succeed");
         assert_eq!(report.files.len(), 1, "only the real file is scanned");
         assert_eq!(report.files[0].path, target);
+        assert_eq!(report.excluded_reparse_points, 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("link.txt")),
+            "the exclusion must be surfaced informationally: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn excluded_root_produces_a_skipped_report() {
+        let dir = tempdir();
+        let target = write_file(&dir, "target.txt", b"data");
+        let link = dir.path().join("link.txt");
+        if let Err(error) = file_symlink(&target, &link) {
+            eprintln!("skipping excluded_root_produces_a_skipped_report: {error}");
+            return;
+        }
+
+        let engine = MockEngine::clean();
+        let report = scan_path_with(&link, &test_config(), &engine).expect("scan should succeed");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, link);
+        assert_eq!(report.files[0].status, ScanStatus::Skipped);
+        assert_eq!(report.files[0].verdict, Verdict::Unknown);
+        assert!(!report.files[0].errors.is_empty());
+        assert!(report.has_incomplete(), "an excluded root must exit 5");
+        assert_eq!(report.excluded_reparse_points, 1);
+        assert_eq!(engine.calls(), 0);
+    }
+
+    #[test]
+    fn root_without_any_entry_is_a_skipped_report() {
+        let dir = tempdir();
+        let engine = MockEngine::clean();
+
+        // A root that is neither a file, a directory nor a link (for example a
+        // device) yields no walk entry.
+        let report = scan_entries(Vec::new(), dir.path(), 64, &test_config(), &engine);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, dir.path());
+        assert_eq!(report.files[0].status, ScanStatus::Skipped);
+        assert_eq!(report.files[0].verdict, Verdict::Unknown);
+        assert!(report.has_incomplete(), "an unscannable root must exit 5");
+    }
+
+    #[test]
+    fn depth_limit_entries_become_skipped_reports() {
+        let dir = tempdir();
+        let deep = dir.path().join("deep");
+        std::fs::create_dir(&deep).expect("deep directory");
+        let entries = vec![
+            WalkEntry {
+                path: dir.path().to_path_buf(),
+                kind: WalkEntryKind::Directory,
+            },
+            WalkEntry {
+                path: deep.clone(),
+                kind: WalkEntryKind::Directory,
+            },
+            WalkEntry {
+                path: deep.clone(),
+                kind: WalkEntryKind::DepthLimit,
+            },
+        ];
+        let engine = MockEngine::clean();
+
+        let report = scan_entries(entries, dir.path(), 1, &test_config(), &engine);
+        assert!(
+            report.files.iter().any(|file| file.path == deep
+                && file.status == ScanStatus::Skipped
+                && file.verdict == Verdict::Unknown
+                && file.errors.iter().any(|error| error.contains("max_depth"))),
+            "depth-limit drops must be reported: {:?}",
+            report.files
+        );
+        assert!(report.has_incomplete());
+        assert_eq!(engine.calls(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_nested_directory_is_reported_as_skipped() {
+        let dir = tempdir();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("locked directory");
+        let Some(_denied) = crate::test_support::DeniedRead::new(&locked) else {
+            eprintln!(
+                "skipping unreadable_nested_directory_is_reported_as_skipped: could not deny read access"
+            );
+            return;
+        };
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!(
+                "skipping unreadable_nested_directory_is_reported_as_skipped: the deny ACE did not take effect"
+            );
+            return;
+        }
+
+        let engine = MockEngine::clean();
+        let report =
+            scan_path_with(dir.path(), &test_config(), &engine).expect("scan should succeed");
+        assert!(
+            report.files.iter().any(|file| file.path == locked
+                && file.status == ScanStatus::Skipped
+                && file.verdict == Verdict::Unknown
+                && !file.errors.is_empty()),
+            "an unreadable directory must become a skipped report: {:?}",
+            report.files
+        );
+        assert!(report.has_incomplete());
     }
 
     #[test]

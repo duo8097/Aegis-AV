@@ -73,6 +73,23 @@ fn sample(dir: &Path, name: &str, contents: &[u8]) -> (PathBuf, PathBuf) {
     (samples, dir.join("signatures.db"))
 }
 
+/// Create a symbolic link to `target`, or return the platform error.
+fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::other("symbolic links are unsupported"))
+    }
+}
+
 #[test]
 fn version_exits_successfully() {
     aegis()
@@ -175,6 +192,72 @@ fn scan_file_above_analysis_limit_is_incomplete() {
         .assert()
         .code(INCOMPLETE)
         .stdout(predicate::str::contains("partial"));
+}
+
+#[test]
+fn scan_signature_above_analysis_limit_exits_malicious() {
+    let dir = tempdir();
+    // Sixteen bytes: hashed, but above the four-byte analysis limit.
+    let contents = [0x41u8; 16];
+    let (samples, database) = sample(dir.path(), "medium.bin", &contents);
+    write_database(
+        dir.path(),
+        vec![SignatureRecord {
+            sha256: aegis_scanner::hash_bytes(&contents),
+            name: "Above-Limit".to_owned(),
+            severity: Severity::High,
+            confidence: Confidence::new(90),
+            source: "tests".to_owned(),
+            first_seen: None,
+            last_verified: None,
+        }],
+    );
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({
+            "signature_db": database,
+            "max_file_size": 64,
+            "max_analysis_size": 4,
+            "memory_budget": 16,
+        })
+        .to_string(),
+    );
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&samples)
+        .assert()
+        .code(MALICIOUS)
+        .stdout(predicate::str::contains("malicious"));
+}
+
+#[test]
+fn scan_of_an_excluded_symlink_root_is_incomplete() {
+    let dir = tempdir();
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"data").expect("write target");
+    let link = dir.path().join("link.txt");
+    if let Err(error) = file_symlink(&target, &link) {
+        eprintln!("skipping scan_of_an_excluded_symlink_root_is_incomplete: {error}");
+        return;
+    }
+
+    write_database(dir.path(), Vec::new());
+    let config = write_config(
+        dir.path(),
+        &serde_json::json!({ "signature_db": dir.path().join("signatures.db") }).to_string(),
+    );
+
+    aegis()
+        .arg("--config")
+        .arg(&config)
+        .arg("scan")
+        .arg(&link)
+        .assert()
+        .code(INCOMPLETE)
+        .stdout(predicate::str::contains("skipped"));
 }
 
 #[test]

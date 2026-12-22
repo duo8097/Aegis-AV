@@ -2,23 +2,24 @@
 
 ## Purpose and scope
 
-This document describes the assets, trust boundaries, attacker profiles and threats for Aegis AV, and records which mitigations are planned. It is a living design document: it covers the whole planned product, but most controls are **planned**, because M0 contains only the workspace, shared types and the CLI foundation.
+This document describes the assets, trust boundaries, attacker profiles and threats for Aegis AV, and records which mitigations are planned. It is a living design document: it covers the whole planned product, but most controls are **planned**, because M1 contains the workspace, shared types, the CLI and the on-demand detection engine only.
 
-**What M0 covers:**
+**What M1 covers:**
 
-- A Rust workspace and stub crates.
-- `aegis-common`: configuration schema (`log_level`, `log_file`, `data_dir`, strict unknown-field rejection), loading and validation, error types, and logging initialization. These are implemented for the CLI in M0; service-side hardening is planned.
-- A CLI foundation (`aegis version`, `aegis config check`, placeholder `aegis scan`).
+- A Rust workspace with the M1 detection crates implemented (`aegis-common`, `aegis-database`, `aegis-signatures`, `aegis-heuristics`, `aegis-detection`, `aegis-scanner`) and later-milestone crates as stubs.
+- `aegis-common`: strict configuration (logging, data directory, scan limits, memory budget, YARA and signature paths), error types, detection vocabulary and logging.
+- Bounded SHA-256 hashing, a manifest-verified SQLite signature database, bounded PE metadata extraction and heuristics, YARA-X scanning and detection aggregation.
+- A scanner with a deterministic walker (reparse-point policy) and a CLI (`aegis version`, `aegis config check`, `aegis scan <path>` with exit codes 0/1/2/3/4/5).
 - Workspace lint policy that denies `unsafe_code`.
 
-**What does not exist yet:** the Windows service, named-pipe IPC, quarantine, update manager, detection engine, file parsers, kernel driver, dashboard and installer. Threats against those components are analyzed as design intent and are marked `Planned (Mx)`.
+**What does not exist yet:** the Windows service, named-pipe IPC, quarantine, update manager, real-time protection, kernel driver, dashboard and installer. Threats against those components are analyzed as design intent and are marked `Planned (Mx)`.
 
 ## How to read the threat tables
 
 | Status | Meaning |
 |---|---|
-| **Implemented (M0)** | The control exists in the repository today. |
-| **Partial (M0)** | A schema, type or stub exists, but the control is incomplete. |
+| **Implemented (Mx)** | The control exists in the repository today. |
+| **Partial (Mx)** | Some of the control exists, but it is incomplete. |
 | **Planned (Mx)** | Designed for the named milestone; not present yet. |
 | **Deferred** | Acknowledged but not scheduled. |
 | **Accepted** | Residual risk knowingly accepted for now. |

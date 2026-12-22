@@ -72,7 +72,7 @@ rustup toolchain install nightly
 cargo install cargo-fuzz --locked
 
 cd fuzz
-cargo fuzz list                                              # config_parse, pe_parse, signature_record, yara_compile, yara_scan
+cargo fuzz list                                              # config_parse, pe_parse, manifest_parse, yara_compile, yara_scan
 cargo fuzz run pe_parse                                      # runs until you stop it
 cargo fuzz run pe_parse -- -runs=2000 -max_total_time=60     # bounded smoke run
 ```

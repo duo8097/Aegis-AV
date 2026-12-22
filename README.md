@@ -8,15 +8,15 @@ See [PLAN.md](PLAN.md) for the full architecture and roadmap.
 
 ## Status
 
-**M1 (Detection Engine) in progress. Not production ready.**
+**M1 (Detection Engine) implemented, not yet verified by CI. Not production ready.**
 
 M1 is local, on-demand file detection: SHA-256 hashing, a native SQLite signature database, YARA rules through YARA-X, bounded PE metadata parsing, detection aggregation and per-file reports. It adds no real-time protection, quarantine, service or remediation.
 
-The M1 crates and interfaces are in place, but the milestone is not finished. As of this writing:
+As of this writing:
 
-- `aegis scan <path>` still exits with code 3 until the scanner workstream wires it to the detection engine.
-- Detection aggregation and the YARA-X wrapper are implemented; scan orchestration and directory walking (`aegis-scanner`), PE metadata extraction (`aegis-heuristics`), signature loading (`aegis-signatures`) and the engine bootstrap are still stubs.
-- Fuzz targets exist for every parser, but targets whose parser is still a stub (for example `pe_parse` and `signature_record`) do not exercise real parsing yet.
+- `aegis scan <path>` is implemented end to end: directory walking, bounded reading and hashing, hash signatures, optional YARA rules, PE heuristics, aggregation, per-file reports and the documented exit codes (`0`/`1`/`2`/`3`/`4`/`5`; `3` is reserved for a recognized but unimplemented command).
+- The M1 crates (`aegis-scanner`, `aegis-detection`, `aegis-heuristics`, `aegis-signatures`, `aegis-database`) are implemented; the remaining crates are stubs.
+- CI has not yet run against this M1 state, so treat it as implemented but unverified until the pipeline is green.
 
 Do not rely on Aegis AV to protect a machine today.
 
@@ -48,7 +48,7 @@ docs/                 Architecture, security, development and threat-model docum
 installer/            Installer (planned)
 ```
 
-`apps/aegis-cli` and `crates/aegis-common` are implemented; the M1 crates (`aegis-detection`, `aegis-heuristics`, `aegis-signatures`, `aegis-database`, `aegis-scanner`) are being filled in, and the remaining crates are stubs that fix the workspace layout.
+`apps/aegis-cli` and `crates/aegis-common` are implemented, as are the M1 crates (`aegis-detection`, `aegis-heuristics`, `aegis-signatures`, `aegis-database`, `aegis-scanner`); the remaining crates are stubs that fix the workspace layout.
 
 ## Requirements
 
@@ -88,7 +88,7 @@ aegis scan <path>
 |---|---|
 | `aegis version` | Prints the CLI version. |
 | `aegis config check` | Loads and validates the JSON configuration and reports the result. With no `--config`, a missing `aegis.json` falls back to built-in defaults; with `--config <PATH>`, a missing file is an error even if it is named `aegis.json`. It also initializes logging, so a configured log sink must be usable. |
-| `aegis scan <path>` | Scans a file or directory and prints a per-file report, then exits with the scan status (see below). Until the M1 scanner wiring lands it reports that scanning is not implemented and exits with code 3. |
+| `aegis scan <path>` | Scans a file or directory and prints a per-file report plus a summary, then exits with the scan status (see below). A signature database and its sidecar manifest must be provisioned: a missing or invalid database is a runtime error (exit `1`), not a scan without hash detection. |
 
 Exit codes:
 
@@ -101,7 +101,7 @@ Exit codes:
 | `4` | Malicious detected. |
 | `5` | Scan incomplete (skipped or partial files) and no malicious detection. |
 
-Code `4` wins over `5`, and `5` wins over `0`: a scan that could not fully analyze its input never exits `0`. See [docs/security/detection-policy.md](docs/security/detection-policy.md) for the full verdict and exit-code policy.
+Code `4` wins over `5`, and `5` wins over `0`: a scan that could not fully analyze its input never exits `0`. Code `3` is reserved for a command that is recognized but not implemented; `aegis scan` is implemented and returns `0`, `1`, `4` or `5`. See [docs/security/detection-policy.md](docs/security/detection-policy.md) for the full verdict and exit-code policy.
 
 ## Configuration
 

@@ -29,6 +29,26 @@ const MAX_INLINE_RULE_BYTES: usize = 1024 * 1024;
 /// Longest description copied from rule metadata, in characters.
 const MAX_DESCRIPTION_CHARS: usize = 512;
 
+/// Rule-id of the synthetic detection appended when the match cap hides rules.
+const MATCH_LIMIT_RULE_ID: &str = "yara:match-limit";
+
+/// Loader bounds, grouped so tests can exercise them with small values.
+#[derive(Debug, Clone, Copy)]
+struct LoadLimits {
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_files: usize,
+    max_depth: usize,
+}
+
+/// The production loader bounds.
+const LOAD_LIMITS: LoadLimits = LoadLimits {
+    max_file_bytes: MAX_RULE_FILE_BYTES,
+    max_total_bytes: MAX_TOTAL_RULE_BYTES,
+    max_files: MAX_RULE_FILES,
+    max_depth: MAX_RULE_DEPTH,
+};
+
 /// Severity assumed when a rule carries no usable `severity` metadata.
 const DEFAULT_SEVERITY: Severity = Severity::Medium;
 /// Confidence assumed when a rule carries no usable `confidence` metadata.
@@ -39,7 +59,15 @@ const DEFAULT_CONFIDENCE: u8 = 60;
 pub struct YaraLimits {
     /// Maximum time spent scanning one file.
     pub timeout: Duration,
-    /// Maximum number of matches kept per file.
+    /// Maximum number of matching rules reported per file; `0` means unlimited.
+    ///
+    /// When non-zero this is also passed to
+    /// `yara_x::Scanner::max_matches_per_pattern`, because YARA-X offers no
+    /// reporting-only cap. That per-pattern cap limits how many matches are
+    /// tracked, so a rule that counts matches (`#a > n`) can evaluate
+    /// differently under a small cap. When the cap truncates the reported rules,
+    /// a synthetic `yara:match-limit` detection is appended so truncation is
+    /// never silent.
     pub max_matches: usize,
 }
 
@@ -83,15 +111,29 @@ impl YaraDetector {
     /// # Errors
     /// Returns [`YaraError`] if rules cannot be read or compiled.
     pub fn load(dir: &Path, limits: YaraLimits) -> Result<Self, YaraError> {
-        let files = collect_rule_files(dir)?;
+        Self::load_with_limits(dir, limits, LOAD_LIMITS)
+    }
+
+    /// [`Self::load`] with explicit loader bounds, so tests can use small ones.
+    fn load_with_limits(
+        dir: &Path,
+        limits: YaraLimits,
+        load_limits: LoadLimits,
+    ) -> Result<Self, YaraError> {
+        let files = collect_rule_files(dir, &load_limits)?;
         let mut compiler = yara_x::Compiler::new();
+        // `include` resolves against the process cwd and reads without a size
+        // bound, bypassing the caps below (and doing filesystem I/O inside the
+        // compile fuzz target), so it is always disabled.
+        compiler.enable_includes(false);
         let mut total = 0_u64;
 
         for file in files {
-            let remaining = MAX_TOTAL_RULE_BYTES
+            let remaining = load_limits
+                .max_total_bytes
                 .checked_sub(total)
                 .ok_or_else(|| YaraError::Yara("rule set size limit exceeded".to_owned()))?;
-            let bytes = read_rule_file(&file, remaining)?;
+            let bytes = read_rule_file(&file, remaining, &load_limits)?;
             let read = u64::try_from(bytes.len())
                 .map_err(|_| YaraError::Yara("rule file length overflow".to_owned()))?;
             total = total
@@ -126,6 +168,10 @@ impl YaraDetector {
     fn scan_bytes(&self, data: &[u8]) -> Result<Vec<Detection>, YaraError> {
         let mut scanner = yara_x::Scanner::new(&self.rules);
         scanner.set_timeout(self.limits.timeout);
+        // YARA-X has no reporting-only cap: `max_matches_per_pattern` also
+        // bounds tracked matches, so it can change count-based conditions and
+        // `0` would reject every match. Only set it when a cap was requested;
+        // `0` means unlimited (see `YaraLimits::max_matches`).
         if self.limits.max_matches > 0 {
             scanner.max_matches_per_pattern(self.limits.max_matches);
         }
@@ -135,9 +181,18 @@ impl YaraDetector {
             other => YaraError::Yara(other.to_string()),
         })?;
 
+        let cap = self.limits.max_matches;
         let mut detections = Vec::new();
-        for rule in results.matching_rules().take(self.limits.max_matches) {
+        let mut truncated = false;
+        for rule in results.matching_rules() {
+            if cap > 0 && detections.len() >= cap {
+                truncated = true;
+                break;
+            }
             detections.push(detection_from_rule(&rule));
+        }
+        if truncated {
+            detections.push(match_limit_detection(cap));
         }
         Ok(detections)
     }
@@ -173,10 +228,27 @@ fn compile_source(source: &[u8]) -> Result<yara_x::Rules, YaraError> {
         )));
     }
     let mut compiler = yara_x::Compiler::new();
+    // See `YaraDetector::load_with_limits`: includes are unbounded filesystem
+    // reads resolved against the process cwd, so they stay disabled here too.
+    compiler.enable_includes(false);
     compiler
         .add_source(source)
         .map_err(|err| YaraError::Yara(err.to_string()))?;
     Ok(compiler.build())
+}
+
+/// Synthetic detection that makes match-cap truncation visible.
+fn match_limit_detection(limit: usize) -> Detection {
+    Detection {
+        rule_id: MATCH_LIMIT_RULE_ID.to_owned(),
+        name: "YARA match limit reached".to_owned(),
+        severity: Severity::Info,
+        confidence: Confidence::new(0),
+        source: DetectionSource::Yara,
+        description: format!(
+            "YARA match limit of {limit} reached; additional matching rules were omitted"
+        ),
+    }
 }
 
 /// Convert one matching YARA rule into a [`Detection`].
@@ -257,14 +329,15 @@ fn description_from_meta(value: &yara_x::MetaValue<'_>) -> Option<String> {
 }
 
 /// Walk `dir` iteratively and return all rule files in sorted order.
-fn collect_rule_files(dir: &Path) -> Result<Vec<PathBuf>, YaraError> {
+fn collect_rule_files(dir: &Path, limits: &LoadLimits) -> Result<Vec<PathBuf>, YaraError> {
     let mut files = Vec::new();
     let mut pending = vec![(dir.to_path_buf(), 0_usize)];
 
     while let Some((current, depth)) = pending.pop() {
-        if depth > MAX_RULE_DEPTH {
+        if depth > limits.max_depth {
             return Err(YaraError::Yara(format!(
-                "rule directory nesting exceeds {MAX_RULE_DEPTH} levels"
+                "rule directory nesting exceeds {} levels",
+                limits.max_depth
             )));
         }
 
@@ -282,9 +355,10 @@ fn collect_rule_files(dir: &Path) -> Result<Vec<PathBuf>, YaraError> {
             }
         }
 
-        if files.len() > MAX_RULE_FILES {
+        if files.len() > limits.max_files {
             return Err(YaraError::Yara(format!(
-                "more than {MAX_RULE_FILES} rule files"
+                "more than {} rule files",
+                limits.max_files
             )));
         }
 
@@ -307,8 +381,8 @@ fn is_rule_file(path: &Path) -> bool {
 }
 
 /// Read one rule file, never exceeding `remaining` bytes (the caller's share
-/// of the total budget) or [`MAX_RULE_FILE_BYTES`].
-fn read_rule_file(path: &Path, remaining: u64) -> Result<Vec<u8>, YaraError> {
+/// of the total budget) or `LoadLimits::max_file_bytes`.
+fn read_rule_file(path: &Path, remaining: u64, limits: &LoadLimits) -> Result<Vec<u8>, YaraError> {
     let file = fs::File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -318,7 +392,7 @@ fn read_rule_file(path: &Path, remaining: u64) -> Result<Vec<u8>, YaraError> {
         )));
     }
 
-    let allowed = metadata.len().min(remaining).min(MAX_RULE_FILE_BYTES);
+    let allowed = metadata.len().min(remaining).min(limits.max_file_bytes);
     if metadata.len() > allowed {
         return Err(YaraError::Yara(format!(
             "rule file exceeds the size limit: {}",
@@ -340,12 +414,16 @@ fn read_rule_file(path: &Path, remaining: u64) -> Result<Vec<u8>, YaraError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use aegis_common::{Confidence, DetectionSource, Severity, Sha256Digest};
 
-    use super::{compile_rules, YaraDetector, YaraLimits, MAX_INLINE_RULE_BYTES};
+    use super::{
+        collect_rule_files, compile_rules, LoadLimits, YaraDetector, YaraError, YaraLimits,
+        LOAD_LIMITS, MATCH_LIMIT_RULE_ID, MAX_INLINE_RULE_BYTES,
+    };
     use crate::engine::{Detector, ScanInput};
 
     /// The EICAR test marker, assembled at runtime so it is never committed.
@@ -381,6 +459,48 @@ mod tests {
             std::process::id()
         ));
         path
+    }
+
+    /// Write a rule file, creating parent directories as needed.
+    fn write_rule(dir: &Path, relative: &str, source: &str) {
+        let path = dir.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create rule directory");
+        }
+        std::fs::write(path, source).expect("write rule file");
+    }
+
+    /// Assert that loading failed with a [`YaraError::Yara`] mentioning `needle`.
+    fn expect_yara_error(result: Result<YaraDetector, YaraError>, needle: &str) {
+        match result {
+            Err(YaraError::Yara(message)) => {
+                assert!(message.contains(needle), "unexpected error: {message}");
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("expected an error containing {needle:?}"),
+        }
+    }
+
+    /// Serializes the one test that changes the process working directory.
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores the original working directory when dropped.
+    struct CurrentDirGuard {
+        original: PathBuf,
+    }
+
+    impl CurrentDirGuard {
+        fn enter(dir: &Path) -> Self {
+            let original = std::env::current_dir().expect("current directory");
+            std::env::set_current_dir(dir).expect("enter temp directory");
+            Self { original }
+        }
+    }
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original);
+        }
     }
 
     #[test]
@@ -546,7 +666,7 @@ rule bad_meta {
     }
 
     #[test]
-    fn match_cap_limits_detections() {
+    fn match_cap_truncation_is_reported() {
         let source = br#"
 rule one { condition: true }
 rule two { condition: true }
@@ -558,6 +678,190 @@ rule three { condition: true }
         };
         let detector = YaraDetector::from_source(source, limits).expect("rules compile");
         let detections = detector.detect(&input_for(b"")).expect("scan succeeds");
-        assert_eq!(detections.len(), 2);
+
+        assert_eq!(detections.len(), 3);
+        let (marker, reported) = detections.split_last().expect("non-empty");
+        assert_eq!(marker.rule_id, MATCH_LIMIT_RULE_ID);
+        assert_eq!(marker.source, DetectionSource::Yara);
+        assert_eq!(marker.severity, Severity::Info);
+        assert_eq!(marker.confidence, Confidence::new(0));
+        assert!(marker.description.contains('2'));
+
+        assert_eq!(reported.len(), 2);
+        let mut ids: Vec<&str> = reported.iter().map(|d| d.rule_id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| matches!(*id, "one" | "two" | "three")));
+    }
+
+    #[test]
+    fn zero_match_cap_is_unlimited() {
+        let source = br#"
+rule one { condition: true }
+rule two { condition: true }
+rule three { condition: true }
+"#;
+        let limits = YaraLimits {
+            timeout: Duration::from_secs(5),
+            max_matches: 0,
+        };
+        let detector = YaraDetector::from_source(source, limits).expect("rules compile");
+        let detections = detector.detect(&input_for(b"")).expect("scan succeeds");
+
+        assert_eq!(detections.len(), 3);
+        assert!(detections.iter().all(|d| d.rule_id != MATCH_LIMIT_RULE_ID));
+    }
+
+    #[test]
+    fn zero_match_cap_keeps_count_based_conditions() {
+        // A non-zero `max_matches` is also a per-pattern cap, which can hide
+        // occurrences from `#a`; `0` leaves YARA-X's default tracking intact.
+        let source = br#"
+rule counted {
+  strings: $a = "ab"
+  condition: #a == 3
+}
+"#;
+        let limits = YaraLimits {
+            timeout: Duration::from_secs(5),
+            max_matches: 0,
+        };
+        let detector = YaraDetector::from_source(source, limits).expect("rules compile");
+        let detections = detector
+            .detect(&input_for(b"ababab"))
+            .expect("scan succeeds");
+
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].rule_id, "counted");
+    }
+
+    #[test]
+    fn include_is_rejected_even_when_file_exists() {
+        let _lock = CWD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = unique_temp_dir("include");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        write_rule(&dir, "x.yar", "rule included { condition: true }");
+        write_rule(
+            &dir,
+            "outer.yar",
+            "include \"x.yar\"\nrule outer { condition: true }",
+        );
+        let _cwd = CurrentDirGuard::enter(&dir);
+
+        let inline = compile_rules(b"include \"x.yar\"\nrule outer { condition: true }");
+        assert!(
+            inline.is_err(),
+            "include must be rejected for inline sources"
+        );
+
+        let loaded = YaraDetector::load(&dir, YaraLimits::default());
+        expect_yara_error(loaded, "include");
+
+        drop(_cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_single_rule_file() {
+        let dir = unique_temp_dir("max-file");
+        let source = format!(
+            "rule big {{ condition: true }}\n{}",
+            "// padding\n".repeat(8)
+        );
+        write_rule(&dir, "big.yar", &source);
+
+        let limits = LoadLimits {
+            max_file_bytes: 64,
+            ..LOAD_LIMITS
+        };
+        expect_yara_error(
+            YaraDetector::load_with_limits(&dir, YaraLimits::default(), limits),
+            "size limit",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_rule_set_over_total_size() {
+        let dir = unique_temp_dir("max-total");
+        write_rule(&dir, "a.yar", "rule a { condition: true }");
+        write_rule(&dir, "b.yar", "rule b { condition: true }");
+
+        let limits = LoadLimits {
+            max_file_bytes: 1024,
+            max_total_bytes: 40,
+            ..LOAD_LIMITS
+        };
+        expect_yara_error(
+            YaraDetector::load_with_limits(&dir, YaraLimits::default(), limits),
+            "size limit",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_too_many_rule_files() {
+        let dir = unique_temp_dir("max-files");
+        for name in ["a", "b", "c"] {
+            write_rule(
+                &dir,
+                &format!("{name}.yar"),
+                &format!("rule {name} {{ condition: true }}"),
+            );
+        }
+
+        let limits = LoadLimits {
+            max_files: 2,
+            ..LOAD_LIMITS
+        };
+        expect_yara_error(
+            YaraDetector::load_with_limits(&dir, YaraLimits::default(), limits),
+            "more than 2 rule files",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_rule_directory_nesting() {
+        let dir = unique_temp_dir("max-depth");
+        write_rule(&dir, "a/b/c.yar", "rule c { condition: true }");
+
+        let limits = LoadLimits {
+            max_depth: 1,
+            ..LOAD_LIMITS
+        };
+        expect_yara_error(
+            YaraDetector::load_with_limits(&dir, YaraLimits::default(), limits),
+            "nesting exceeds",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_rule_files_are_collected_in_sorted_order() {
+        let dir = unique_temp_dir("order");
+        write_rule(&dir, "z.yar", "rule z { condition: true }");
+        write_rule(&dir, "a.yar", "rule a { condition: true }");
+        write_rule(&dir, "nested/m.yara", "rule m { condition: true }");
+        write_rule(&dir, "nested/deep/b.yar", "rule b { condition: true }");
+        write_rule(&dir, "ignored.txt", "not a rule");
+
+        let files = collect_rule_files(&dir, &LOAD_LIMITS).expect("collects");
+        let expected = vec![
+            dir.join("a.yar"),
+            dir.join("nested").join("deep").join("b.yar"),
+            dir.join("nested").join("m.yara"),
+            dir.join("z.yar"),
+        ];
+        assert_eq!(files, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
