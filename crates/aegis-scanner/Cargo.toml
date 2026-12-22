@@ -1,6 +1,6 @@
 [package]
 name = "aegis-scanner"
-description = "File and directory scanning (M2)."
+description = "File and directory scanning (M1)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+aegis-common.workspace = true
+aegis-detection.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

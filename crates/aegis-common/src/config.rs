@@ -74,6 +74,31 @@ pub struct Config {
     /// (for example `C:\ProgramData\Aegis`); the [`Default`] value is only a
     /// fallback for development and unconfigured runs.
     pub data_dir: PathBuf,
+    /// Hard cap for streamed hashing and signature lookup, in bytes.
+    ///
+    /// Larger files are reported as skipped, never as clean.
+    pub max_file_size: u64,
+    /// Cap for the in-memory buffer handed to PE and YARA detectors, in bytes.
+    ///
+    /// Must not exceed [`Config::max_file_size`]. Larger files are hashed but
+    /// only partially analyzed.
+    pub max_analysis_size: u64,
+    /// Memory budget shared by all scan workers, in bytes.
+    ///
+    /// Worker concurrency is derived from this and
+    /// [`Config::max_analysis_size`] (see [`Config::scan_workers`]).
+    pub memory_budget: u64,
+    /// Directory containing YARA rules. `None` disables YARA detection.
+    ///
+    /// A relative path is resolved against [`Config::data_dir`].
+    pub yara_rules_dir: Option<PathBuf>,
+    /// Signature database file. `None` uses `<data_dir>/signatures/aegis.db`.
+    ///
+    /// A relative path is resolved against [`Config::data_dir`].
+    pub signature_db: Option<PathBuf>,
+    /// Whether directory walks follow symbolic links, junctions and other
+    /// reparse points.
+    pub follow_links: bool,
 }
 
 impl Default for Config {
@@ -82,6 +107,12 @@ impl Default for Config {
             log_level: LogLevel::Info,
             log_file: None,
             data_dir: default_data_dir(),
+            max_file_size: 128 * 1024 * 1024,
+            max_analysis_size: 16 * 1024 * 1024,
+            memory_budget: 256 * 1024 * 1024,
+            yara_rules_dir: None,
+            signature_db: None,
+            follow_links: false,
         }
     }
 }
@@ -190,17 +221,21 @@ impl Config {
     ///
     /// - `data_dir` must not be empty and must be absolute, so that data is
     ///   never written relative to the current working directory.
-    /// - when `log_file` is set, it must not be empty and must name a file,
-    ///   i.e. it must not end in a directory separator.
-    /// - a relative `log_file` must stay inside `data_dir`, so it must not
-    ///   contain a `Prefix`, `RootDir` or `ParentDir` component (on Windows
-    ///   this rejects `\logs\a.log` and `C:logs\a.log`). An absolute
-    ///   `log_file` is allowed and used unchanged.
+    /// - `max_file_size`, `max_analysis_size` and `memory_budget` must be
+    ///   positive; `max_analysis_size` must not exceed `max_file_size`, and
+    ///   `memory_budget` must be at least `max_analysis_size`.
+    /// - when `log_file`, `signature_db` or `yara_rules_dir` is set, it must
+    ///   not be empty; the first two must name a file, i.e. not end in a
+    ///   directory separator.
+    /// - a relative path in those fields must stay inside `data_dir`, so it
+    ///   must not contain a `Prefix`, `RootDir` or `ParentDir` component (on
+    ///   Windows this rejects `\logs\a.log` and `C:logs\a.log`). Absolute paths
+    ///   are allowed and used unchanged.
     ///
     /// # Errors
     /// Returns [`ConfigError::Invalid`] when a path is empty, `data_dir` is
-    /// relative, a log file path does not point at a file name, or a relative
-    /// log file path escapes `data_dir`.
+    /// relative, a size limit is inconsistent, a log/database path does not
+    /// point at a file name, or a relative path escapes `data_dir`.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
@@ -215,31 +250,42 @@ impl Config {
             )));
         }
 
+        if self.max_file_size == 0 {
+            return Err(ConfigError::Invalid(
+                "max_file_size must be greater than zero".to_owned(),
+            ));
+        }
+
+        if self.max_analysis_size == 0 {
+            return Err(ConfigError::Invalid(
+                "max_analysis_size must be greater than zero".to_owned(),
+            ));
+        }
+
+        if self.max_analysis_size > self.max_file_size {
+            return Err(ConfigError::Invalid(format!(
+                "max_analysis_size ({}) must not exceed max_file_size ({})",
+                self.max_analysis_size, self.max_file_size
+            )));
+        }
+
+        if self.memory_budget < self.max_analysis_size {
+            return Err(ConfigError::Invalid(format!(
+                "memory_budget ({}) must be at least max_analysis_size ({})",
+                self.memory_budget, self.max_analysis_size
+            )));
+        }
+
         if let Some(log_file) = &self.log_file {
-            if log_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "log_file must not be empty when set".to_owned(),
-                ));
-            }
-            if log_file.file_name().is_none() || ends_with_separator(log_file) {
-                return Err(ConfigError::Invalid(format!(
-                    "log_file must include a file name, got `{}`",
-                    log_file.display()
-                )));
-            }
-            if log_file.is_relative()
-                && log_file.components().any(|component| {
-                    matches!(
-                        component,
-                        Component::Prefix(_) | Component::RootDir | Component::ParentDir
-                    )
-                })
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "relative log_file must stay inside data_dir, got `{}`",
-                    log_file.display()
-                )));
-            }
+            validate_contained_path("log_file", log_file, true)?;
+        }
+
+        if let Some(signature_db) = &self.signature_db {
+            validate_contained_path("signature_db", signature_db, true)?;
+        }
+
+        if let Some(rules_dir) = &self.yara_rules_dir {
+            validate_contained_path("yara_rules_dir", rules_dir, false)?;
         }
 
         Ok(())
@@ -266,6 +312,89 @@ impl Config {
             self.data_dir.join(log_file)
         })
     }
+
+    /// Resolve the signature database path.
+    ///
+    /// Uses [`Config::signature_db`] when set (relative paths against
+    /// [`Config::data_dir`]), otherwise `<data_dir>/signatures/aegis.db`.
+    #[must_use]
+    pub fn signature_db_path(&self) -> PathBuf {
+        match &self.signature_db {
+            Some(path) if path.is_absolute() => path.clone(),
+            Some(path) => self.data_dir.join(path),
+            None => self.data_dir.join("signatures").join("aegis.db"),
+        }
+    }
+
+    /// Resolve the YARA rules directory, if configured.
+    ///
+    /// A relative [`Config::yara_rules_dir`] is resolved against
+    /// [`Config::data_dir`].
+    #[must_use]
+    pub fn yara_rules_path(&self) -> Option<PathBuf> {
+        self.yara_rules_dir.as_ref().map(|path| {
+            if path.is_absolute() {
+                path.clone()
+            } else {
+                self.data_dir.join(path)
+            }
+        })
+    }
+
+    /// Number of concurrent scan workers allowed by the memory budget.
+    ///
+    /// Each worker may hold one analysis buffer plus parser/YARA overhead, so
+    /// two times [`Config::max_analysis_size`] is charged per worker. The
+    /// result is at least 1 and at most the available parallelism.
+    #[must_use]
+    pub fn scan_workers(&self) -> usize {
+        let per_worker = self.max_analysis_size.saturating_mul(2).max(1);
+        let by_budget = usize::try_from(self.memory_budget / per_worker)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        by_budget.min(cpus)
+    }
+}
+
+/// Validate an optional path field that is resolved against `data_dir`.
+///
+/// Rejects empty values, paths without a file name when `must_name_file` is
+/// set, and relative paths that could escape `data_dir` (`Prefix`, `RootDir`
+/// or `ParentDir` components).
+fn validate_contained_path(
+    field: &str,
+    path: &Path,
+    must_name_file: bool,
+) -> Result<(), ConfigError> {
+    if path.as_os_str().is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "{field} must not be empty when set"
+        )));
+    }
+
+    if must_name_file && (path.file_name().is_none() || ends_with_separator(path)) {
+        return Err(ConfigError::Invalid(format!(
+            "{field} must include a file name, got `{}`",
+            path.display()
+        )));
+    }
+
+    if path.is_relative()
+        && path.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
+        return Err(ConfigError::Invalid(format!(
+            "relative {field} must stay inside data_dir, got `{}`",
+            path.display()
+        )));
+    }
+
+    Ok(())
 }
 
 /// Whether `path` ends in a directory separator.
@@ -309,6 +438,7 @@ mod tests {
             log_level: LogLevel::Info,
             log_file: None,
             data_dir: absolute_data_dir(),
+            ..Config::default()
         }
     }
 
@@ -331,6 +461,7 @@ mod tests {
             log_level: LogLevel::Warn,
             log_file: Some(PathBuf::from("logs").join("aegis.log")),
             data_dir: absolute_data_dir(),
+            ..Config::default()
         };
         let json = serde_json::to_string(&config).expect("configuration should serialize");
         let parsed: Config = serde_json::from_str(&json).expect("configuration should deserialize");
@@ -665,5 +796,101 @@ mod tests {
             ..valid_config()
         };
         assert_eq!(config.log_file_path(), Some(log_file));
+    }
+
+    #[test]
+    fn default_scan_limits_are_documented_values() {
+        let config = Config::default();
+        assert_eq!(config.max_file_size, 128 * 1024 * 1024);
+        assert_eq!(config.max_analysis_size, 16 * 1024 * 1024);
+        assert_eq!(config.memory_budget, 256 * 1024 * 1024);
+        assert_eq!(config.yara_rules_dir, None);
+        assert_eq!(config.signature_db, None);
+        assert!(!config.follow_links);
+        config.validate().expect("defaults must be valid");
+    }
+
+    #[test]
+    fn inconsistent_size_limits_are_rejected() {
+        let cases = [
+            Config {
+                max_file_size: 0,
+                ..valid_config()
+            },
+            Config {
+                max_analysis_size: 0,
+                ..valid_config()
+            },
+            Config {
+                max_file_size: 10,
+                max_analysis_size: 11,
+                ..valid_config()
+            },
+            Config {
+                max_analysis_size: 50,
+                memory_budget: 49,
+                ..valid_config()
+            },
+        ];
+        for config in cases {
+            assert!(
+                matches!(config.validate(), Err(ConfigError::Invalid(_))),
+                "expected an invalid configuration for {config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signature_db_path_defaults_under_data_dir() {
+        let config = valid_config();
+        assert_eq!(
+            config.signature_db_path(),
+            config.data_dir.join("signatures").join("aegis.db")
+        );
+
+        let config = Config {
+            signature_db: Some(PathBuf::from("custom.db")),
+            ..valid_config()
+        };
+        assert_eq!(
+            config.signature_db_path(),
+            config.data_dir.join("custom.db")
+        );
+
+        let absolute = absolute_data_dir().join("abs.db");
+        let config = Config {
+            signature_db: Some(absolute.clone()),
+            ..valid_config()
+        };
+        assert_eq!(config.signature_db_path(), absolute);
+    }
+
+    #[test]
+    fn yara_rules_path_resolves_against_data_dir() {
+        assert_eq!(valid_config().yara_rules_path(), None);
+
+        let config = Config {
+            yara_rules_dir: Some(PathBuf::from("rules")),
+            ..valid_config()
+        };
+        assert_eq!(
+            config.yara_rules_path(),
+            Some(config.data_dir.join("rules"))
+        );
+    }
+
+    #[test]
+    fn scan_workers_is_bounded_by_budget_and_cpus() {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let workers = valid_config().scan_workers();
+        assert!((1..=cpus).contains(&workers));
+
+        let tiny = Config {
+            max_file_size: 1,
+            max_analysis_size: 1,
+            memory_budget: 1,
+            ..valid_config()
+        };
+        assert_eq!(tiny.scan_workers(), 1);
     }
 }

@@ -5,7 +5,7 @@ Thanks for your interest. Aegis AV is an early-stage (M0) project, so the archit
 ## Prerequisites
 
 - Windows 10 or 11, x64 (the only supported development and runtime platform today).
-- Rust stable. The workspace declares MSRV 1.85 in `Cargo.toml`; newer stable toolchains work.
+- Rust stable. The workspace declares MSRV 1.95 in `Cargo.toml`; newer stable toolchains work.
 - A linker: either the MSVC Build Tools (Visual Studio Build Tools with the C++ workload) or a GNU toolchain such as the `x86_64-pc-windows-gnu` target.
 - Git.
 
@@ -40,7 +40,7 @@ cargo build --workspace --locked
 
 Run them locally before pushing. Formatting fixes can be applied automatically with `cargo fmt --all`.
 
-CI also has an MSRV job that builds the workspace with Rust 1.85 (`cargo build --workspace --all-targets --locked`). Keep the declared MSRV honest: do not raise it without updating `Cargo.toml`, the CI job and `docs/development/decisions.md` together.
+CI also has an MSRV job that builds the workspace with Rust 1.95 (`cargo build --workspace --all-targets --locked`). Keep the declared MSRV honest: do not raise it without updating `Cargo.toml`, the CI job and `docs/development/decisions.md` together.
 
 ## Code style
 

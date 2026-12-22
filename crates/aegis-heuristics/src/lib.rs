@@ -1,3 +1,3 @@
-//! Static heuristics (M1).
-//!
-//! Placeholder crate: the implementation lands in a later milestone.
+//! Static heuristics and bounded PE metadata extraction.
+
+pub mod pe;

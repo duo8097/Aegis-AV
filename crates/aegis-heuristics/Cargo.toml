@@ -1,6 +1,6 @@
 [package]
 name = "aegis-heuristics"
-description = "Static heuristics (M1)."
+description = "Static heuristics and PE metadata parsing (M1)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+aegis-common.workspace = true
+object.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

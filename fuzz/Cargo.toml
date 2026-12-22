@@ -1,0 +1,64 @@
+[package]
+name = "aegis-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[dependencies.aegis-common]
+path = "../crates/aegis-common"
+
+[dependencies.aegis-detection]
+path = "../crates/aegis-detection"
+
+[dependencies.aegis-heuristics]
+path = "../crates/aegis-heuristics"
+
+[dependencies.aegis-signatures]
+path = "../crates/aegis-signatures"
+
+# Separate workspace: fuzz targets build with cargo-fuzz on nightly and must
+# not become members of the main workspace.
+[workspace]
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pe_parse"
+path = "fuzz_targets/pe_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yara_compile"
+path = "fuzz_targets/yara_compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yara_scan"
+path = "fuzz_targets/yara_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signature_record"
+path = "fuzz_targets/signature_record.rs"
+test = false
+doc = false
+bench = false

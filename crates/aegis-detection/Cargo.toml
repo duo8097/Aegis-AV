@@ -1,6 +1,6 @@
 [package]
 name = "aegis-detection"
-description = "Detection aggregation (M1)."
+description = "Detection aggregation and YARA integration (M1)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,12 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+aegis-common.workspace = true
+aegis-heuristics.workspace = true
+aegis-signatures.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+yara-x.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

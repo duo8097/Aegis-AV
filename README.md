@@ -45,7 +45,7 @@ Only `apps/aegis-cli` and `crates/aegis-common` have M0 code; the other crates a
 ## Requirements
 
 - Windows 10 or 11, x64 (Windows 11 is the primary target).
-- Rust stable (the workspace declares MSRV 1.85 in `Cargo.toml`).
+- Rust stable (the workspace declares MSRV 1.95 in `Cargo.toml`).
 - A linker: either the MSVC Build Tools (`link.exe` from Visual Studio Build Tools) or a GNU toolchain.
 
 The repository does not pin a toolchain (`rust-toolchain.toml` is intentionally absent), so the installed stable toolchain is used. See `docs/development/decisions.md` for the reasoning.

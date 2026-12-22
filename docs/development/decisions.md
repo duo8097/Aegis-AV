@@ -13,7 +13,10 @@ The WinUI dashboard and the kernel driver are intentionally not created yet.
 Why: it fixes the workspace layout once, so later milestones only fill in their
 own crate instead of restructuring the repository.
 
-## ADR-002: Rust edition 2021, MSRV 1.85 (kept honest by CI)
+## ADR-002: Rust edition 2021, MSRV 1.85 (superseded by ADR-012)
+
+Superseded on 2026-12-22: the MSRV is now 1.95 (ADR-012). The history below is
+kept for context.
 
 Why: no M0 code needs edition-2024 features, and 2021 keeps the widest toolchain
 compatibility.
@@ -73,15 +76,17 @@ diagnostics stay visible.
 
 | Code | Meaning |
 |---|---|
-| 0 | Success |
+| 0 | Scan completed, no malicious detection (Clean or Suspicious) |
 | 1 | Runtime error (invalid/unreadable configuration, I/O) |
 | 2 | Reserved for clap usage errors |
-| 3 | Not implemented (`aegis scan` in M0) |
-| 4 | Reserved for "threat detected" (future scanner) |
+| 3 | Command recognized but not implemented |
+| 4 | Malicious detected |
+| 5 | Scan incomplete (skipped/partial files) and no malicious detection |
 
 Code 2 belongs to clap, so "not implemented" uses 3 instead of colliding with
-usage errors. `aegis scan` reports "not implemented" and exits non-zero rather
-than pretending to scan.
+usage errors. A scan that could not fully analyze its input exits 5, never 0:
+skipped or partially scanned files are never reported as clean. Exit code 4 wins
+over 5 when a malicious file was found.
 
 ## ADR-008: Errors are typed enums in `aegis-common`
 
@@ -123,10 +128,21 @@ Consequences:
 - Signature provenance and license tracking (PLAN.md section 5) is mandatory for
   every imported signature set.
 
+## ADR-012: MSRV raised to 1.95 for current YARA-X
+
+Decision (project owner, 2026-12-22): raise the MSRV from 1.85 to **1.95**.
+
+Why: the M1 YARA integration uses YARA-X for memory-safe scanning of untrusted
+files. Current YARA-X (1.25) requires Rust 1.95; the newest release that still
+supported 1.85 was 1.5.0, roughly twenty releases old and less hardened. Aegis AV
+is an application, not a library, so a recent MSRV is an acceptable cost. The
+`time` 0.3.45 pin is dropped and CI's MSRV job now builds with 1.95.
+
+Consequences: `Cargo.toml` (`rust-version`), the CI MSRV job and this ADR move
+together. Dependencies requiring more than 1.95 must be pinned or rejected in
+review.
+
 ## Open questions (need owner approval)
 
-- When to raise the MSRV (and drop the `time` 0.3.45 pin).
-- YARA library choice for M1 (YARA-X 1.5 keeps MSRV 1.85, current YARA-X needs
-  1.95; see the M1 design proposal).
-- Signature database format and update trust model (M1/M5).
+- Signature database format details and update trust model (M1/M5).
 - IPC authentication mechanism for the service (M3/M5).

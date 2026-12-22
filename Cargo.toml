@@ -5,26 +5,37 @@ members = ["apps/*", "crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/duo8097/Aegis-AV"
 
 [workspace.dependencies]
 # Internal crates
 aegis-common = { path = "crates/aegis-common" }
+aegis-database = { path = "crates/aegis-database" }
+aegis-detection = { path = "crates/aegis-detection" }
+aegis-heuristics = { path = "crates/aegis-heuristics" }
+aegis-scanner = { path = "crates/aegis-scanner" }
+aegis-signatures = { path = "crates/aegis-signatures" }
 
 # External crates
 clap = { version = "4.5", features = ["derive"] }
+object = "0.41"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+yara-x = "1.25"
 
 # Dev-dependencies
+arbitrary = { version = "1", features = ["derive"] }
 assert_cmd = "2.0"
 predicates = "3.1"
+proptest = "1.12"
 tempfile = "3.14"
 
 [workspace.lints.rust]
