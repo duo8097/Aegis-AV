@@ -54,6 +54,10 @@ pub trait Detector: Send + Sync {
 }
 
 /// Aggregated result of running all detectors on one file.
+///
+/// Detectors that truncate their results must append a marker [`Detection`]
+/// whose `rule_id` ends with `:match-limit`; the engine then treats the file as
+/// partially analyzed instead of complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineOutcome {
     /// All detections, from every detector.
@@ -147,7 +151,19 @@ impl DetectionEngine {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detector.detect(input)));
             match result {
-                Ok(Ok(found)) => detections.extend(found),
+                Ok(Ok(found)) => {
+                    if found
+                        .iter()
+                        .any(|detection| detection.rule_id.ends_with(":match-limit"))
+                    {
+                        status = ScanStatus::Partial;
+                        errors.push(format!(
+                            "{}: results truncated by the match limit",
+                            detector.name()
+                        ));
+                    }
+                    detections.extend(found);
+                }
                 Ok(Err(error)) => {
                     status = ScanStatus::Partial;
                     errors.push(format!("{}: {error}", detector.name()));
@@ -415,6 +431,26 @@ mod tests {
             .errors
             .iter()
             .any(|error| error.contains("panicked")));
+    }
+
+    #[test]
+    fn truncation_marker_makes_the_scan_partial() {
+        let marker = Detection {
+            rule_id: "yara:match-limit".to_owned(),
+            name: "match limit reached".to_owned(),
+            severity: Severity::Info,
+            confidence: Confidence::new(0),
+            source: DetectionSource::Yara,
+            description: "some matches were omitted".to_owned(),
+        };
+        let outcome = engine(vec![MockDetector::returning("yara", vec![marker])]).scan(&input());
+
+        assert_eq!(outcome.status, ScanStatus::Partial);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("truncated")));
     }
 
     #[test]

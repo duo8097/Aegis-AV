@@ -150,7 +150,9 @@ CREATE INDEX signatures_sha256 ON signatures(sha256);
 
 M1 verifies the database SHA-256 against a sidecar manifest before opening it;
 M5 adds Ed25519 signatures and rollback protection. Updates are atomic (temp
-file, fsync, rename) and keep the previous file for rollback. YARA rules stay
+file, fsync, rename); the previous database survives only when the build fails
+before publication, since the rename replaces it. A retained `.previous` copy
+for rollback belongs to the M5 update design. YARA rules stay
 files under `rules/yara/`; the hash manifest for them is **not** implemented in
 M1 and is deferred to the M5 signed-update work (ADR-015), which will sign the
 rule set together with the signature database. Provenance and license of every

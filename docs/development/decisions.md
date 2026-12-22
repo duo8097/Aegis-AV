@@ -1,7 +1,8 @@
-# M0 foundation decisions
+# Architecture decisions
 
-Short decision record for the M0 (Foundation) milestone. Each entry states the
-choice and why the simplest reasonable option was picked.
+Short decision record for Aegis AV. It started with M0 and continues across
+milestones; later ADRs may supersede earlier ones. Each entry states the choice
+and why the simplest reasonable option was picked.
 
 ## ADR-001: One crate per PLAN component, stubs for everything not in M0
 

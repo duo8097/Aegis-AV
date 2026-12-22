@@ -20,6 +20,9 @@ use thiserror::Error;
 pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// One entry produced by the walker.
+///
+/// A path may appear more than once: a `Directory` entry can be followed by a
+/// problem entry (unreadable or depth limit) for the same path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkEntry {
     /// Path of the entry.

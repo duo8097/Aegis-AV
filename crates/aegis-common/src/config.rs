@@ -1,8 +1,8 @@
 //! Application configuration loaded from JSON.
 //!
-//! [`Config`] is intentionally small in M0: it only covers logging and the
-//! data directory. Detection, scanning and update settings are added by the
-//! milestones that introduce them.
+//! [`Config`] is intentionally small in M1: it only covers logging, the data
+//! directory and the scan limits. Detection, update and IPC settings are added
+//! by the milestones that introduce them.
 
 use std::fmt;
 use std::io::Read as _;

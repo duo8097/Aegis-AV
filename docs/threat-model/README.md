@@ -89,12 +89,12 @@ Honest limits: Aegis cannot fully defend against AP3 or AP7 with user-mode compo
 
 | Risk | Why it remains | Status |
 |---|---|---|
-| M0 detects nothing | No detection engine, scanner or real-time monitor exists. | Accepted for M0 |
+| M0 detects nothing | Superseded by M1: on-demand detection exists, but there is no real-time monitor, service or remediation. | Partially resolved in M1 |
 | Admin/SYSTEM malware can disable Aegis | No kernel driver or tamper protection yet; even later, an admin can usually win. | Accepted, hardening in M4/M5 |
 | Config and data paths are user-controlled in development | Only the current-directory `aegis.json` default is cwd-relative; `data_dir` defaults to an absolute path (`%PROGRAMDATA%\Aegis` on Windows) but is not yet ACL-protected. Convenient for development, unsafe for a privileged service. | Planned (M3/M5) |
 | Signature/update trust model is not defined | No signing keys or verification code exist yet. | Planned (M5) |
 | Supply chain is not audited | No `cargo audit`/`cargo vet` gate, no signed releases yet. | Planned (M5/M7) |
-| No fuzzing harness yet | Parsers do not exist in M0. | Planned (M1+) |
+| No fuzzing harness yet | Superseded by M1: fuzz targets exist for config, PE, YARA and manifest parsing; they run as a bounded smoke job in CI. | Partially resolved in M1 |
 
 ## Out of scope
 

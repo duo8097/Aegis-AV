@@ -114,7 +114,7 @@ Aegis reads JSON configuration from `aegis.json` in the current directory when n
 | `data_dir` | absolute path string | `%PROGRAMDATA%\Aegis` on Windows (absolute fallback elsewhere) | Directory for persistent Aegis data (logs, database, quarantine in later milestones). Must be absolute. |
 | `max_file_size` | byte count (u64) | `134217728` (128 MiB) | Hard cap for streamed hashing and signature lookup. Larger files are reported as skipped, never as clean. |
 | `max_analysis_size` | byte count (u64) | `16777216` (16 MiB) | Cap for the in-memory buffer handed to the PE and YARA detectors. Must not exceed `max_file_size`. |
-| `memory_budget` | byte count (u64) | `268435456` (256 MiB) | Memory budget shared by all scan workers. Must be at least `max_analysis_size`. |
+| `memory_budget` | byte count (u64) | `268435456` (256 MiB) | Memory budget shared by all scan workers. Must be at least twice `max_analysis_size`. |
 | `yara_rules_dir` | path string or `null` | `null` | Directory containing YARA rules. `null` disables YARA detection. A relative path is resolved against `data_dir`. |
 | `signature_db` | path string or `null` | `null` | Signature database file. `null` uses `<data_dir>/signatures/aegis.db`. A relative path is resolved against `data_dir`. |
 | `follow_links` | boolean | `false` | Whether directory walks follow symbolic links, junctions and other reparse points. |
@@ -137,7 +137,7 @@ Example:
 
 An empty object (`{}`) is valid and uses all defaults. `data_dir` must be absolute: a relative value is rejected, so nothing is resolved against the current working directory. Relative `log_file`, `signature_db` and `yara_rules_dir` values must stay inside `data_dir`.
 
-`max_file_size`, `max_analysis_size` and `memory_budget` must be positive, `max_analysis_size` must not exceed `max_file_size`, and `memory_budget` must be at least `max_analysis_size`. Worker concurrency is derived, not configured: `workers = clamp(memory_budget / (2 * max_analysis_size), 1, available_parallelism)`.
+`max_file_size`, `max_analysis_size` and `memory_budget` must be positive, `max_analysis_size` must not exceed `max_file_size`, and `memory_budget` must be at least twice `max_analysis_size`. Worker concurrency is derived, not configured: `workers = clamp(memory_budget / (2 * max_analysis_size), 1, available_parallelism)`.
 
 ## Roadmap
 
