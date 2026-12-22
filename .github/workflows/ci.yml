@@ -83,8 +83,22 @@ jobs:
         with:
           workspaces: fuzz
 
+      - name: Cache cargo-fuzz
+        uses: actions/cache@v4
+        with:
+          # Only the cargo-fuzz binary: caching all of ~/.cargo/bin could
+          # shadow the rustup proxies installed by the toolchain step.
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ runner.os }}-cargo-fuzz-0.13.2
+
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@cargo-fuzz
+        # install-action did not provide cargo-fuzz (the job failed with
+        # "no such command: `fuzz`"), so install a pinned version explicitly.
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/cargo-fuzz" ]; then
+            cargo install cargo-fuzz --locked --version 0.13.2
+          fi
+          cargo fuzz --version
 
       - name: Build fuzz targets
         working-directory: fuzz
