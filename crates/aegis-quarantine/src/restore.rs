@@ -113,6 +113,14 @@ pub fn restore(
     // destination already holds the complete content.
     let guard = TempFileGuard::new(temp_path.clone());
 
+    // Check protection on the path the opened handle really refers to, not on
+    // the lexical destination: a junction swapped in meanwhile could otherwise
+    // redirect the elevated restore into a protected location.
+    let final_temp = aegis_common::win32::final_path(&file)?;
+    if protected.is_protected(&final_temp) {
+        return Err(QuarantineError::ProtectedPath(final_temp));
+    }
+
     let (stored_digest, written_digest) = {
         let mut writer = HashingWriter::new(&mut file);
         let stored = store.decrypt_to(id, &mut writer)?;
@@ -625,8 +633,7 @@ mod tests {
     }
 
     impl Fixture {
-        /// `None` while the storage workstream's `store.rs` is still a stub.
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             let temp = tempfile::tempdir().expect("temporary directory");
             let root = temp.path();
 
@@ -635,16 +642,8 @@ mod tests {
             guard(root, &store_root);
             guard(root, &state_db);
             fs::create_dir_all(&store_root).expect("store root");
-            let mut store = match QuarantineStore::open(&store_root, &state_db, [0x5a; 32]) {
-                Ok(store) => store,
-                Err(QuarantineError::NotImplemented(_)) => {
-                    eprintln!(
-                        "skipping: aegis-quarantine::store is still a stub (storage workstream)"
-                    );
-                    return None;
-                }
-                Err(error) => panic!("opening the test store failed: {error}"),
-            };
+            let mut store = QuarantineStore::open(&store_root, &state_db, [0x5a; 32])
+                .expect("open the test store");
 
             let original_dir = root.join("original");
             guard(root, &original_dir);
@@ -660,13 +659,13 @@ mod tests {
                 .expect("quarantine");
             assert!(!original.exists(), "quarantine must remove the original");
 
-            Some(Self {
+            Self {
                 temp,
                 store,
                 id,
                 original,
                 bytes,
-            })
+            }
         }
 
         fn root(&self) -> &Path {
@@ -876,9 +875,7 @@ mod tests {
 
     #[test]
     fn restore_round_trip_returns_the_original_bytes() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
         let outcome = fixture.restore_confirmed().expect("restore");
         assert_eq!(outcome.sha256, sha256_of(&fixture.bytes));
         assert_eq!(
@@ -895,9 +892,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_an_existing_destination() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
         guard(fixture.root(), &fixture.original);
         fs::write(&fixture.original, b"keep me").expect("blocking file");
 
@@ -915,9 +910,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_when_the_original_directory_is_gone() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
         let directory = fixture.original.parent().expect("parent").to_path_buf();
         guard(fixture.root(), &directory);
         fs::remove_dir_all(&directory).expect("remove original directory");
@@ -932,9 +925,7 @@ mod tests {
 
     #[test]
     fn restore_to_an_explicit_directory_works() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
         let destination = fixture.root().join("elsewhere");
         guard(fixture.root(), &destination);
         fs::create_dir_all(&destination).expect("destination directory");
@@ -962,9 +953,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_a_protected_destination() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
         let protected_dir = fixture.root().join("protected");
         guard(fixture.root(), &protected_dir);
         fs::create_dir_all(&protected_dir).expect("protected directory");
@@ -993,9 +982,7 @@ mod tests {
 
     #[test]
     fn restore_and_purge_require_confirmation() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
 
         let error = fixture
             .restore(&RestoreOptions {
@@ -1015,14 +1002,48 @@ mod tests {
 
     #[test]
     fn purge_removes_the_item_after_confirmation() {
-        let Some(mut fixture) = Fixture::new() else {
-            return;
-        };
+        let mut fixture = Fixture::new();
         purge(&mut fixture.store, &fixture.id, true).expect("purge");
         assert!(matches!(
             fixture.store.get(&fixture.id),
             Err(QuarantineError::NotFound(_))
         ));
         assert!(fixture.store.list().expect("list").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_refuses_a_protected_destination_in_short_form() {
+        let mut fixture = Fixture::new();
+        let workspace = tempfile::tempdir().expect("temp dir");
+        let long_root = workspace.path().join("Aegis Protected Root With Long Name");
+        fs::create_dir_all(&long_root).expect("create long dir");
+        let short = aegis_common::win32::short_path(&long_root).expect("short path");
+        if short
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&long_root.to_string_lossy())
+        {
+            panic!(
+                "8.3 short names are disabled on this volume; the short-name bypass cannot be verified"
+            );
+        }
+
+        let config = Config {
+            protected_paths_extra: vec![long_root],
+            ..Config::default()
+        };
+        let protected = ProtectedPaths::for_config(&config);
+        let options = RestoreOptions {
+            destination: Some(short),
+            confirmed: true,
+        };
+
+        let error = restore(&mut fixture.store, &fixture.id, &options, &protected)
+            .expect_err("a protected destination in short form must be refused");
+        assert!(
+            matches!(error, QuarantineError::ProtectedPath(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(fixture.status(), QuarantineStatus::Active);
     }
 }

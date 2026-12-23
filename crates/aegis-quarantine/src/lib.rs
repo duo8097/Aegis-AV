@@ -210,9 +210,9 @@ impl ProtectedPaths {
         if self.is_protected_lexically(path) {
             return true;
         }
-        match std::fs::canonicalize(path) {
-            Ok(canonical) => self.is_protected_lexically(&canonical),
-            Err(_) => false,
+        match canonicalize_lenient(path) {
+            Some(canonical) => self.is_protected_lexically(&canonical),
+            None => false,
         }
     }
 
@@ -229,7 +229,7 @@ impl ProtectedPaths {
             return true;
         }
 
-        let normalized = normalize(path);
+        let normalized = normalized_components(path);
         if normalized.is_empty() {
             return true;
         }
@@ -238,12 +238,12 @@ impl ProtectedPaths {
             // Compare against both the configured form and its canonical form:
             // the configured root may use 8.3 short names or a different case
             // than the resolved path (e.g. RUNNER~1 on CI runners).
-            let configured = normalize(root);
-            if starts_with_component(&normalized, &configured) {
+            if starts_with_components(&normalized, &normalized_components(root)) {
                 return true;
             }
-            std::fs::canonicalize(root)
-                .is_ok_and(|canonical| starts_with_component(&normalized, &normalize(&canonical)))
+            std::fs::canonicalize(root).is_ok_and(|canonical| {
+                starts_with_components(&normalized, &normalized_components(&canonical))
+            })
         }) {
             return true;
         }
@@ -276,32 +276,62 @@ impl ProtectedPaths {
     }
 }
 
-/// Lexically normalize a path: strip Win32 verbatim prefixes, make it
-/// absolute, resolve `.`/`..` without touching the filesystem, and lowercase
-/// it for Windows-style comparison.
-fn normalize(path: &Path) -> String {
+/// Normalize a path into lowercase components.
+///
+/// Strips Win32 verbatim prefixes, makes the path absolute, resolves `.`/`..`
+/// lexically (never above the root), and lowercases each component. Comparing
+/// component lists is exact: `C:\Windows2` never matches `C:\Windows`.
+fn normalized_components(path: &Path) -> Vec<String> {
     let stripped = strip_verbatim_prefix(path);
     let absolute = std::path::absolute(&stripped).unwrap_or(stripped);
-    let mut normalized = String::new();
+    let mut components: Vec<String> = Vec::new();
     for component in absolute.components() {
         match component {
             Component::Prefix(prefix) => {
-                normalized.push_str(&prefix.as_os_str().to_string_lossy().to_ascii_lowercase())
+                components.push(prefix.as_os_str().to_string_lossy().to_ascii_lowercase())
             }
-            Component::RootDir => {}
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
-                if let Some(index) = normalized.rfind('\\') {
-                    normalized.truncate(index);
+                if components.len() > 1 {
+                    components.pop();
                 }
             }
-            Component::Normal(part) => {
-                normalized.push('\\');
-                normalized.push_str(&part.to_string_lossy().to_ascii_lowercase());
-            }
+            Component::Normal(part) => components.push(part.to_string_lossy().to_ascii_lowercase()),
         }
     }
-    normalized
+    components
+}
+
+/// Component-wise prefix check; never a string-prefix match.
+fn starts_with_components(path: &[String], prefix: &[String]) -> bool {
+    !prefix.is_empty() && path.len() >= prefix.len() && path[..prefix.len()] == *prefix
+}
+
+/// Human-readable normalized form (components joined by `\`).
+fn normalize(path: &Path) -> String {
+    normalized_components(path).join("\\")
+}
+
+/// Canonicalize `path`, tolerating missing trailing components.
+///
+/// The deepest existing ancestor is canonicalized (resolving 8.3 short names,
+/// junctions and case) and the missing components are appended unchanged. This
+/// matters for restore destinations and candidates that do not exist yet.
+fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            let mut resolved = canonical;
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        let name = current.file_name()?;
+        suffix.push(name);
+        current = current.parent()?;
+    }
 }
 
 /// Remove a Win32 verbatim prefix: `\\?\C:\...` becomes `C:\...` and
@@ -323,18 +353,6 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
-}
-
-/// Component-aware prefix check on normalized paths.
-fn starts_with_component(path: &str, prefix: &str) -> bool {
-    if prefix.is_empty() {
-        return false;
-    }
-    if path == prefix {
-        return true;
-    }
-    path.strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 #[cfg(test)]
@@ -475,6 +493,62 @@ mod tests {
             !protected.is_protected(&benign),
             "a temporary file must not be protected: {}",
             benign.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_names_mixed_case_and_junctions_are_protected() {
+        let workspace = tempfile::tempdir().expect("temp dir");
+        let long_root = workspace.path().join("Aegis Protected Root With Long Name");
+        std::fs::create_dir_all(&long_root).expect("create long dir");
+
+        let config = Config {
+            protected_paths_extra: vec![long_root.clone()],
+            ..Config::default()
+        };
+        let protected = ProtectedPaths::for_config(&config);
+
+        // Mixed case.
+        let mixed = PathBuf::from(long_root.to_string_lossy().to_uppercase()).join("sample.exe");
+        assert!(
+            protected.is_protected(&mixed),
+            "mixed case must be protected: {}",
+            mixed.display()
+        );
+
+        // 8.3 short form.
+        let short = aegis_common::win32::short_path(&long_root).expect("short path query");
+        if short
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&long_root.to_string_lossy())
+        {
+            panic!(
+                "8.3 short names are disabled on this volume; the short-name bypass cannot be verified"
+            );
+        }
+        assert!(
+            protected.is_protected(&short.join("sample.exe")),
+            "the 8.3 short form must be protected: {}",
+            short.display()
+        );
+
+        // Junction pointing at the protected root.
+        let junction = workspace.path().join("junction");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&long_root)
+            .output()
+            .expect("run mklink");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            protected.is_protected(&junction.join("sample.exe")),
+            "a junction to a protected root must be protected"
         );
     }
 }

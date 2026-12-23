@@ -62,11 +62,11 @@ mod platform {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
-        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        GetLogicalDrives, GetShortPathNameW, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
@@ -356,6 +356,57 @@ mod platform {
             CloseHandle(handle);
         }
         result
+    }
+
+    /// The 8.3 short form of `path`.
+    ///
+    /// Returns the same path when the volume has 8.3 names disabled.
+    ///
+    /// # Errors
+    /// Returns the OS error if the path cannot be converted.
+    pub fn short_path(path: &Path) -> io::Result<PathBuf> {
+        let wide = wide(path)?;
+        // SAFETY: `wide` is NUL-terminated; a null buffer with length 0 is a
+        // valid sizing query.
+        let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return Err(last_error());
+        }
+        let mut buffer = vec![0u16; needed as usize];
+        // SAFETY: `buffer` has `needed` UTF-16 units, as requested.
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), needed) };
+        if written == 0 || written >= needed {
+            return Err(last_error());
+        }
+        buffer.truncate(written as usize);
+        Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
+    }
+
+    /// Final (fully resolved) path of an open file handle.
+    ///
+    /// Unlike [`std::fs::canonicalize`] this is derived from the handle that was
+    /// actually opened, so it cannot be redirected by a path swap.
+    ///
+    /// # Errors
+    /// Returns the OS error if the path cannot be queried.
+    pub fn final_path(file: &File) -> io::Result<PathBuf> {
+        // SAFETY: `file` owns a valid handle; a null buffer with length 0 is a
+        // valid sizing query. Flags 0 mean normalized DOS drive path.
+        let needed =
+            unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), std::ptr::null_mut(), 0, 0) };
+        if needed == 0 {
+            return Err(last_error());
+        }
+        let mut buffer = vec![0u16; needed as usize];
+        // SAFETY: `buffer` has `needed` UTF-16 units, as requested.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), needed, 0)
+        };
+        if written == 0 || written >= needed {
+            return Err(last_error());
+        }
+        buffer.truncate(written as usize);
+        Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
     }
 
     /// Roots of all fixed local drives (e.g. `C:\`).
@@ -759,6 +810,22 @@ mod fallback {
         Err(unsupported())
     }
 
+    /// Short paths are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn short_path(_path: &Path) -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// Final handle paths are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn final_path(_file: &File) -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
     /// Drive enumeration is Windows-only.
     ///
     /// # Errors
@@ -814,15 +881,15 @@ mod fallback {
 
 #[cfg(not(windows))]
 pub use fallback::{
-    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, fixed_drive_roots,
-    hard_link_count, open_for_quarantine, registry_string, registry_subkeys, registry_values,
-    verify_private_directory, verify_private_path,
+    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, final_path,
+    fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string, registry_subkeys,
+    registry_values, short_path, verify_private_directory, verify_private_path,
 };
 #[cfg(windows)]
 pub use platform::{
-    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, fixed_drive_roots,
-    hard_link_count, open_for_quarantine, registry_string, registry_subkeys, registry_values,
-    verify_private_directory, verify_private_path,
+    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, final_path,
+    fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string, registry_subkeys,
+    registry_values, short_path, verify_private_directory, verify_private_path,
 };
 
 #[cfg(all(test, windows))]
@@ -889,5 +956,22 @@ mod tests {
         ]);
 
         verify_private_directory(dir.path()).expect("a private administrator DACL is accepted");
+    }
+
+    #[test]
+    fn final_path_matches_canonicalize() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        let handle = std::fs::File::open(&file).expect("open file");
+
+        let final_path = super::final_path(&handle).expect("final path");
+        let canonical = std::fs::canonicalize(&file).expect("canonicalize");
+        assert!(
+            final_path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&canonical.to_string_lossy()),
+            "final path {final_path:?} should match canonical {canonical:?}"
+        );
     }
 }

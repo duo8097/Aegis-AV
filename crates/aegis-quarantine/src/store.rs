@@ -431,6 +431,21 @@ impl QuarantineStore {
                 original_path.display()
             )));
         }
+        // Re-check protection on the path the opened handle really refers to:
+        // a junction swapped in after the lexical check must not redirect the
+        // capture into a protected location.
+        let final_path = aegis_common::win32::final_path(&source).map_err(|error| {
+            QuarantineError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot resolve the final path of {}: {error}",
+                    original_path.display()
+                ),
+            ))
+        })?;
+        if protected.is_protected(&final_path) {
+            return Err(QuarantineError::ProtectedPath(final_path));
+        }
         let total_size = metadata.len();
 
         let id = random_id();
@@ -1547,5 +1562,42 @@ mod tests {
         assert!(parse_detection_metadata("[]")
             .expect("empty list")
             .is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quarantine_refuses_a_protected_root_in_short_form() {
+        let mut fixture = fixture([0x44; 32]);
+        let workspace = tempfile::tempdir().expect("temp dir");
+        let long_root = workspace.path().join("Aegis Protected Root With Long Name");
+        fs::create_dir_all(&long_root).expect("create long dir");
+
+        let short = aegis_common::win32::short_path(&long_root).expect("short path");
+        if short
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&long_root.to_string_lossy())
+        {
+            panic!(
+                "8.3 short names are disabled on this volume; the short-name bypass cannot be verified"
+            );
+        }
+
+        let config = Config {
+            protected_paths_extra: vec![long_root],
+            ..Config::default()
+        };
+        let protected = ProtectedPaths::for_config(&config);
+        let candidate =
+            QuarantineCandidate::try_new(&report(&short.join("sample.exe"), b"short-name sample"))
+                .expect("eligible candidate");
+
+        let error = fixture
+            .store
+            .quarantine(&candidate, &protected)
+            .expect_err("a protected path in short form must be refused");
+        assert!(
+            matches!(error, QuarantineError::ProtectedPath(_)),
+            "unexpected error: {error:?}"
+        );
     }
 }
