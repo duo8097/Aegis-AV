@@ -1594,7 +1594,10 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
         }
     }
 
-    secure_existing_children(path)
+    secure_existing_children(path)?;
+    // Re-check after the mutations: a junction swapped in during provisioning
+    // is detected before the caller trusts the result.
+    reject_redirected_path(path)
 }
 
 /// Reject a target whose path or any ancestor is a reparse point.
@@ -2883,6 +2886,63 @@ mod tests {
 
         reject_redirected_path(&short)
             .expect("an 8.3 short name is not a junction or reparse point");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_in_an_ancestor_is_rejected() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("link");
+        assert!(
+            create_junction(&link, target.path()),
+            "junction creation is required for this test"
+        );
+        let nested = link.join("nested");
+        std::fs::create_dir(&nested).expect("nested directory");
+
+        let error = reject_redirected_path(&nested)
+            .expect_err("a junction in an ancestor must be rejected");
+        assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "symlink creation may be denied on Windows; CI runs ignored tests"]
+    fn symlink_in_an_ancestor_is_rejected() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("link");
+        std::os::windows::fs::symlink_dir(target.path(), &link)
+            .expect("this test requires symlink creation rights");
+        let nested = link.join("nested");
+        std::fs::create_dir(&nested).expect("nested directory");
+
+        let error =
+            reject_redirected_path(&nested).expect_err("a symlink in an ancestor must be rejected");
+        assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_swapped_in_after_a_check_is_detected_on_recheck() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path().join("data");
+        std::fs::create_dir(&path).expect("data directory");
+        reject_redirected_path(&path).expect("a real directory is accepted");
+
+        // Swap the directory for a junction, as an attacker would between the
+        // check and the next use.
+        std::fs::remove_dir(&path).expect("remove directory");
+        assert!(
+            create_junction(&path, target.path()),
+            "junction creation is required for this test"
+        );
+
+        let error =
+            reject_redirected_path(&path).expect_err("the swapped junction must be detected");
+        assert!(error.contains("data"), "unexpected error: {error}");
     }
 
     #[cfg(windows)]
