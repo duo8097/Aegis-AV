@@ -21,12 +21,25 @@ path = "../crates/aegis-detection"
 [dependencies.aegis-heuristics]
 path = "../crates/aegis-heuristics"
 
+[dependencies.aegis-quarantine]
+path = "../crates/aegis-quarantine"
+
+[dependencies.aegis-scanner]
+path = "../crates/aegis-scanner"
+
 [dependencies.aegis-signatures]
 path = "../crates/aegis-signatures"
 
 # Separate workspace: fuzz targets build with cargo-fuzz on nightly and must
 # not become members of the main workspace.
 [workspace]
+
+[[bin]]
+name = "audit_record"
+path = "fuzz_targets/audit_record.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "config_parse"
@@ -36,8 +49,43 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exclusion_pattern"
+path = "fuzz_targets/exclusion_pattern.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_parse"
+path = "fuzz_targets/manifest_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pe_parse"
 path = "fuzz_targets/pe_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quarantine_metadata"
+path = "fuzz_targets/quarantine_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_path"
+path = "fuzz_targets/registry_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "restore_path"
+path = "fuzz_targets/restore_path.rs"
 test = false
 doc = false
 bench = false
@@ -52,13 +100,6 @@ bench = false
 [[bin]]
 name = "yara_scan"
 path = "fuzz_targets/yara_scan.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "manifest_parse"
-path = "fuzz_targets/manifest_parse.rs"
 test = false
 doc = false
 bench = false

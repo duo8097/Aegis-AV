@@ -202,6 +202,81 @@ files with a hash manifest, but M1 only loads reviewed local rules; the
 manifest belongs to the M5 signed-update work, which will cover both the
 signature database and the rule set.
 
+## ADR-016: All `unsafe` code lives in `aegis-common::win32`
+
+Decision (2026-12-23): the workspace keeps `unsafe_code = "deny"`. The only
+exception is `aegis-common::win32`, which wraps the Windows APIs we need (DPAPI,
+file handles and identities, drive enumeration, read-only registry access, ACL
+verification) in safe functions with documented invariants. On non-Windows
+builds the module provides stubs returning `Unsupported`.
+
+Why: unsafe code is unavoidable for Windows integration, but scattering it
+across crates makes review impossible. One audited module keeps the attack
+surface visible and lets every parser and detector stay in safe Rust.
+
+Consequences: new Windows functionality goes through `win32`; a crate that
+wants its own unsafe block needs a new ADR and owner approval.
+
+## ADR-017: Quarantine encrypts with AES-256-GCM and DPAPI, as defanging
+
+Decision (2026-12-23): quarantined objects are stored as chunked AES-256-GCM
+ciphertext under opaque names. Per-item keys are derived with HKDF-SHA256 from a
+32-byte master key that is DPAPI-protected in machine scope. Integrity is the
+plaintext SHA-256 plus the GCM tags.
+
+Why: stored malware must never be executable in place, and a stolen file must
+not be usable directly. This is **defanging, not secrecy**: administrators and
+SYSTEM can decrypt by design (they hold the DPAPI scope), which is documented
+rather than implied.
+
+Consequences: the master key file and the quarantine directory need strict ACLs
+(verified, not assumed); key loss makes items unrecoverable, so keys are part of
+the backup story (M5).
+
+## ADR-018: The audit log is an append-only HMAC chain and fails closed
+
+Decision (2026-12-23): security-relevant events go to a separate append-only
+audit log with blocking, flushed writes and an HMAC-SHA256 chain (DPAPI-protected
+key). Quarantine, restore, purge and configuration changes are refused when
+their audit record cannot be durably written.
+
+Why: diagnostic logs are lossy and must stay cheap. An audit trail that drops
+records under load is worse than none, because it looks trustworthy. Failing the
+action preserves the invariant that a privileged action is either recorded or
+not performed.
+
+Consequences: audit bugs block security actions on purpose; `aegis audit verify`
+exists to detect a broken chain. Truncation by an attacker with write access is
+only fully addressed by M5 signed checkpoints.
+
+## ADR-019: Exclusions are glob patterns on absolute paths, never bare names
+
+Decision (2026-12-23): exclusions use `globset`, matched case-insensitively on
+Windows against the requested and canonicalized absolute path. No negation, no
+hash exclusions in M2. Every exclusion hit is logged and reported as `Excluded`,
+never `Clean`. `--no-exclusions` overrides.
+
+Why: bare-name or relative matching lets a file named `svchost.exe` anywhere be
+skipped, and junction/`..` tricks bypass naive prefix checks. Canonicalized
+absolute matching closes both. Exclusions are user convenience, not a security
+boundary, so they cannot suppress quarantine or restore, and unprivileged IPC may
+never set them (M3).
+
+## ADR-020: The scan cache is identity-based with a clean-entry TTL
+
+Decision (2026-12-23): cache entries are keyed by normalized path plus volume
+serial, file id, size, last-write time and change time. Only `Complete` results
+are stored, and clean entries expire after seven days by default.
+
+Why: mtime alone misses timestamp-preserving modifications; change time and file
+id catch renames and metadata edits. Caching Partial/Skipped results would turn
+"not analyzed" into "clean" on the next run. The TTL bounds staleness for clean
+files when nothing else changed.
+
+Consequences: a signature-database update can re-check cached digests without
+rereading files, while rule/engine changes force a rescan (the engine inputs
+hash is part of the entry).
+
 ## Open questions (need owner approval)
 
 - Signature database format details and update trust model (M1/M5).

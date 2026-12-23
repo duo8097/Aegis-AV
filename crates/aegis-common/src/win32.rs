@@ -1,0 +1,735 @@
+//! Windows platform wrappers.
+//!
+//! This is the **only** module in the workspace allowed to contain `unsafe`
+//! code (ADR-016). Every wrapper has a safe signature and documents its
+//! invariants; every other crate keeps `unsafe_code = "deny"`.
+//!
+//! Non-Windows builds get stubs returning [`std::io::ErrorKind::Unsupported`]
+//! so the whole workspace (including the Linux fuzz crate) still checks.
+
+/// Identity and timestamps of an open file, used as a scan-cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    /// Serial number of the volume holding the file.
+    pub volume_serial: u64,
+    /// 128-bit file id, unique on the volume.
+    pub file_id: [u8; 16],
+    /// Last-write time in 100 ns units since 1601-01-01 (FILETIME).
+    pub last_write_time: u64,
+    /// Change time (metadata change) in 100 ns units since 1601-01-01.
+    pub change_time: u64,
+}
+
+/// Registry hive used by the read-only wrappers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryHive {
+    /// `HKEY_LOCAL_MACHINE`.
+    LocalMachine,
+    /// `HKEY_CURRENT_USER`.
+    CurrentUser,
+}
+
+/// One string value read from the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryValue {
+    /// Value name (empty for the default value).
+    pub name: String,
+    /// String data.
+    pub data: String,
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::{
+        LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE,
+        CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, GetAce, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
+        GetFileInformationByHandleEx, GetLogicalDrives, SetFileInformationByHandle,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+
+    use super::{FileFingerprint, RegistryHive, RegistryValue};
+
+    // Access rights not exposed as constants by the bindings we import.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    /// Registry value-name buffer capacity, in UTF-16 units.
+    const NAME_CAPACITY: usize = 16 * 1024;
+    /// Registry value-data buffer capacity, in bytes.
+    const DATA_CAPACITY: usize = 32 * 1024;
+
+    /// Convert a path to a NUL-terminated UTF-16 buffer.
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+        }
+        let mut buffer: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if buffer.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains an interior NUL",
+            ));
+        }
+        buffer.push(0);
+        Ok(buffer)
+    }
+
+    /// Convert a string to a NUL-terminated UTF-16 buffer.
+    fn wide_str(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_error() -> io::Error {
+        io::Error::last_os_error()
+    }
+
+    /// Protect `plaintext` with DPAPI (machine scope, no UI).
+    ///
+    /// # Errors
+    /// Returns the OS error if DPAPI refuses the operation.
+    pub fn dpapi_protect(plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        let length = u32::try_from(plaintext.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "plaintext is too large"))?;
+        let mut input = CRYPT_INTEGER_BLOB {
+            cbData: length,
+            pbData: plaintext.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+
+        // SAFETY: `input` describes a live slice for the duration of the call;
+        // `output` is a valid out-parameter; optional arguments are NULL, and
+        // the flags forbid UI. DPAPI allocates `output.pbData`.
+        let ok = unsafe {
+            CryptProtectData(
+                &raw mut input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+
+        // SAFETY: on success DPAPI returned `cbData` initialized bytes in
+        // `pbData`, which we copy before freeing it with LocalFree.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+        // SAFETY: `pbData` was allocated by DPAPI and is freed exactly once.
+        unsafe {
+            LocalFree(output.pbData.cast());
+        }
+        Ok(bytes)
+    }
+
+    /// Reverse [`dpapi_protect`] (machine scope).
+    ///
+    /// # Errors
+    /// Returns the OS error if the blob is not valid or was protected by
+    /// another machine/user scope.
+    pub fn dpapi_unprotect(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+        let length = u32::try_from(ciphertext.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ciphertext is too large"))?;
+        let mut input = CRYPT_INTEGER_BLOB {
+            cbData: length,
+            pbData: ciphertext.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+
+        // SAFETY: same invariants as `dpapi_protect`; the input is a live slice.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &raw mut input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+
+        // SAFETY: on success DPAPI returned `cbData` initialized bytes in
+        // `pbData`, copied before being freed exactly once with LocalFree.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+        // SAFETY: pointer came from DPAPI and is not used afterwards.
+        unsafe {
+            LocalFree(output.pbData.cast());
+        }
+        Ok(bytes)
+    }
+
+    /// Open `path` for quarantine: read + delete access, no reparse-point
+    /// following, no delete sharing by this handle.
+    ///
+    /// A locked or running file makes the open fail instead of being killed.
+    ///
+    /// # Errors
+    /// Returns the OS error (sharing violation, access denied, ...).
+    pub fn open_for_quarantine(path: &Path) -> io::Result<File> {
+        let name = wide(path)?;
+        // SAFETY: `name` is NUL-terminated and lives for the call. The returned
+        // handle is checked and immediately owned by `File`.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: `handle` is a valid owned handle and is transferred to `File`.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    /// Mark an open file for deletion when its handle closes.
+    ///
+    /// Deleting through the handle avoids a path race with a swapped file.
+    ///
+    /// # Errors
+    /// Returns the OS error if the file cannot be marked.
+    pub fn delete_file_by_handle(file: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `file` owns a valid handle, `info` is a correctly sized
+        // structure for FileDispositionInfo.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            Err(last_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Read the identity and timestamps of an open file.
+    ///
+    /// # Errors
+    /// Returns the OS error if the information cannot be queried.
+    pub fn file_fingerprint(file: &File) -> io::Result<FileFingerprint> {
+        let mut basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: 0,
+        };
+        // SAFETY: valid handle, correctly sized out-structure.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut basic).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+
+        let mut id = FILE_ID_INFO {
+            VolumeSerialNumber: 0,
+            FileId: windows_sys::Win32::Storage::FileSystem::FILE_ID_128 {
+                Identifier: [0; 16],
+            },
+        };
+        // SAFETY: valid handle, correctly sized out-structure.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+
+        Ok(FileFingerprint {
+            volume_serial: id.VolumeSerialNumber,
+            file_id: id.FileId.Identifier,
+            last_write_time: basic.LastWriteTime as u64,
+            change_time: basic.ChangeTime as u64,
+        })
+    }
+
+    /// Roots of all fixed local drives (e.g. `C:\`).
+    ///
+    /// # Errors
+    /// Returns the OS error if the drives cannot be enumerated.
+    pub fn fixed_drive_roots() -> io::Result<Vec<PathBuf>> {
+        // SAFETY: GetLogicalDrives has no preconditions.
+        let mask = unsafe { GetLogicalDrives() };
+        if mask == 0 {
+            return Err(last_error());
+        }
+
+        let mut roots = Vec::new();
+        for (index, letter) in ('A'..='Z').enumerate() {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let root = format!("{letter}:\\");
+            let wide = wide_str(&root);
+            // SAFETY: `wide` is NUL-terminated and lives for the call.
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            if drive_type == DRIVE_FIXED {
+                roots.push(PathBuf::from(root));
+            }
+        }
+        Ok(roots)
+    }
+
+    /// Read all string values of a registry key (read-only).
+    ///
+    /// # Errors
+    /// Returns the OS error if the key cannot be opened or enumerated.
+    pub fn registry_values(hive: RegistryHive, key: &str) -> io::Result<Vec<RegistryValue>> {
+        let (root, handle) = open_key(hive, key)?;
+        let _ = root;
+
+        let mut values = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; NAME_CAPACITY];
+            let mut name_len = NAME_CAPACITY as u32;
+            let mut data = [0u8; DATA_CAPACITY];
+            let mut data_len = DATA_CAPACITY as u32;
+            let mut value_type: REG_VALUE_TYPE = 0;
+
+            // SAFETY: `handle` is open; all buffers are valid and their
+            // lengths are in/out parameters set to their real capacity.
+            let status = unsafe {
+                RegEnumValueW(
+                    handle,
+                    index,
+                    name.as_mut_ptr(),
+                    &raw mut name_len,
+                    std::ptr::null_mut(),
+                    &raw mut value_type,
+                    data.as_mut_ptr(),
+                    &raw mut data_len,
+                )
+            };
+
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status != 0 {
+                close_key(handle);
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+
+            if value_type == REG_SZ || value_type == REG_EXPAND_SZ {
+                let name = String::from_utf16_lossy(&name[..name_len as usize]);
+                let data = utf16_bytes_to_string(&data[..data_len as usize]);
+                values.push(RegistryValue { name, data });
+            }
+            index = index.saturating_add(1);
+        }
+        close_key(handle);
+        Ok(values)
+    }
+
+    /// Read all subkey names of a registry key (read-only).
+    ///
+    /// # Errors
+    /// Returns the OS error if the key cannot be opened or enumerated.
+    pub fn registry_subkeys(hive: RegistryHive, key: &str) -> io::Result<Vec<String>> {
+        let (_, handle) = open_key(hive, key)?;
+        let mut subkeys = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; NAME_CAPACITY];
+            let mut name_len = NAME_CAPACITY as u32;
+
+            // SAFETY: `handle` is open; buffer and length are valid in/out params.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    handle,
+                    index,
+                    name.as_mut_ptr(),
+                    &raw mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status != 0 {
+                close_key(handle);
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            subkeys.push(String::from_utf16_lossy(&name[..name_len as usize]));
+            index = index.saturating_add(1);
+        }
+        close_key(handle);
+        Ok(subkeys)
+    }
+
+    /// Read one string value from the registry (read-only).
+    ///
+    /// # Errors
+    /// Returns the OS error if the key or value cannot be read.
+    pub fn registry_string(
+        hive: RegistryHive,
+        key: &str,
+        value: &str,
+    ) -> io::Result<Option<String>> {
+        let (_, handle) = open_key(hive, key)?;
+        let value_name = wide_str(value);
+        let mut data = [0u8; DATA_CAPACITY];
+        let mut data_len = DATA_CAPACITY as u32;
+
+        // SAFETY: `handle` is open; buffers and length are valid.
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                data.as_mut_ptr(),
+                &raw mut data_len,
+            )
+        };
+        close_key(handle);
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(Some(utf16_bytes_to_string(&data[..data_len as usize])))
+    }
+
+    fn open_key(hive: RegistryHive, key: &str) -> io::Result<(HKEY, HKEY)> {
+        let root: HKEY = match hive {
+            RegistryHive::LocalMachine => HKEY_LOCAL_MACHINE,
+            RegistryHive::CurrentUser => HKEY_CURRENT_USER,
+        };
+        let name = wide_str(key);
+        let mut handle: HKEY = std::ptr::null_mut();
+        // SAFETY: root is a predefined key, `name` is NUL-terminated, and
+        // `handle` is a valid out-parameter.
+        let status = unsafe { RegOpenKeyExW(root, name.as_ptr(), 0, KEY_READ, &raw mut handle) };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok((root, handle))
+    }
+
+    fn close_key(handle: HKEY) {
+        // SAFETY: `handle` was opened by `open_key` and is closed once.
+        unsafe {
+            RegCloseKey(handle);
+        }
+    }
+
+    fn utf16_bytes_to_string(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Verify that a directory is owned by SYSTEM/Administrators and that its
+    /// DACL grants write access to neither.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` when the owner or DACL is not restrictive,
+    /// or the OS error if the security descriptor cannot be read.
+    pub fn verify_private_directory(path: &Path) -> io::Result<()> {
+        let name = wide(path)?;
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+        // SAFETY: `name` is NUL-terminated; out-parameters are valid. On
+        // success `descriptor` owns the returned security descriptor.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner,
+                std::ptr::null_mut(),
+                &raw mut dacl,
+                std::ptr::null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+
+        let result = (|| {
+            if owner.is_null() || !is_trusted_sid(owner) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory owner is not SYSTEM or Administrators",
+                ));
+            }
+
+            if dacl.is_null() {
+                // A null DACL grants everyone full access.
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory has no DACL",
+                ));
+            }
+
+            // SAFETY: `dacl` points into the valid descriptor for the lifetime
+            // of `descriptor`; ACE indexes are below AceCount.
+            let ace_count = unsafe { (*dacl).AceCount };
+            for index in 0..u32::from(ace_count) {
+                let mut ace: *mut c_void = std::ptr::null_mut();
+                // SAFETY: valid DACL and in-range index; `ace` is an out-param.
+                let ok = unsafe { GetAce(dacl, index, &raw mut ace) };
+                if ok == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "failed to read a DACL entry",
+                    ));
+                }
+                if ace.is_null() {
+                    continue;
+                }
+                // SAFETY: every ACE starts with an ACE_HEADER.
+                let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+                if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                    continue;
+                }
+                // SAFETY: an ACCESS_ALLOWED_ACE has the header plus Mask and
+                // SidStart; the structure is inside the DACL allocation.
+                let allowed = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
+                let sid: PSID = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+                let write_mask = allowed.Mask
+                    & (FILE_WRITE_DATA
+                        | FILE_APPEND_DATA
+                        | DELETE_ACCESS
+                        | WRITE_DAC
+                        | WRITE_OWNER
+                        | GENERIC_WRITE
+                        | GENERIC_ALL);
+                if write_mask != 0 && !is_trusted_sid(sid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "directory DACL grants write access to a non-admin principal",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+
+        // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is
+        // freed exactly once, after all pointers into it are no longer used.
+        unsafe {
+            LocalFree(descriptor.cast());
+        }
+        result
+    }
+
+    /// Whether `sid` is SYSTEM or the Administrators group.
+    fn is_trusted_sid(sid: PSID) -> bool {
+        [WinLocalSystemSid, WinBuiltinAdministratorsSid]
+            .into_iter()
+            .any(|well_known| sid_equals(sid, well_known))
+    }
+
+    fn sid_equals(
+        sid: PSID,
+        well_known: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE,
+    ) -> bool {
+        let mut buffer = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: `buffer` has SECURITY_MAX_SID_SIZE bytes and `size` is its
+        // real length; the out-parameters are valid.
+        let ok = unsafe {
+            CreateWellKnownSid(
+                well_known,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &raw mut size,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        // SAFETY: both SIDs are valid, complete SID structures.
+        unsafe { windows_sys::Win32::Security::EqualSid(sid, buffer.as_mut_ptr().cast()) != 0 }
+    }
+}
+
+#[cfg(not(windows))]
+mod fallback {
+    use std::fs::File;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::{FileFingerprint, RegistryHive, RegistryValue};
+
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "Windows-only API")
+    }
+
+    /// DPAPI is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn dpapi_protect(_plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        Err(unsupported())
+    }
+
+    /// DPAPI is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn dpapi_unprotect(_ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+        Err(unsupported())
+    }
+
+    /// Quarantine handles are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn open_for_quarantine(_path: &Path) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    /// Handle deletion is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn delete_file_by_handle(_file: &File) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// File identities are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn file_fingerprint(_file: &File) -> io::Result<FileFingerprint> {
+        Err(unsupported())
+    }
+
+    /// Drive enumeration is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn fixed_drive_roots() -> io::Result<Vec<PathBuf>> {
+        Err(unsupported())
+    }
+
+    /// Registry access is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn registry_values(_hive: RegistryHive, _key: &str) -> io::Result<Vec<RegistryValue>> {
+        Err(unsupported())
+    }
+
+    /// Registry access is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn registry_subkeys(_hive: RegistryHive, _key: &str) -> io::Result<Vec<String>> {
+        Err(unsupported())
+    }
+
+    /// Registry access is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn registry_string(
+        _hive: RegistryHive,
+        _key: &str,
+        _value: &str,
+    ) -> io::Result<Option<String>> {
+        Err(unsupported())
+    }
+
+    /// ACL verification is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn verify_private_directory(_path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(windows))]
+pub use fallback::{
+    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, fixed_drive_roots,
+    open_for_quarantine, registry_string, registry_subkeys, registry_values,
+    verify_private_directory,
+};
+#[cfg(windows)]
+pub use platform::{
+    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, fixed_drive_roots,
+    open_for_quarantine, registry_string, registry_subkeys, registry_values,
+    verify_private_directory,
+};

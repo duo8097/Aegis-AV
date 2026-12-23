@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 aegis-common.workspace = true
 aegis-detection.workspace = true
+aegis-quarantine.workspace = true
 aegis-scanner.workspace = true
 clap.workspace = true
 serde_json.workspace = true
