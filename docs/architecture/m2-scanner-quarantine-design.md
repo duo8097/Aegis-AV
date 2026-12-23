@@ -185,3 +185,25 @@ key and the CLI performs ACL checks. EICAR is generated at runtime.
 - `foundation.md`: CFG-13 exclusion abuse, CFG-14 audit loss/tamper, CFG-15
   scan-cache poisoning, CFG-16 quarantine ACL/owner verification.
 - `parsers.md`: PAR-15 quarantine metadata parser, PAR-16 audit record parser.
+
+## 13. Decisions during implementation
+
+- **`--resume` is cache-based.** Completed files are reused from the persistent
+  scan cache (the expensive part); the directory walk restarts. A separate
+  last-path checkpoint adds complexity without changing what is re-analyzed, so
+  the `scan_session` table is reserved for later use.
+- **Crypto crates, not local implementations.** `hmac`/`hkdf` 0.13 work with
+  `sha2` 0.11; the audit log uses `hmac::Hmac<Sha256>` and the quarantine key
+  derivation uses `hkdf::Hkdf<Sha256>` (RFC 5869 vector kept as a test).
+- **Audit intent before action.** `QuarantineIntent`, `RestoreIntent` and
+  `PurgeIntent` are appended durably before the operation; the outcome event
+  follows. A failed intent write refuses the action. A failed outcome write is
+  reported loudly and exits non-zero, but cannot undo the completed action.
+- **ACL verification needs a test seam.** The CLI verifies the quarantine
+  directory owner/DACL in production. Tests run in user-owned temp directories,
+  so a debug-build-only environment variable
+  (`AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR=1`) bypasses the check with a loud
+  warning; release builds ignore it.
+- **Quarantine index stays in `aegis-state.db` alongside the scan cache.** The
+  table is created idempotently by the quarantine store on top of schema v1;
+  future schema changes go through a new `user_version` migration.

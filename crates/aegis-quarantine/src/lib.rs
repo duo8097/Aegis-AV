@@ -57,6 +57,9 @@ pub enum QuarantineError {
     /// The operation needs elevation.
     #[error("quarantine requires administrator privileges: {0}")]
     RequiresElevation(String),
+    /// The operation needs explicit user confirmation.
+    #[error("confirmation required for {0}")]
+    ConfirmationRequired(String),
     /// A path is malformed or unsafe.
     #[error("invalid path: {0}")]
     InvalidPath(String),

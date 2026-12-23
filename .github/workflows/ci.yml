@@ -111,7 +111,7 @@ jobs:
         working-directory: fuzz
         shell: bash
         run: |
-          for target in config_parse pe_parse manifest_parse yara_compile yara_scan; do
+          for target in config_parse pe_parse manifest_parse yara_compile yara_scan exclusion_pattern registry_path quarantine_metadata audit_record restore_path; do
             echo "::group::fuzz $target"
             cargo fuzz run "$target" -- -runs=2000 -max_total_time=60 -timeout=25 -rss_limit_mb=2048
             echo "::endgroup::"

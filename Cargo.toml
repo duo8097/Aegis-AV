@@ -23,8 +23,8 @@ aegis-signatures = { path = "crates/aegis-signatures" }
 aes-gcm = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 globset = "0.4"
-hkdf = "0.12"
-hmac = "0.12"
+hmac = "0.13"
+hkdf = "0.13"
 object = "0.41"
 rand = "0.9"
 rusqlite = { version = "0.44", features = ["bundled"] }

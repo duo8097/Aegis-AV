@@ -3,12 +3,19 @@
 //! The restore workstream owns this module. Restores are explicit and
 //! user-confirmed, never overwrite an existing file, and refuse protected
 //! destinations.
+//!
+//! The untrusted path stored with a quarantined item is only ever used
+//! lexically ([`resolve_destination`]) and then joined to a canonical,
+//! verified directory. No untrusted name is ever passed to a shell.
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use aegis_common::Sha256Digest;
+use sha2::{Digest as _, Sha256};
 
-use crate::store::QuarantineStore;
+use crate::store::{QuarantineStatus, QuarantineStore};
 use crate::{ProtectedPaths, QuarantineError};
 
 /// Options for restoring an item.
@@ -30,12 +37,50 @@ pub struct RestoreOutcome {
     pub sha256: Sha256Digest,
 }
 
+/// Resolve where a quarantined item will be written.
+///
+/// `original` is the untrusted path stored with the item. It must be absolute
+/// and free of `..` (and drive-relative or device-namespace) components. When
+/// `destination` (`--to`) is given it must be absolute too, and the file keeps
+/// the original file name inside it; otherwise the file returns to its original
+/// path.
+///
+/// This is purely lexical: it never touches the file system and never yields a
+/// path outside `destination` when one is given.
+///
+/// # Errors
+/// Returns [`QuarantineError::InvalidPath`] for empty, relative, drive-relative
+/// or `..`-containing paths, device namespaces, or a path without a file name.
+pub fn resolve_destination(
+    original: &Path,
+    destination: Option<&Path>,
+) -> Result<PathBuf, QuarantineError> {
+    validate_untrusted_path(original, "original path")?;
+    let file_name = original.file_name().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "original path has no file name: {}",
+            original.display()
+        ))
+    })?;
+
+    match destination {
+        Some(directory) => {
+            validate_untrusted_path(directory, "restore destination")?;
+            Ok(directory.join(file_name))
+        }
+        None => Ok(original.to_path_buf()),
+    }
+}
+
 /// Restore a quarantined item.
 ///
 /// Writes to a temporary file in the destination directory, verifies the
 /// decrypted hash, then renames without replacing an existing file. Refuses
 /// when the destination exists, when the original directory is gone and no
 /// `--to` was given, and for protected paths.
+///
+/// If the file was written but marking the item restored fails, the error is
+/// returned and the destination is left in place (never deleted).
 ///
 /// # Errors
 /// Returns [`QuarantineError`] if the restore is refused or fails.
@@ -45,8 +90,61 @@ pub fn restore(
     options: &RestoreOptions,
     protected: &ProtectedPaths,
 ) -> Result<RestoreOutcome, QuarantineError> {
-    let _ = (store, id, options, protected);
-    Err(QuarantineError::NotImplemented("quarantine restore"))
+    if !options.confirmed {
+        return Err(confirmation_required("restoring"));
+    }
+
+    let item = store.get(id)?;
+    if item.status != QuarantineStatus::Active {
+        return Err(QuarantineError::NotEligible(format!(
+            "quarantine item {id} is not active (status {:?})",
+            item.status
+        )));
+    }
+
+    let resolved = resolve_destination(&item.original_path, options.destination.as_deref())?;
+    let destination = prepare_destination(&resolved, options.destination.is_some(), protected)?;
+
+    let (temp_path, mut file) = create_temp_file(&destination)?;
+    // Removes the temporary file on every exit path; after the hard link below
+    // the destination already holds the complete content.
+    let guard = TempFileGuard::new(temp_path.clone());
+
+    let (stored_digest, written_digest) = {
+        let mut writer = HashingWriter::new(&mut file);
+        let stored = store.decrypt_to(id, &mut writer)?;
+        writer.flush()?;
+        let (_, written) = writer.finish();
+        (stored, written)
+    };
+
+    if stored_digest != item.sha256 || written_digest != item.sha256 {
+        return Err(QuarantineError::Integrity(format!(
+            "restored content for item {id} does not match its recorded SHA-256"
+        )));
+    }
+
+    file.sync_all()?;
+    drop(file);
+
+    // `std::fs::rename` replaces an existing destination on Windows, so link
+    // the finished file under its final name instead: creating the hard link
+    // fails atomically when the name already exists (`CREATE_NEW` semantics).
+    match fs::hard_link(&temp_path, &destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(QuarantineError::DestinationExists(destination));
+        }
+        Err(error) => return Err(QuarantineError::Io(error)),
+    }
+    drop(guard);
+
+    store.mark_restored(id)?;
+
+    Ok(RestoreOutcome {
+        destination,
+        sha256: written_digest,
+    })
 }
 
 /// Permanently delete a quarantined item after explicit confirmation.
@@ -58,6 +156,625 @@ pub fn purge(
     id: &str,
     confirmed: bool,
 ) -> Result<(), QuarantineError> {
-    let _ = (store, id, confirmed);
-    Err(QuarantineError::NotImplemented("quarantine purge"))
+    if !confirmed {
+        return Err(confirmation_required("purging"));
+    }
+    store.purge(id)
+}
+
+/// Refusal for an operation that the user has not explicitly confirmed.
+fn confirmation_required(operation: &str) -> QuarantineError {
+    QuarantineError::ConfirmationRequired(format!(
+        "{operation} requires explicit confirmation (--yes)"
+    ))
+}
+
+/// Lexically validate an untrusted path.
+fn validate_untrusted_path(path: &Path, what: &str) -> Result<(), QuarantineError> {
+    if path.as_os_str().is_empty() {
+        return Err(QuarantineError::InvalidPath(format!("{what} is empty")));
+    }
+    if !path.is_absolute() {
+        return Err(QuarantineError::InvalidPath(format!(
+            "{what} is not absolute: {}",
+            path.display()
+        )));
+    }
+
+    let mut components = path.components();
+    if let Some(Component::Prefix(prefix)) = components.next() {
+        if matches!(prefix.kind(), std::path::Prefix::DeviceNS(_)) {
+            return Err(QuarantineError::InvalidPath(format!(
+                "{what} uses a device namespace: {}",
+                path.display()
+            )));
+        }
+        // An absolute path has its root right after the prefix; anything else
+        // is drive-relative (`C:file`) and resolves against a per-drive cwd.
+        if !matches!(components.next(), Some(Component::RootDir)) {
+            return Err(QuarantineError::InvalidPath(format!(
+                "{what} is drive-relative: {}",
+                path.display()
+            )));
+        }
+    }
+
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(QuarantineError::InvalidPath(format!(
+            "{what} contains '..': {}",
+            path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Verify the destination directory and return the final, canonical path.
+fn prepare_destination(
+    resolved: &Path,
+    explicit: bool,
+    protected: &ProtectedPaths,
+) -> Result<PathBuf, QuarantineError> {
+    let parent = resolved.parent().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "restore destination has no parent directory: {}",
+            resolved.display()
+        ))
+    })?;
+
+    let metadata = match fs::symlink_metadata(parent) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(if explicit {
+                QuarantineError::InvalidPath(format!(
+                    "restore destination directory does not exist: {}",
+                    parent.display()
+                ))
+            } else {
+                QuarantineError::OriginalDirectoryMissing(parent.to_path_buf())
+            });
+        }
+        Err(error) => return Err(QuarantineError::Io(error)),
+    };
+    if !metadata.is_dir() {
+        return Err(QuarantineError::InvalidPath(format!(
+            "restore destination is not a directory: {}",
+            parent.display()
+        )));
+    }
+    if is_reparse_point(&metadata) {
+        return Err(QuarantineError::InvalidPath(format!(
+            "restore destination is a reparse point: {}",
+            parent.display()
+        )));
+    }
+
+    let canonical = simplify_verbatim(&fs::canonicalize(parent)?);
+    let file_name = resolved.file_name().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "restore destination has no file name: {}",
+            resolved.display()
+        ))
+    })?;
+    let destination = canonical.join(file_name);
+
+    if protected.is_protected(&destination) {
+        return Err(QuarantineError::ProtectedPath(destination));
+    }
+
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => return Err(QuarantineError::DestinationExists(destination)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(QuarantineError::Io(error)),
+    }
+
+    Ok(destination)
+}
+
+/// Create a uniquely named temporary file next to the destination.
+fn create_temp_file(destination: &Path) -> Result<(PathBuf, File), QuarantineError> {
+    let directory = destination.parent().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "restore destination has no parent directory: {}",
+            destination.display()
+        ))
+    })?;
+
+    for _ in 0..8 {
+        let name = format!(
+            ".aegis-restore-{:016x}-{:08x}.tmp",
+            rand::random::<u64>(),
+            std::process::id()
+        );
+        let path = directory.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(QuarantineError::Io(error)),
+        }
+    }
+
+    Err(QuarantineError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary restore file",
+    )))
+}
+
+/// Removes a temporary file when dropped.
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        // Best effort: a failed cleanup must not hide the real outcome.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Writer that hashes everything it writes, so the restored bytes are checked
+/// independently of the storage layer.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> (W, Sha256Digest) {
+        let digest = self.hasher.finalize();
+        let mut bytes = [0u8; Sha256Digest::LENGTH];
+        for (slot, byte) in bytes.iter_mut().zip(digest.iter()) {
+            *slot = *byte;
+        }
+        (self.inner, Sha256Digest::from_bytes(bytes))
+    }
+}
+
+impl<W: io::Write> io::Write for HashingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Whether `metadata` describes a reparse point (symlink, junction, ...).
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` from `windows-sys` (not a dependency here).
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    use std::os::windows::fs::MetadataExt as _;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Whether `metadata` describes a symbolic link.
+#[cfg(not(windows))]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Strip a Windows verbatim prefix from a canonicalized path.
+///
+/// `std::fs::canonicalize` returns `\\?\C:\...` on Windows, which would bypass
+/// the lexical protected-path check, so it is reduced back to `C:\...` (and
+/// `\\?\UNC\server\share` to `\\server\share`).
+#[cfg(windows)]
+fn simplify_verbatim(path: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let base = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => format!("{}:\\", char::from(letter)),
+        Prefix::VerbatimUNC(server, share) => format!(
+            "\\\\{}\\{}",
+            server.to_string_lossy(),
+            share.to_string_lossy()
+        ),
+        _ => return path.to_path_buf(),
+    };
+
+    let mut simplified = PathBuf::from(base);
+    for component in components {
+        if let Component::Normal(part) = component {
+            simplified.push(part);
+        }
+    }
+    simplified
+}
+
+/// Paths are already plain on non-Windows platforms.
+#[cfg(not(windows))]
+fn simplify_verbatim(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use aegis_common::{
+        Confidence, Config, Detection, DetectionSource, FileReport, ScanStatus, Severity, Verdict,
+    };
+    use proptest::prelude::*;
+    use sha2::Sha256;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::store::QuarantineStatus;
+    use crate::QuarantineCandidate;
+
+    /// Test-safety guard: restore/purge tests may only touch paths that the
+    /// test itself created inside its temporary root. Panics otherwise, so a
+    /// mistake can never reach `%PROGRAMDATA%\Aegis` or a system path.
+    fn guard(root: &Path, path: &Path) {
+        assert!(
+            path.starts_with(root),
+            "test tried to touch {path:?}, which is outside its temporary root {root:?}"
+        );
+    }
+
+    fn sha256_of(bytes: &[u8]) -> Sha256Digest {
+        let digest = Sha256::digest(bytes);
+        let mut output = [0u8; Sha256Digest::LENGTH];
+        for (slot, byte) in output.iter_mut().zip(digest.iter()) {
+            *slot = *byte;
+        }
+        Sha256Digest::from_bytes(output)
+    }
+
+    fn candidate_for(path: &Path, bytes: &[u8]) -> QuarantineCandidate {
+        let detection = Detection {
+            rule_id: "test-restore".to_owned(),
+            name: "test-restore".to_owned(),
+            severity: Severity::High,
+            confidence: Confidence::new(90),
+            source: DetectionSource::Hash,
+            description: "restore test".to_owned(),
+        };
+        let report = FileReport {
+            path: path.to_path_buf(),
+            sha256: Some(sha256_of(bytes)),
+            size: Some(bytes.len() as u64),
+            status: ScanStatus::Complete,
+            verdict: Verdict::Malicious,
+            detections: vec![detection],
+            errors: Vec::new(),
+        };
+        QuarantineCandidate::try_new(&report).expect("a malicious hash report is eligible")
+    }
+
+    /// A quarantined sample and its store, all inside one temporary root.
+    struct Fixture {
+        temp: TempDir,
+        store: QuarantineStore,
+        id: String,
+        original: PathBuf,
+        bytes: Vec<u8>,
+    }
+
+    impl Fixture {
+        /// `None` while the storage workstream's `store.rs` is still a stub.
+        fn new() -> Option<Self> {
+            let temp = tempfile::tempdir().expect("temporary directory");
+            let root = temp.path();
+
+            let store_root = root.join("store");
+            let state_db = root.join("state").join("aegis-state.db");
+            guard(root, &store_root);
+            guard(root, &state_db);
+            fs::create_dir_all(&store_root).expect("store root");
+            let mut store = match QuarantineStore::open(&store_root, &state_db, [0x5a; 32]) {
+                Ok(store) => store,
+                Err(QuarantineError::NotImplemented(_)) => {
+                    eprintln!(
+                        "skipping: aegis-quarantine::store is still a stub (storage workstream)"
+                    );
+                    return None;
+                }
+                Err(error) => panic!("opening the test store failed: {error}"),
+            };
+
+            let original_dir = root.join("original");
+            guard(root, &original_dir);
+            fs::create_dir_all(&original_dir).expect("original directory");
+            let original = original_dir.join("sample.bin");
+            guard(root, &original);
+            let bytes = b"Aegis restore test payload".repeat(32);
+            fs::write(&original, &bytes).expect("write sample");
+
+            let candidate = candidate_for(&original, &bytes);
+            let id = store
+                .quarantine(&candidate, &ProtectedPaths::default())
+                .expect("quarantine");
+            assert!(!original.exists(), "quarantine must remove the original");
+
+            Some(Self {
+                temp,
+                store,
+                id,
+                original,
+                bytes,
+            })
+        }
+
+        fn root(&self) -> &Path {
+            self.temp.path()
+        }
+
+        fn restore(&mut self, options: &RestoreOptions) -> Result<RestoreOutcome, QuarantineError> {
+            restore(
+                &mut self.store,
+                &self.id,
+                options,
+                &ProtectedPaths::default(),
+            )
+        }
+
+        fn restore_confirmed(&mut self) -> Result<RestoreOutcome, QuarantineError> {
+            self.restore(&RestoreOptions {
+                destination: None,
+                confirmed: true,
+            })
+        }
+
+        fn status(&self) -> QuarantineStatus {
+            self.store.get(&self.id).expect("item exists").status
+        }
+    }
+
+    // Destination resolution: pure, always runnable.
+
+    #[test]
+    fn resolve_keeps_an_absolute_original_path() {
+        let original = Path::new(r"C:\Users\public\sample.exe");
+        assert_eq!(
+            resolve_destination(original, None).expect("valid path"),
+            original
+        );
+    }
+
+    #[test]
+    fn resolve_to_directory_keeps_the_original_file_name() {
+        let resolved = resolve_destination(
+            Path::new(r"C:\Users\public\sample.exe"),
+            Some(Path::new(r"D:\Restored")),
+        )
+        .expect("valid path");
+        assert_eq!(resolved, PathBuf::from(r"D:\Restored\sample.exe"));
+    }
+
+    #[test]
+    fn resolve_rejects_relative_or_empty_original() {
+        for original in ["", "sample.exe", r".\sample.exe", r"..\sample.exe"] {
+            assert!(
+                resolve_destination(Path::new(original), None).is_err(),
+                "{original:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_parent_dir_in_original() {
+        assert!(resolve_destination(Path::new(r"C:\Users\..\Windows\evil.exe"), None).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_drive_relative_original() {
+        assert!(resolve_destination(Path::new(r"C:evil.exe"), None).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_device_namespace() {
+        assert!(resolve_destination(Path::new(r"\\.\PhysicalDrive0"), None).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_a_directory_without_file_name() {
+        assert!(resolve_destination(Path::new(r"C:\"), None).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_relative_destination() {
+        assert!(resolve_destination(
+            Path::new(r"C:\Users\public\sample.exe"),
+            Some(Path::new("Restored"))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_parent_dir_in_destination() {
+        assert!(resolve_destination(
+            Path::new(r"C:\Users\public\sample.exe"),
+            Some(Path::new(r"C:\Restored\..\Windows"))
+        )
+        .is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn resolve_stays_inside_the_chosen_directory(name in "[A-Za-z0-9._ -]{1,32}") {
+            let original = PathBuf::from(format!(r"C:\Users\public\{name}"));
+            let destination = PathBuf::from(r"D:\Restored");
+            if let Ok(resolved) = resolve_destination(&original, Some(&destination)) {
+                prop_assert!(resolved.starts_with(&destination));
+                prop_assert_eq!(resolved.file_name(), original.file_name());
+            }
+        }
+    }
+
+    // Restore/purge against the store interface.
+
+    #[test]
+    fn restore_round_trip_returns_the_original_bytes() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        let outcome = fixture.restore_confirmed().expect("restore");
+        assert_eq!(outcome.sha256, sha256_of(&fixture.bytes));
+        assert_eq!(
+            outcome.destination.file_name(),
+            Some(std::ffi::OsStr::new("sample.bin"))
+        );
+        guard(fixture.root(), &fixture.original);
+        assert_eq!(
+            fs::read(&fixture.original).expect("read restored file"),
+            fixture.bytes
+        );
+        assert_eq!(fixture.status(), QuarantineStatus::Restored);
+    }
+
+    #[test]
+    fn restore_refuses_an_existing_destination() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        guard(fixture.root(), &fixture.original);
+        fs::write(&fixture.original, b"keep me").expect("blocking file");
+
+        let error = fixture.restore_confirmed().expect_err("must refuse");
+        assert!(
+            matches!(error, QuarantineError::DestinationExists(_)),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            fs::read(&fixture.original).expect("blocking file"),
+            b"keep me"
+        );
+        assert_eq!(fixture.status(), QuarantineStatus::Active);
+    }
+
+    #[test]
+    fn restore_refuses_when_the_original_directory_is_gone() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        let directory = fixture.original.parent().expect("parent").to_path_buf();
+        guard(fixture.root(), &directory);
+        fs::remove_dir_all(&directory).expect("remove original directory");
+
+        let error = fixture.restore_confirmed().expect_err("must refuse");
+        assert!(
+            matches!(error, QuarantineError::OriginalDirectoryMissing(_)),
+            "unexpected error: {error}"
+        );
+        assert_eq!(fixture.status(), QuarantineStatus::Active);
+    }
+
+    #[test]
+    fn restore_to_an_explicit_directory_works() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        let destination = fixture.root().join("elsewhere");
+        guard(fixture.root(), &destination);
+        fs::create_dir_all(&destination).expect("destination directory");
+
+        let outcome = fixture
+            .restore(&RestoreOptions {
+                destination: Some(destination.clone()),
+                confirmed: true,
+            })
+            .expect("restore with --to");
+
+        let restored = destination.join("sample.bin");
+        guard(fixture.root(), &restored);
+        assert_eq!(
+            fs::read(&restored).expect("read restored file"),
+            fixture.bytes
+        );
+        assert_eq!(
+            outcome.destination.file_name(),
+            Some(std::ffi::OsStr::new("sample.bin"))
+        );
+        assert!(!fixture.original.exists());
+        assert_eq!(fixture.status(), QuarantineStatus::Restored);
+    }
+
+    #[test]
+    fn restore_refuses_a_protected_destination() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        let protected_dir = fixture.root().join("protected");
+        guard(fixture.root(), &protected_dir);
+        fs::create_dir_all(&protected_dir).expect("protected directory");
+
+        let config = Config {
+            data_dir: protected_dir.clone(),
+            ..Config::default()
+        };
+        let protected = ProtectedPaths::for_config(&config);
+        let options = RestoreOptions {
+            destination: Some(protected_dir.clone()),
+            confirmed: true,
+        };
+
+        let error = restore(&mut fixture.store, &fixture.id, &options, &protected)
+            .expect_err("must refuse");
+        assert!(
+            matches!(error, QuarantineError::ProtectedPath(_)),
+            "unexpected error: {error}"
+        );
+        let final_path = protected_dir.join("sample.bin");
+        guard(fixture.root(), &final_path);
+        assert!(!final_path.exists());
+        assert_eq!(fixture.status(), QuarantineStatus::Active);
+    }
+
+    #[test]
+    fn restore_and_purge_require_confirmation() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+
+        let error = fixture
+            .restore(&RestoreOptions {
+                destination: None,
+                confirmed: false,
+            })
+            .expect_err("unconfirmed restore must be refused");
+        assert!(error.to_string().contains("confirm"), "unexpected: {error}");
+
+        let error = purge(&mut fixture.store, &fixture.id, false)
+            .expect_err("unconfirmed purge must be refused");
+        assert!(error.to_string().contains("confirm"), "unexpected: {error}");
+
+        assert_eq!(fixture.status(), QuarantineStatus::Active);
+        assert!(!fixture.original.exists());
+    }
+
+    #[test]
+    fn purge_removes_the_item_after_confirmation() {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        purge(&mut fixture.store, &fixture.id, true).expect("purge");
+        assert!(matches!(
+            fixture.store.get(&fixture.id),
+            Err(QuarantineError::NotFound(_))
+        ));
+        assert!(fixture.store.list().expect("list").is_empty());
+    }
 }
