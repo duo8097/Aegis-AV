@@ -48,7 +48,7 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Foundation::{
-        LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::Cryptography::{
@@ -62,9 +62,11 @@ mod platform {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
-        GetFileInformationByHandleEx, GetLogicalDrives, SetFileInformationByHandle,
-        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
@@ -310,6 +312,52 @@ mod platform {
         })
     }
 
+    /// Number of hard links to the file or directory at `path`.
+    ///
+    /// Callers use it before changing an ACL: an entry with several hard links
+    /// is the same file object as one reachable elsewhere, so resetting its
+    /// security would affect a path outside the caller's directory.
+    ///
+    /// # Errors
+    /// Returns the OS error if the path cannot be opened or queried.
+    pub fn hard_link_count(path: &Path) -> io::Result<u32> {
+        let name = wide(path)?;
+        // SAFETY: `name` is NUL-terminated and lives for the call. The handle
+        // is checked and closed exactly once below. No access rights are
+        // requested; backup semantics allow directories, and the reparse flag
+        // prevents following a link.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is plain old data, so an
+        // all-zero value is a valid out-parameter for the call.
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: `handle` is valid and `info` is correctly sized.
+        let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+        // Capture the error before closing: `CloseHandle` may update it.
+        let result = if ok == 0 {
+            Err(last_error())
+        } else {
+            Ok(info.nNumberOfLinks)
+        };
+        // SAFETY: `handle` was opened above and is closed exactly once.
+        unsafe {
+            CloseHandle(handle);
+        }
+        result
+    }
+
     /// Roots of all fixed local drives (e.g. `C:\`).
     ///
     /// # Errors
@@ -517,6 +565,19 @@ mod platform {
     /// Returns `PermissionDenied` when the owner or DACL is not restrictive,
     /// or the OS error if the security descriptor cannot be read.
     pub fn verify_private_directory(path: &Path) -> io::Result<()> {
+        verify_private_path(path)
+    }
+
+    /// Verify that a file or directory is owned by SYSTEM/Administrators and
+    /// that its DACL grants write access to neither.
+    ///
+    /// `GetNamedSecurityInfoW` works for both files and directories, so the
+    /// same owner/DACL rules apply to every entry of a private tree.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` when the owner or DACL is not restrictive,
+    /// or the OS error if the security descriptor cannot be read.
+    pub fn verify_private_path(path: &Path) -> io::Result<()> {
         let name = wide(path)?;
         let mut owner: PSID = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -544,7 +605,7 @@ mod platform {
             if owner.is_null() || !is_trusted_sid(owner) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "directory owner is not SYSTEM or Administrators",
+                    "path owner is not SYSTEM or Administrators",
                 ));
             }
 
@@ -552,7 +613,7 @@ mod platform {
                 // A null DACL grants everyone full access.
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "directory has no DACL",
+                    "path has no DACL",
                 ));
             }
 
@@ -592,7 +653,7 @@ mod platform {
                 if write_mask != 0 && !is_trusted_sid(sid) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "directory DACL grants write access to a non-admin principal",
+                        "path DACL grants write access to a non-admin principal",
                     ));
                 }
             }
@@ -690,6 +751,14 @@ mod fallback {
         Err(unsupported())
     }
 
+    /// Hard-link counts are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn hard_link_count(_path: &Path) -> io::Result<u32> {
+        Err(unsupported())
+    }
+
     /// Drive enumeration is Windows-only.
     ///
     /// # Errors
@@ -730,22 +799,30 @@ mod fallback {
     ///
     /// # Errors
     /// Always returns `Unsupported` on other platforms.
-    pub fn verify_private_directory(_path: &Path) -> io::Result<()> {
+    pub fn verify_private_path(_path: &Path) -> io::Result<()> {
         Err(unsupported())
+    }
+
+    /// ACL verification is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn verify_private_directory(path: &Path) -> io::Result<()> {
+        verify_private_path(path)
     }
 }
 
 #[cfg(not(windows))]
 pub use fallback::{
     delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, fixed_drive_roots,
-    open_for_quarantine, registry_string, registry_subkeys, registry_values,
-    verify_private_directory,
+    hard_link_count, open_for_quarantine, registry_string, registry_subkeys, registry_values,
+    verify_private_directory, verify_private_path,
 };
 #[cfg(windows)]
 pub use platform::{
     delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, fixed_drive_roots,
-    open_for_quarantine, registry_string, registry_subkeys, registry_values,
-    verify_private_directory,
+    hard_link_count, open_for_quarantine, registry_string, registry_subkeys, registry_values,
+    verify_private_directory, verify_private_path,
 };
 
 #[cfg(all(test, windows))]
@@ -753,7 +830,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::process::{Command, Stdio};
 
-    use super::verify_private_directory;
+    use super::{verify_private_directory, verify_private_path};
 
     // Well-known SIDs: SYSTEM and the Administrators group. The numeric form
     // keeps the test independent of localized account names.
@@ -768,6 +845,19 @@ mod tests {
         // rights are needed to observe the rejection.
         let error = verify_private_directory(dir.path())
             .expect_err("a plain user temp directory must be rejected");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn user_owned_temp_file_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("planted.bin");
+        std::fs::write(&file, b"planted").expect("planted file");
+
+        // A pre-created child file keeps the user's explicit ACEs; the
+        // generalized check must reject it exactly like a directory.
+        let error =
+            verify_private_path(&file).expect_err("a plain user temp file must be rejected");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 

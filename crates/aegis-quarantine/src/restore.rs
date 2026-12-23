@@ -77,7 +77,8 @@ pub fn resolve_destination(
 /// Restore a quarantined item.
 ///
 /// Writes to a temporary file in the destination directory, verifies the
-/// decrypted hash, then renames without replacing an existing file. Refuses
+/// decrypted hash, then publishes it without replacing an existing file (a
+/// hard link, or a no-replace copy where links are unsupported). Refuses
 /// when the destination exists, when the original directory is gone and no
 /// `--to` was given, and for protected paths.
 ///
@@ -108,8 +109,8 @@ pub fn restore(
     let destination = prepare_destination(&resolved, options.destination.is_some(), protected)?;
 
     let (temp_path, mut file) = create_temp_file(&destination)?;
-    // Removes the temporary file on every exit path; after the hard link below
-    // the destination already holds the complete content.
+    // Removes the temporary file on every exit path; after publishing, the
+    // destination already holds the complete content.
     let guard = TempFileGuard::new(temp_path.clone());
 
     let (stored_digest, written_digest) = {
@@ -142,16 +143,11 @@ pub fn restore(
     })?;
     verify_temp_location(expected_directory, &temp_path)?;
 
-    // `std::fs::rename` replaces an existing destination on Windows, so link
-    // the finished file under its final name instead: creating the hard link
-    // fails atomically when the name already exists (`CREATE_NEW` semantics).
-    match fs::hard_link(&temp_path, &destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(QuarantineError::DestinationExists(destination));
-        }
-        Err(error) => return Err(QuarantineError::Io(error)),
-    }
+    // `std::fs::rename` replaces an existing destination on Windows, so the
+    // finished file is published under its final name without replacement:
+    // a hard link fails atomically when the name already exists, and where
+    // links are unsupported a `create_new` copy keeps the same guarantee.
+    publish(&temp_path, &destination)?;
     drop(guard);
 
     store.mark_restored(id)?;
@@ -230,10 +226,12 @@ fn validate_untrusted_path(path: &Path, what: &str) -> Result<(), QuarantineErro
 /// Windows device names that can never be an ordinary file name.
 ///
 /// They are reserved with or without an extension (`CON.txt` still opens the
-/// console device), so the check is on the part before the first dot.
+/// console device), so the check is on the part before the first dot. Windows
+/// also reserves the superscript digit forms (`COM¹`, `LPT²`, ...).
 const RESERVED_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// Reject the final file name if it names an alternate data stream or a
@@ -355,6 +353,77 @@ fn create_temp_file(destination: &Path) -> Result<(PathBuf, File), QuarantineErr
         io::ErrorKind::AlreadyExists,
         "could not create a unique temporary restore file",
     )))
+}
+
+/// Publish `temp` as `destination` without ever replacing it.
+fn publish(temp: &Path, destination: &Path) -> Result<(), QuarantineError> {
+    publish_with_link(temp, destination, true)
+}
+
+/// Publish with a hard link when `try_link` is true, falling back to a
+/// no-replace copy when the file system has no link support.
+///
+/// `try_link = false` is only used by tests to force the copy fallback.
+fn publish_with_link(
+    temp: &Path,
+    destination: &Path,
+    try_link: bool,
+) -> Result<(), QuarantineError> {
+    if try_link {
+        match fs::hard_link(temp, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(QuarantineError::DestinationExists(
+                    destination.to_path_buf(),
+                ));
+            }
+            // FAT32/exFAT and some USB or network shares cannot create hard
+            // links; the copy below keeps the no-overwrite guarantee.
+            Err(error) if is_link_unsupported(&error) => {}
+            Err(error) => return Err(QuarantineError::Io(error)),
+        }
+    }
+    copy_no_replace(temp, destination)
+}
+
+/// Whether a hard-link failure means the file system does not support links.
+fn is_link_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    // ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED on Windows, EPERM /
+    // EOPNOTSUPP on Unix file systems without links. A real permission
+    // problem still fails in the copy fallback with its own error.
+    matches!(error.raw_os_error(), Some(1 | 50 | 95))
+}
+
+/// Copy `source` into a brand-new `destination`, fsync it, and remove the
+/// partial destination if anything fails.
+///
+/// `create_new` keeps the no-overwrite guarantee atomic even without links.
+fn copy_no_replace(source: &Path, destination: &Path) -> Result<(), QuarantineError> {
+    let mut input = File::open(source)?;
+    let mut output = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(QuarantineError::DestinationExists(
+                destination.to_path_buf(),
+            ));
+        }
+        Err(error) => return Err(QuarantineError::Io(error)),
+    };
+
+    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    if let Err(error) = copied {
+        drop(output);
+        let _ = fs::remove_file(destination);
+        return Err(QuarantineError::Io(error));
+    }
+    Ok(())
 }
 
 /// Re-verify, after the temporary file has been written, that it and its
@@ -700,7 +769,20 @@ mod tests {
     #[test]
     fn resolve_rejects_reserved_device_names() {
         for name in [
-            "CON", "con", "CON.txt", "NUL", "nul.log", "AUX", "PRN", "COM1", "com9.dat", "LPT1",
+            "CON",
+            "con",
+            "CON.txt",
+            "NUL",
+            "nul.log",
+            "AUX",
+            "PRN",
+            "COM1",
+            "com9.dat",
+            "LPT1",
+            "COM¹",
+            "com².txt",
+            "LPT³",
+            "lpt¹",
         ] {
             let path = PathBuf::from(format!(r"C:\Users\public\{name}"));
             assert!(
@@ -715,6 +797,47 @@ mod tests {
                 "{name} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn publish_copy_fallback_never_overwrites() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source.tmp");
+        let destination = temp.path().join("destination.bin");
+        fs::write(&source, b"publish payload").expect("source");
+
+        // `try_link = false` forces the copy path used on FAT32/exFAT/USB.
+        publish_with_link(&source, &destination, false).expect("copy fallback");
+        assert_eq!(
+            fs::read(&destination).expect("destination"),
+            b"publish payload"
+        );
+        assert!(
+            source.exists(),
+            "the caller's guard removes the temporary file"
+        );
+
+        let error =
+            publish_with_link(&source, &destination, false).expect_err("must not overwrite");
+        assert!(matches!(error, QuarantineError::DestinationExists(_)));
+        assert_eq!(
+            fs::read(&destination).expect("destination"),
+            b"publish payload"
+        );
+    }
+
+    #[test]
+    fn link_support_classification() {
+        assert!(is_link_unsupported(&io::Error::from_raw_os_error(1)));
+        assert!(is_link_unsupported(&io::Error::from_raw_os_error(50)));
+        assert!(is_link_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        // A sharing violation is not "links unsupported".
+        assert!(!is_link_unsupported(&io::Error::from_raw_os_error(32)));
+        assert!(!is_link_unsupported(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]

@@ -502,6 +502,17 @@ impl QuarantineStore {
             let _ = self.delete_row(&id);
             return Err(error.into());
         }
+        // The object's bytes and directory entry must be durable before the
+        // original is deleted: a power loss now would otherwise lose the only
+        // copy. `write_encrypted_object` already fsynced the data; reopening
+        // the published object and fsyncing again also covers the rename.
+        // Directory-entry durability of the rename itself stays best-effort
+        // without MOVEFILE_WRITE_THROUGH.
+        if let Err(error) = sync_file(&object_path) {
+            let _ = self.delete_row(&id);
+            remove_if_exists(&object_path);
+            return Err(error);
+        }
         if let Err(error) = aegis_common::win32::delete_file_by_handle(&source) {
             let _ = self.delete_row(&id);
             remove_if_exists(&object_path);
@@ -1064,6 +1075,16 @@ fn remove_if_exists(path: &Path) {
     }
 }
 
+/// Open `path` and fsync it.
+///
+/// Write access is requested because `FlushFileBuffers` (what `sync_all` uses
+/// on Windows) rejects read-only handles.
+fn sync_file(path: &Path) -> Result<(), QuarantineError> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1262,6 +1283,34 @@ mod tests {
         assert_eq!(decrypted, content);
 
         assert!(fixture.store.total_size().expect("total size") > 0);
+    }
+
+    #[test]
+    fn quarantined_object_is_readable_after_the_publish_sequence() {
+        let mut fixture = fixture([0x9b; 32]);
+        let content = b"durable object".to_vec();
+        let file = write_sample(&fixture, "durable.bin", &content);
+        let id = fixture
+            .store
+            .quarantine(&candidate(&file, &content), &fixture.protected)
+            .expect("quarantine");
+
+        // The object was fsynced after the rename and before the original was
+        // deleted; it must still be openable and decryptable afterwards.
+        let object = object_path(&fixture, &id);
+        let mut header = [0u8; HEADER_LEN];
+        File::open(&object)
+            .expect("published object is readable")
+            .read_exact(&mut header)
+            .expect("object header");
+        assert_eq!(&header[..OBJECT_MAGIC.len()], &OBJECT_MAGIC);
+
+        let mut decrypted = Vec::new();
+        fixture
+            .store
+            .decrypt_to(&id, &mut decrypted)
+            .expect("decrypt");
+        assert_eq!(decrypted, content);
     }
 
     #[test]

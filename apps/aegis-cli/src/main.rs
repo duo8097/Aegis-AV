@@ -42,6 +42,12 @@ const QUARANTINE_KEY_FILE: &str = "quarantine.key";
 /// File name of the DPAPI-protected audit MAC key inside `key_dir`.
 const AUDIT_KEY_FILE: &str = "audit.key";
 
+/// Maximum directory depth inspected below a private directory.
+const PRIVATE_TREE_MAX_DEPTH: usize = 8;
+
+/// Maximum number of entries inspected below a private directory.
+const PRIVATE_TREE_MAX_ENTRIES: usize = 100_000;
+
 /// Process exit codes used by the CLI.
 ///
 /// The numeric values are part of the CLI contract, so scripts can tell a
@@ -1539,9 +1545,12 @@ fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
 
 /// Create `path` and make sure only SYSTEM and Administrators can write to it.
 ///
-/// The directory is created if needed, its DACL is restricted to
-/// SYSTEM/Administrators (inheritance removed) with `icacls`, and the result
-/// is verified with `win32::verify_private_directory`. Restricting the DACL
+/// The directory is created if needed, a redirected (junction/reparse) path is
+/// rejected, its owner and DACL are restricted to SYSTEM/Administrators
+/// (inheritance removed) with `icacls`, and the result is verified with
+/// `win32::verify_private_path`. Existing children are then inspected too: a
+/// standard user can pre-create `Aegis\{keys,state,audit,quarantine}` and plant
+/// files with explicit ACEs before the first elevated run. Restricting the DACL
 /// requires administrator privileges, which the error message states.
 ///
 /// Debug builds honor [`TEST_ALLOW_INSECURE_QUARANTINE_ENV`] for the test
@@ -1558,26 +1567,265 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
         return Ok(());
     }
 
+    reject_redirected_path(path)?;
+
     restrict_directory_acl(path)?;
 
-    match aegis_common::win32::verify_private_directory(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Err(format!(
-            "Aegis requires administrator privileges: the directory {} is not private ({error})",
-            path.display()
-        )),
+    match aegis_common::win32::verify_private_path(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return Err(format!(
+                "Aegis requires administrator privileges: the directory {} is not private ({error})",
+                path.display()
+            ));
+        }
         Err(error) if error.kind() == ErrorKind::Unsupported => {
             eprintln!(
                 "warning: directory ACL verification is not supported on this platform ({})",
                 path.display()
             );
-            Ok(())
+            return Ok(());
         }
-        Err(error) => Err(format!(
-            "failed to verify the private directory {}: {error}",
-            path.display()
-        )),
+        Err(error) => {
+            return Err(format!(
+                "failed to verify the private directory {}: {error}",
+                path.display()
+            ));
+        }
     }
+
+    secure_existing_children(path)
+}
+
+/// Reject a target whose canonical path differs from its lexical absolute path.
+///
+/// A junction (or any other reparse point) somewhere in the path would make
+/// the directory that is checked a different object from the one later
+/// written to, so provisioning refuses instead of following it.
+fn reject_redirected_path(path: &Path) -> Result<(), String> {
+    let lexical = std::path::absolute(path).map_err(|error| {
+        format!(
+            "failed to resolve the absolute path of {}: {error}",
+            path.display()
+        )
+    })?;
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        format!(
+            "failed to canonicalize the private directory {}: {error}",
+            path.display()
+        )
+    })?;
+    if same_windows_path(&lexical, &canonical) {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing to use {}: it resolves to {} through a junction or reparse point",
+            path.display(),
+            canonical.display()
+        ))
+    }
+}
+
+/// Compare two paths the way Windows does: case-insensitively, ignoring the
+/// `\\?\` verbatim prefix and trailing separators.
+///
+/// Non-ASCII characters are compared exactly (only ASCII case is folded), so an
+/// unusual spelling is treated as a mismatch and rejected, never accepted.
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    normalize_for_comparison(left).eq_ignore_ascii_case(&normalize_for_comparison(right))
+}
+
+/// Strip the verbatim prefix and trailing separators from a path for display
+/// and comparison. No filesystem access happens here.
+fn normalize_for_comparison(path: &Path) -> String {
+    let text = path.as_os_str().to_string_lossy();
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.into_owned()
+    };
+    text.trim_end_matches(['\\', '/']).to_owned()
+}
+
+/// Whether `path` is a symlink, junction or any other reparse point.
+///
+/// Uses metadata that does not follow the link, so a junction is detected
+/// instead of being resolved to its target.
+fn is_reparse_point(path: &Path) -> Result<bool, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT: set for junctions, symlinks and mount
+        // points, which `is_symlink` alone does not always report.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(metadata.file_type().is_symlink())
+}
+
+/// Inspect and secure the entries that already exist below `root`.
+///
+/// Runs only after `root` itself is private. Every pre-existing child could
+/// have been planted by a standard user before the first elevated run, keeping
+/// an explicit ACE that the directory restriction does not remove. Each entry
+/// is verified and, if needed, reset to inherit the now-private parent; one
+/// that still fails is refused. Reparse points are never followed and never
+/// deleted: they fail closed so no user data is lost. Nothing outside `root`
+/// is touched.
+fn secure_existing_children(root: &Path) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+        format!(
+            "failed to canonicalize the private directory {}: {error}",
+            root.display()
+        )
+    })?;
+    let mut pending: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut inspected: usize = 0;
+
+    while let Some((directory, depth)) = pending.pop() {
+        // Re-check right before descending: the directory could have been
+        // swapped for a junction after it was queued.
+        let canonical = std::fs::canonicalize(&directory)
+            .map_err(|error| format!("failed to inspect {}: {error}", directory.display()))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!(
+                "refusing to use {}: {} resolves outside it to {}",
+                root.display(),
+                directory.display(),
+                canonical.display()
+            ));
+        }
+        if is_reparse_point(&directory)? {
+            return Err(format!(
+                "refusing to use {}: {} is a reparse point (junction or symlink); inspect and remove it",
+                root.display(),
+                directory.display()
+            ));
+        }
+
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            format!(
+                "failed to inspect the contents of {}: {error}",
+                directory.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "failed to inspect the contents of {}: {error}",
+                    directory.display()
+                )
+            })?;
+            inspected = inspected.saturating_add(1);
+            if inspected > PRIVATE_TREE_MAX_ENTRIES {
+                return Err(format!(
+                    "refusing to secure {}: more than {PRIVATE_TREE_MAX_ENTRIES} entries exist below it; inspect it manually",
+                    root.display()
+                ));
+            }
+            let path = entry.path();
+            if is_reparse_point(&path)? {
+                return Err(format!(
+                    "refusing to use {}: {} is a reparse point (junction or symlink); inspect and remove it",
+                    root.display(),
+                    path.display()
+                ));
+            }
+
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+
+            match aegis_common::win32::verify_private_path(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(()),
+                Err(_) => {
+                    repair_plausible_child(root, &canonical_root, &path)?;
+                }
+            }
+
+            if metadata.is_dir() {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > PRIVATE_TREE_MAX_DEPTH {
+                    return Err(format!(
+                        "refusing to secure {}: {} is nested deeper than {PRIVATE_TREE_MAX_DEPTH} levels; inspect it manually",
+                        root.display(),
+                        path.display()
+                    ));
+                }
+                pending.push((path, next_depth));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reset a child that failed verification so it inherits the private parent.
+///
+/// Refuses first when the reset could affect something outside `root`: a
+/// reparse point or hard link could make `icacls` change another object's ACL.
+fn repair_plausible_child(root: &Path, canonical_root: &Path, path: &Path) -> Result<(), String> {
+    if is_reparse_point(path)? {
+        return Err(format!(
+            "refusing to use {}: {} became a reparse point; inspect and remove it",
+            root.display(),
+            path.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(format!(
+            "refusing to use {}: {} resolves outside it to {}",
+            root.display(),
+            path.display(),
+            canonical.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let links = aegis_common::win32::hard_link_count(path)
+            .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+        if links > 1 {
+            return Err(format!(
+                "refusing to repair {}: it has {links} hard links, so an ACL reset could affect a file outside {}; inspect and remove it",
+                path.display(),
+                root.display()
+            ));
+        }
+    }
+
+    reset_path_acl(path).map_err(|error| {
+        format!(
+            "refusing to use {}: failed to reset the ACL of {}: {error}; inspect and remove it",
+            root.display(),
+            path.display()
+        )
+    })?;
+    aegis_common::win32::verify_private_path(path).map_err(|error| {
+        format!(
+            "refusing to use {}: {} is still not private after resetting its ACL ({error}); inspect and remove it",
+            root.display(),
+            path.display()
+        )
+    })
+}
+
+/// Reset an entry's ACL to inherit from its parent.
+#[cfg(windows)]
+fn reset_path_acl(path: &Path) -> Result<(), String> {
+    run_icacls(path, &["/reset", "/Q"])
+}
+
+/// ACL reset is a no-op on platforms without `icacls`.
+#[cfg(not(windows))]
+fn reset_path_acl(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Restrict a directory to SYSTEM and Administrators with `icacls`.
@@ -2555,5 +2803,125 @@ mod tests {
             deduped,
             vec![PathBuf::from(r"C:\Data"), PathBuf::from(r"C:\Other")]
         );
+    }
+
+    #[test]
+    fn path_comparison_strips_verbatim_prefixes_and_ignores_ascii_case() {
+        assert!(same_windows_path(
+            Path::new(r"C:\ProgramData\Aegis"),
+            Path::new(r"\\?\C:\ProgramData\Aegis")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"c:\programdata\aegis\"),
+            Path::new(r"\\?\C:\ProgramData\Aegis")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"\\server\share\Aegis"),
+            Path::new(r"\\?\UNC\server\share\Aegis")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\ProgramData\Aegis"),
+            Path::new(r"C:\ProgramData\Aegis-Other")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\Data"),
+            Path::new(r"D:\Data")
+        ));
+        assert!(
+            !same_windows_path(Path::new(r"C:\Data\Sub"), Path::new(r"C:\Data")),
+            "a child is not the same path as its parent"
+        );
+    }
+
+    /// Create an NTFS directory junction; available to standard users, unlike
+    /// directory symlinks. Returns `false` when the platform refuses.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_redirected_directory_is_rejected() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("link");
+        if !create_junction(&link, target.path()) {
+            eprintln!("skipping: junction creation is not available in this environment");
+            return;
+        }
+
+        let error = reject_redirected_path(&link).expect_err("a junction must be rejected");
+        assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_reparse_child_fails_closed() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("planted");
+        if !create_junction(&link, target.path()) {
+            eprintln!("skipping: junction creation is not available in this environment");
+            return;
+        }
+
+        let error = secure_existing_children(root.path())
+            .expect_err("a pre-existing junction must fail closed");
+        assert!(error.contains("planted"), "unexpected error: {error}");
+        assert!(error.contains("reparse point"), "unexpected error: {error}");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the junction must be refused, never deleted or followed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_user_owned_child_is_refused() {
+        // No administrator rights are needed: resetting the ACL of a file the
+        // user owns succeeds, but the owner stays the user, so it is refused
+        // instead of being silently accepted.
+        let root = tempfile::tempdir().expect("temporary directory");
+        let child = root.path().join("planted.bin");
+        std::fs::write(&child, b"planted").expect("planted child");
+
+        let error =
+            secure_existing_children(root.path()).expect_err("a user-owned child must be refused");
+        assert!(error.contains("planted.bin"), "unexpected error: {error}");
+        assert!(
+            error.contains("still not private"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires administrator rights; CI runs ignored tests"]
+    fn provisioning_repairs_a_permissive_existing_child() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().join("data");
+        std::fs::create_dir_all(&root).expect("data directory");
+        let child = root.join("planted.bin");
+        std::fs::write(&child, b"planted").expect("planted child");
+
+        // Administrator-owned but explicitly world-writable, like a child
+        // planted before the first elevated run.
+        run_icacls(&child, &["/setowner", "*S-1-5-32-544"]).expect("set owner");
+        run_icacls(&child, &["/grant", "*S-1-1-0:(F)"]).expect("grant Everyone");
+        aegis_common::win32::verify_private_path(&child)
+            .expect_err("the planted child starts insecure");
+
+        ensure_private_directory(&root).expect("provisioning repairs the planted child");
+
+        aegis_common::win32::verify_private_path(&child)
+            .expect("the child inherits the private parent DACL");
     }
 }

@@ -226,7 +226,10 @@ impl ScanCache {
     /// Whether a `Clean` entry is older than the TTL.
     ///
     /// Non-clean verdicts never expire by time. If the clock cannot be read,
-    /// clean entries are treated as expired (rescanning is always safe).
+    /// clean entries are treated as expired (rescanning is always safe). A
+    /// `scanned_at` in the future (clock skew or a crafted row) is also
+    /// treated as expired: `now - scanned_at` would otherwise be negative and
+    /// the entry would never expire.
     fn is_expired(&self, entry: &CachedEntry) -> bool {
         if entry.verdict != Verdict::Clean {
             return false;
@@ -234,6 +237,9 @@ impl ScanCache {
         let Some(now) = now_unix() else {
             return true;
         };
+        if entry.scanned_at > now {
+            return true;
+        }
         let ttl_seconds = i64::try_from(self.ttl_days)
             .map(|days| days.saturating_mul(SECONDS_PER_DAY))
             .unwrap_or(i64::MAX);
@@ -492,6 +498,35 @@ mod tests {
         // A zero TTL expires every clean entry.
         let zero = ScanCache::open(&database, 0).expect("open cache");
         assert_eq!(zero.lookup(&file_path, &fingerprint).expect("lookup"), None);
+    }
+
+    #[test]
+    fn clean_entries_from_the_future_expire() {
+        let dir = tempdir();
+        let file_path = file(&dir, "sample.bin");
+        let database = dir.path().join("state.db");
+        let fingerprint = synthetic_fingerprint(1);
+        let now = now_unix().expect("clock");
+
+        // Clock skew (or a crafted row) must not extend a clean entry's life
+        // forever: a future timestamp is treated as expired.
+        let future_clean = entry(Verdict::Clean, now + SECONDS_PER_DAY);
+        inject(&database, &file_path, &fingerprint, &future_clean);
+        let cache = ScanCache::open(&database, 7).expect("open cache");
+        assert_eq!(
+            cache.lookup(&file_path, &fingerprint).expect("lookup"),
+            None,
+            "a future scanned_at must not bypass the TTL"
+        );
+
+        // Non-clean entries are not TTL-governed, so their timestamp is not
+        // interpreted at all.
+        let future_malicious = entry(Verdict::Malicious, now + SECONDS_PER_DAY);
+        inject(&database, &file_path, &fingerprint, &future_malicious);
+        assert_eq!(
+            cache.lookup(&file_path, &fingerprint).expect("lookup"),
+            Some(future_malicious)
+        );
     }
 
     #[test]

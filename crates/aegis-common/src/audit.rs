@@ -45,12 +45,24 @@
 //! - `audit.head`: the head checkpoint (`{"seq":N,"mac":"..."}`) written
 //!   durably after every append, so truncation is detectable.
 //!
-//! Segments are rotated by size (16 MiB by default). A single writer per
-//! directory is assumed.
+//! Segments are rotated by size (16 MiB by default).
+//!
+//! # Single writer
+//!
+//! One writer per directory is enforced, not assumed: [`AuditLog::open`] keeps
+//! the active segment open for the log's lifetime with an exclusive share mode
+//! on Windows (`share_mode(0)`), so a second writer fails closed instead of
+//! interleaving appends and breaking the chain. Head checkpoint replacement
+//! uses a unique temporary name (process id plus a monotonic counter), so
+//! concurrent writers can never rename each other's temp file away. On other
+//! platforms the operating system has no equivalent std-level lock here; the
+//! limitation is documented in `open_locked` and callers must not run two
+//! writers on the same directory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::RngCore;
 use thiserror::Error;
@@ -62,8 +74,14 @@ const DEFAULT_ROTATION_LIMIT: u64 = 16 * 1024 * 1024;
 const ACTIVE_FILE: &str = "audit-active.jsonl";
 /// Name of the durable head checkpoint.
 const HEAD_FILE: &str = "audit.head";
-/// Temporary file used to replace the head checkpoint atomically.
-const HEAD_TEMP_FILE: &str = "audit.head.tmp";
+/// Prefix of the temporary file used to replace the head checkpoint.
+///
+/// The full name also contains the process id and a monotonic counter, so two
+/// writers (or two appends in one process) never share a temporary file.
+const HEAD_TEMP_PREFIX: &str = "audit.head";
+
+/// Monotonic suffix for head temporary file names.
+static HEAD_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Prefix of rotated segment names.
 const SEGMENT_PREFIX: &str = "audit-";
 /// Suffix of segment names.
@@ -200,6 +218,9 @@ pub enum AuditError {
     /// JSON serialization failure.
     #[error("audit serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    /// Another writer holds the audit log.
+    #[error("audit log is locked by another writer: {0}")]
+    Locked(String),
 }
 
 /// Result of verifying the audit chain.
@@ -359,11 +380,28 @@ impl AuditLog {
 
     fn open_inner(dir: &Path, key: &[u8; 32], rotation_limit: u64) -> Result<Self, AuditError> {
         fs::create_dir_all(dir)?;
+        let active = dir.join(ACTIVE_FILE);
+        // Take the single-writer lock before touching the chain. Without it,
+        // two writers would race on the head checkpoint and interleave
+        // appends, permanently breaking the chain. The handle is held for the
+        // whole `AuditLog` lifetime.
+        let mut segment = match open_locked(&active) {
+            Ok(segment) => segment,
+            Err(error) if is_sharing_violation(&error) => {
+                return Err(AuditError::Locked(format!(
+                    "{} is held by another writer (process or open handle)",
+                    active.display()
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         // A crash during `append` can leave a partial final line. Repair it
         // before verification; the head checkpoint still detects any loss of
-        // complete records.
-        repair_incomplete_tail(dir)?;
-        let chain = verify_chain(dir, key)?;
+        // complete records. The locked handle is used for the repair so no
+        // second handle is needed.
+        repair_incomplete_tail(&mut segment)?;
+        let chain = verify_chain(dir, key, Some(&segment))?;
         let (next_seq, last_mac) = match chain.last {
             Some((seq, mac)) => {
                 let next = seq.checked_add(1).ok_or_else(|| {
@@ -386,17 +424,11 @@ impl AuditLog {
             }
         }
 
-        let active = dir.join(ACTIVE_FILE);
-        let segment_len = match fs::metadata(&active) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        let segment_first_seq = match first_sequence(&active)? {
+        let segment_len = segment.metadata()?.len();
+        let segment_first_seq = match first_sequence(&mut segment)? {
             Some(seq) => seq,
             None => next_seq,
         };
-        let segment = open_append(&active)?;
 
         Ok(Self {
             directory: dir.to_path_buf(),
@@ -456,6 +488,9 @@ impl AuditLog {
                 "audit segment is not open",
             )));
         };
+        // The exclusive writer lock makes seek-to-end plus write an append:
+        // nobody else can move the end of the file in between.
+        segment.seek(SeekFrom::End(0))?;
         segment.write_all(&line)?;
         segment.sync_all()?;
 
@@ -484,6 +519,11 @@ impl AuditLog {
             .join(segment_file_name(self.segment_first_seq, last_seq));
         let active = self.directory.join(ACTIVE_FILE);
 
+        // The exclusive handle must be released before the rename: a handle
+        // that shares nothing also blocks renaming the file it is open on.
+        // Reacquiring immediately afterwards keeps the unprotected window
+        // tiny; if a peer wins the race, the reopen below fails and this
+        // writer fails closed instead of corrupting the chain.
         if let Some(segment) = self.segment.take() {
             segment.sync_all()?;
             drop(segment);
@@ -496,11 +536,11 @@ impl AuditLog {
             Err(error) => {
                 // Keep writing to the active file; report the failure so the
                 // caller can fail closed instead of silently losing rotation.
-                self.segment = Some(open_append(&active)?);
+                self.segment = Some(open_locked(&active)?);
                 return Err(error.into());
             }
         }
-        self.segment = Some(open_append(&active)?);
+        self.segment = Some(open_locked(&active)?);
         Ok(())
     }
 
@@ -511,7 +551,7 @@ impl AuditLog {
     /// the head checkpoint does not match, or [`AuditError::InvalidRecord`] if
     /// a record is malformed.
     pub fn verify(dir: &Path, key: &[u8; 32]) -> Result<AuditVerification, AuditError> {
-        let chain = verify_chain(dir, key)?;
+        let chain = verify_chain(dir, key, None)?;
         let last_sequence = match chain.last {
             Some((seq, _)) => seq,
             None => 0,
@@ -592,23 +632,33 @@ fn decode_key(protected: &[u8]) -> Result<[u8; 32], AuditError> {
 struct ChainState {
     records: u64,
     last: Option<(u64, [u8; 32])>,
+    expected_seq: u64,
+    previous_mac: [u8; 32],
+}
+
+impl ChainState {
+    fn new() -> Self {
+        Self {
+            records: 0,
+            last: None,
+            expected_seq: 1,
+            previous_mac: [0u8; 32],
+        }
+    }
 }
 
 /// Truncate an incomplete trailing record in the active segment.
 ///
-/// The log assumes a single writer, so only the active segment can end in a
-/// torn line: a crash during [`AuditLog::append`] may persist part of a record
-/// without its terminating newline. The incomplete tail is dropped and the
-/// file is synced before verification. This cannot hide real truncation:
-/// removing whole records still leaves the head checkpoint ahead of the
-/// chain, and a malformed record anywhere before the tail is still an error.
-fn repair_incomplete_tail(dir: &Path) -> Result<(), AuditError> {
-    let active = dir.join(ACTIVE_FILE);
-    let mut file = match OpenOptions::new().read(true).write(true).open(&active) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+/// Only the active segment can end in a torn line: a crash during
+/// [`AuditLog::append`] may persist part of a record without its terminating
+/// newline. The incomplete tail is dropped and the file is synced before
+/// verification. This cannot hide real truncation: removing whole records
+/// still leaves the head checkpoint ahead of the chain, and a malformed record
+/// anywhere before the tail is still an error.
+///
+/// The caller passes the exclusively locked handle, so the repair cannot race
+/// another writer.
+fn repair_incomplete_tail(file: &mut File) -> Result<(), AuditError> {
     let length = file.metadata()?.len();
     if length == 0 {
         return Ok(());
@@ -639,83 +689,126 @@ fn repair_incomplete_tail(dir: &Path) -> Result<(), AuditError> {
         file.set_len(keep)?;
         file.sync_all()?;
     }
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
+/// Read one record line, bounded by [`MAX_RECORD_BYTES`].
+///
+/// Returns `false` at end of input. Reading at most `MAX_RECORD_BYTES + 1`
+/// bytes means a hostile or corrupt file cannot make the reader buffer an
+/// arbitrarily long line before the size check. The extra byte distinguishes
+/// an allowed line (content of at most `MAX_RECORD_BYTES` plus its newline)
+/// from an over-long one.
+fn read_record_line(reader: &mut dyn BufRead, line: &mut Vec<u8>) -> Result<bool, AuditError> {
+    let limit = u64::try_from(MAX_RECORD_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    line.clear();
+    let read = (&mut *reader).take(limit).read_until(b'\n', line)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if line.last() != Some(&b'\n') {
+        // The writer always terminates a record with a newline, so an
+        // unterminated line is an incomplete tail. `open` repairs it; a
+        // read-only verify refuses instead of silently accepting it. A line
+        // that filled the bounded read is over the limit instead.
+        if line.len() > MAX_RECORD_BYTES {
+            return Err(AuditError::InvalidRecord(format!(
+                "audit record exceeds {MAX_RECORD_BYTES} bytes"
+            )));
+        }
+        return Err(AuditError::InvalidRecord(
+            "incomplete trailing audit record (open the log to repair it)".to_owned(),
+        ));
+    }
+    while let Some(byte) = line.last() {
+        if *byte == b'\n' || *byte == b'\r' {
+            line.pop();
+        } else {
+            break;
+        }
+    }
+    if line.len() > MAX_RECORD_BYTES {
+        return Err(AuditError::InvalidRecord(format!(
+            "audit record exceeds {MAX_RECORD_BYTES} bytes"
+        )));
+    }
+    Ok(true)
+}
+
+/// Verify the records of one segment, extending `state` across segments.
+fn verify_segment(
+    reader: &mut dyn BufRead,
+    key: &[u8; 32],
+    state: &mut ChainState,
+) -> Result<(), AuditError> {
+    let mut line = Vec::new();
+    while read_record_line(reader, &mut line)? {
+        if line.is_empty() {
+            return Err(AuditError::InvalidRecord(
+                "empty audit record line".to_owned(),
+            ));
+        }
+
+        let record = parse_record(&line)?;
+        if record.seq != state.expected_seq {
+            return Err(AuditError::BrokenChain(state.expected_seq));
+        }
+        if !constant_time_eq(&record.prev_mac, &state.previous_mac) {
+            return Err(AuditError::BrokenChain(record.seq));
+        }
+        let recomputed = compute_mac(
+            key,
+            record.seq,
+            record.timestamp,
+            &record.event,
+            &record.details,
+            &record.prev_mac,
+        )?;
+        if !constant_time_eq(&recomputed, &record.mac) {
+            return Err(AuditError::BrokenChain(record.seq));
+        }
+
+        state.previous_mac = record.mac;
+        state.last = Some((record.seq, record.mac));
+        state.records = state.records.saturating_add(1);
+        state.expected_seq = record
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| AuditError::InvalidRecord("audit sequence overflow".to_owned()))?;
+    }
     Ok(())
 }
 
 /// Verify every segment in order and compare the tail with the head.
-fn verify_chain(dir: &Path, key: &[u8; 32]) -> Result<ChainState, AuditError> {
-    let mut expected_seq: u64 = 1;
-    let mut previous_mac = [0u8; 32];
-    let mut records: u64 = 0;
-    let mut last: Option<(u64, [u8; 32])> = None;
+///
+/// `active` is the already-open (and, by [`AuditLog::open`], exclusively
+/// locked) active segment handle. When it is `Some`, the active file is read
+/// through that handle because an exclusive lock forbids opening it again.
+fn verify_chain(
+    dir: &Path,
+    key: &[u8; 32],
+    active: Option<&File>,
+) -> Result<ChainState, AuditError> {
+    let mut state = ChainState::new();
+    let active_path = dir.join(ACTIVE_FILE);
 
     for path in segment_paths(dir)? {
-        let file = File::open(&path)?;
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let read = reader.read_until(b'\n', &mut line)?;
-            if read == 0 {
-                break;
-            }
-            // The writer always terminates a record with a newline, so an
-            // unterminated line is an incomplete tail. `open` repairs it; a
-            // read-only verify refuses instead of silently accepting it.
-            if line.last() != Some(&b'\n') {
-                return Err(AuditError::InvalidRecord(
-                    "incomplete trailing audit record (open the log to repair it)".to_owned(),
-                ));
-            }
-            while let Some(byte) = line.last() {
-                if *byte == b'\n' || *byte == b'\r' {
-                    line.pop();
-                } else {
-                    break;
-                }
-            }
-            if line.len() > MAX_RECORD_BYTES {
-                return Err(AuditError::InvalidRecord(format!(
-                    "audit record exceeds {MAX_RECORD_BYTES} bytes"
-                )));
-            }
-            if line.is_empty() {
-                return Err(AuditError::InvalidRecord(
-                    "empty audit record line".to_owned(),
-                ));
-            }
-
-            let record = parse_record(&line)?;
-            if record.seq != expected_seq {
-                return Err(AuditError::BrokenChain(expected_seq));
-            }
-            if !constant_time_eq(&record.prev_mac, &previous_mac) {
-                return Err(AuditError::BrokenChain(record.seq));
-            }
-            let recomputed = compute_mac(
-                key,
-                record.seq,
-                record.timestamp,
-                &record.event,
-                &record.details,
-                &record.prev_mac,
-            )?;
-            if !constant_time_eq(&recomputed, &record.mac) {
-                return Err(AuditError::BrokenChain(record.seq));
-            }
-
-            previous_mac = record.mac;
-            last = Some((record.seq, record.mac));
-            records = records.saturating_add(1);
-            expected_seq = record
-                .seq
-                .checked_add(1)
-                .ok_or_else(|| AuditError::InvalidRecord("audit sequence overflow".to_owned()))?;
+        if let Some(file) = active.filter(|_| path == active_path) {
+            let mut handle = file;
+            handle.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::new(handle);
+            verify_segment(&mut reader, key, &mut state)?;
+        } else {
+            let mut reader = BufReader::new(File::open(&path)?);
+            verify_segment(&mut reader, key, &mut state)?;
         }
     }
 
     let head = read_head(dir)?;
-    match (head, last) {
+    match (head, state.last) {
         (None, None) => {}
         (None, Some((seq, _))) => return Err(AuditError::BrokenChain(seq)),
         (Some(head), None) => {
@@ -738,7 +831,7 @@ fn verify_chain(dir: &Path, key: &[u8; 32]) -> Result<ChainState, AuditError> {
         }
     }
 
-    Ok(ChainState { records, last })
+    Ok(state)
 }
 
 /// Head checkpoint.
@@ -772,6 +865,16 @@ fn read_head(dir: &Path) -> Result<Option<Head>, AuditError> {
     Ok(Some(Head { seq: wire.seq, mac }))
 }
 
+/// Unique temporary file name for a head checkpoint replacement.
+///
+/// The process id separates processes and the atomic counter separates writes
+/// within one process, so a peer can never rename away a temp file that is
+/// still being written.
+fn head_temp_name() -> String {
+    let counter = HEAD_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{HEAD_TEMP_PREFIX}.{}.{counter}.tmp", std::process::id())
+}
+
 /// Write the head checkpoint durably (temp file, fsync, atomic replace).
 fn write_head(dir: &Path, seq: u64, mac: &[u8; 32]) -> Result<(), AuditError> {
     let wire = HeadWire {
@@ -781,17 +884,62 @@ fn write_head(dir: &Path, seq: u64, mac: &[u8; 32]) -> Result<(), AuditError> {
     let mut bytes = serde_json::to_vec(&wire)?;
     bytes.push(b'\n');
 
-    let temp = dir.join(HEAD_TEMP_FILE);
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+    let temp = dir.join(head_temp_name());
+    let result = (|| {
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        replace_file(&temp, &dir.join(HEAD_FILE))
+    })();
+    if result.is_err() {
+        // Never leave a stray temp file behind on failure.
+        let _ = fs::remove_file(&temp);
     }
-    replace_file(&temp, &dir.join(HEAD_FILE))
+    result
+}
+
+/// Open the active segment for writing while taking the writer lock.
+///
+/// On Windows the handle is opened with `share_mode(0)`: no other process or
+/// thread can open the file for any access until the handle is dropped, which
+/// enforces one writer per audit directory. Read and write access (rather than
+/// append-only, which denies `SetEndOfFile`) lets the same handle repair a torn
+/// tail, be read back during verification, and seek to the end before each
+/// append. Because the lock excludes every other writer, seek-then-write is
+/// equivalent to an atomic append.
+///
+/// On non-Windows platforms std has no equivalent exclusive-open flag, so no
+/// lock is taken there. Callers must not run two writers on the same directory
+/// on those platforms.
+fn open_locked(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(0);
+    }
+    options.open(path)
+}
+
+/// Whether an open error is Windows' "file is in use" sharing violation.
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+        matches!(error.raw_os_error(), Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// Rename `from` onto `to`, replacing `to` if the platform requires it.
@@ -807,31 +955,21 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), AuditError> {
     }
 }
 
-/// Open a segment for appending, creating it when missing.
-fn open_append(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().append(true).create(true).open(path)
-}
-
-/// Sequence number of the first record in `path`, if the file has one.
-fn first_sequence(path: &Path) -> Result<Option<u64>, AuditError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    if reader.read_until(b'\n', &mut line)? == 0 {
-        return Ok(None);
-    }
-    while let Some(byte) = line.last() {
-        if *byte == b'\n' || *byte == b'\r' {
-            line.pop();
+/// Sequence number of the first record in the locked active segment.
+fn first_sequence(file: &mut File) -> Result<Option<u64>, AuditError> {
+    file.seek(SeekFrom::Start(0))?;
+    let result = {
+        let mut reader = BufReader::new(&mut *file);
+        let mut line = Vec::new();
+        if !read_record_line(&mut reader, &mut line)? {
+            Ok(None)
         } else {
-            break;
+            Ok(Some(parse_record(&line)?.sequence()))
         }
-    }
-    Ok(Some(parse_record(&line)?.sequence()))
+    };
+    // Leave the handle positioned at the end for the next append.
+    file.seek(SeekFrom::End(0))?;
+    result
 }
 
 /// All segment paths in chain order: rotated segments by first sequence, then
@@ -1110,6 +1248,38 @@ mod tests {
     }
 
     #[test]
+    fn a_second_writer_cannot_open_the_same_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = sample_key();
+        let mut first = AuditLog::open(dir.path(), &key).expect("first writer");
+        first.append(&quarantine_event(1)).expect("append");
+
+        // The exclusive handle applies per handle, not per process, so even a
+        // second open in this same process is refused on Windows.
+        #[cfg(windows)]
+        {
+            let second = AuditLog::open(dir.path(), &key);
+            assert!(
+                matches!(second, Err(AuditError::Locked(_))),
+                "a second writer must be refused, got {second:?}"
+            );
+        }
+
+        // The refused peer cannot have disturbed the first writer.
+        first.append(&quarantine_event(2)).expect("append");
+        drop(first);
+
+        // Once the writer is gone the chain is intact and verifiable.
+        let verification = AuditLog::verify(dir.path(), &key).expect("verify");
+        assert_eq!(verification.records, 2);
+        assert_eq!(verification.last_sequence, 2);
+
+        // ...and a new writer can take the lock and continue the chain.
+        let mut third = AuditLog::open(dir.path(), &key).expect("reopen after release");
+        assert_eq!(third.append(&quarantine_event(3)).expect("append"), 3);
+    }
+
+    #[test]
     fn append_and_verify_round_trip_across_rotation() {
         let dir = tempfile::tempdir().expect("temp dir");
         let key = sample_key();
@@ -1218,6 +1388,8 @@ mod tests {
             .expect("open segment");
         file.write_all(b"this is not json\n").expect("write junk");
         file.sync_all().expect("sync");
+        // Release the raw handle: `open` takes the exclusive writer lock.
+        drop(file);
 
         assert!(matches!(
             AuditLog::verify(dir.path(), &key),
@@ -1271,6 +1443,8 @@ mod tests {
         file.write_all(b"{\"seq\":2,\"timestamp\":")
             .expect("partial write");
         file.sync_all().expect("sync");
+        // Release the raw handle: `open` takes the exclusive writer lock.
+        drop(file);
 
         // The read-only verifier refuses the incomplete tail...
         assert!(matches!(
@@ -1285,6 +1459,40 @@ mod tests {
         let verification = AuditLog::verify(dir.path(), &key).expect("verify");
         assert_eq!(verification.records, 2);
         assert_eq!(verification.last_sequence, 2);
+    }
+
+    #[test]
+    fn over_long_line_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = sample_key();
+        {
+            let mut log = AuditLog::open(dir.path(), &key).expect("open log");
+            log.append(&quarantine_event(1)).expect("append");
+        }
+
+        // A terminated line larger than the limit. The bounded reader stops
+        // after MAX_RECORD_BYTES + 1 bytes instead of buffering all of it.
+        let path = active_path(dir.path());
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open segment");
+        file.write_all(&vec![b'x'; MAX_RECORD_BYTES + 64])
+            .expect("over-long write");
+        file.write_all(b"\n").expect("terminator");
+        file.sync_all().expect("sync");
+        // Release the raw handle: `open` takes the exclusive writer lock.
+        drop(file);
+
+        assert!(matches!(
+            AuditLog::verify(dir.path(), &key),
+            Err(AuditError::InvalidRecord(_))
+        ));
+        // It is a complete (terminated) line, so open must not repair it away.
+        assert!(matches!(
+            AuditLog::open(dir.path(), &key),
+            Err(AuditError::InvalidRecord(_))
+        ));
     }
 
     #[test]
@@ -1303,10 +1511,11 @@ mod tests {
         let bytes = fs::read(&path).expect("read segment");
         fs::write(&path, &bytes[..bytes.len() - 10]).expect("truncate segment");
 
-        assert!(matches!(
-            AuditLog::open(dir.path(), &key),
-            Err(AuditError::BrokenChain(2))
-        ));
+        let result = AuditLog::open(dir.path(), &key);
+        assert!(
+            matches!(&result, Err(AuditError::BrokenChain(2))),
+            "unexpected open result: {result:?}"
+        );
     }
 
     #[test]

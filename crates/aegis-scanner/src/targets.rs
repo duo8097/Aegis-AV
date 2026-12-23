@@ -5,7 +5,7 @@
 //! path is used, and registry access is read-only.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use aegis_common::win32::{self, RegistryHive};
 use aegis_common::Config;
@@ -14,6 +14,16 @@ use tracing::warn;
 
 /// Maximum number of `%VAR%` expansion passes over one path.
 const MAX_EXPANSION_PASSES: usize = 8;
+
+/// Maximum number of space-delimited prefixes tried for an unquoted registry
+/// command. A 16 KiB command otherwise yields thousands of candidates, each
+/// with its own allocation and environment expansion, and only the plausible
+/// executable prefixes are ever checked for existence.
+const MAX_PREFIX_CANDIDATES: usize = 64;
+
+/// Windows `ERROR_MORE_DATA`: a registry value is larger than the fixed read
+/// buffer used by `aegis-common::win32`.
+const ERROR_MORE_DATA: i32 = 234;
 
 /// NT object-manager prefix used by service `ImagePath` values.
 const NT_PATH_PREFIX: &str = "\\??\\";
@@ -276,9 +286,14 @@ pub fn parse_registry_command(command: &str) -> Vec<PathBuf> {
     } else {
         // Unquoted: the path may itself contain spaces, so every
         // space-delimited prefix (full command down to the first token) is a
-        // candidate. A later existence check selects the real one.
+        // candidate. A later existence check selects the real one. The walk
+        // is capped by [`MAX_PREFIX_CANDIDATES`] so a long untrusted command
+        // cannot multiply the work.
         let mut end = command.len();
-        while let Some(raw_prefix) = command.get(..end) {
+        for _ in 0..MAX_PREFIX_CANDIDATES {
+            let Some(raw_prefix) = command.get(..end) else {
+                break;
+            };
             let prefix = raw_prefix.trim_end();
             if !prefix.is_empty() {
                 candidates.push(prefix.to_owned());
@@ -450,7 +465,9 @@ fn push_target(targets: &mut Vec<ScanTarget>, path: PathBuf, origin: TargetOrigi
 /// Whether `path` is `root` or below it, compared lexically.
 ///
 /// Comparison is case-insensitive on Windows and component-aware, so
-/// `C:\data2` is not inside `C:\data`.
+/// `C:\data2` is not inside `C:\data`. `.` and `..` are resolved textually
+/// first: `C:\ProgramData\Other\..\Aegis\x.exe` is still inside
+/// `C:\ProgramData\Aegis` even though the raw string does not start with it.
 fn is_under(path: &Path, root: &Path) -> bool {
     let path = path_key(path);
     let root = path_key(root);
@@ -465,7 +482,9 @@ fn is_under(path: &Path, root: &Path) -> bool {
 
 /// Normalize a path for lexical containment checks.
 fn path_key(path: &Path) -> String {
-    let mut text = path.to_string_lossy().replace('/', "\\");
+    let mut text = normalize_lexically(path)
+        .to_string_lossy()
+        .replace('/', "\\");
     #[cfg(windows)]
     {
         text = text.to_lowercase();
@@ -476,12 +495,44 @@ fn path_key(path: &Path) -> String {
     text
 }
 
-/// A missing key and an unsupported platform are not target errors.
+/// Resolve `.` and `..` components without accessing the file system.
+///
+/// A `..` never climbs above a root (`C:\..\Windows` is `C:\Windows`); on a
+/// relative path with nothing left to pop it is kept, since it would really
+/// climb there.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// A missing key, an unsupported platform and one oversized value are not
+/// target errors.
+///
+/// `registry_values`/`registry_string` return `ERROR_MORE_DATA` when a value
+/// is larger than their fixed buffer. Treating that as fatal would let a
+/// single oversized `HKCU` value disable the whole quick scan, so it is
+/// skipped with a warning like a missing key. Because `win32` owns the
+/// enumeration loop, the rest of that one key stops at the oversized value.
 fn is_skippable(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
-    )
+    let oversized = error.raw_os_error() == Some(ERROR_MORE_DATA)
+        || error.kind() == std::io::ErrorKind::InvalidData;
+    oversized
+        || matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+        )
 }
 
 #[cfg(test)]
@@ -649,6 +700,90 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn parse_registry_command_bounds_prefix_candidates() {
+        // A 16 KiB unquoted command used to produce ~8k candidates and 67 MB
+        // of prefix strings.
+        let command = format!(r"C:\Tools\a.exe{}", " -x".repeat(6000));
+        assert!(command.len() > 16_000);
+
+        let started = std::time::Instant::now();
+        let targets = parse_registry_command(&command);
+        let elapsed = started.elapsed();
+
+        assert!(
+            targets.len() <= MAX_PREFIX_CANDIDATES,
+            "expected at most {MAX_PREFIX_CANDIDATES} candidates, got {}",
+            targets.len()
+        );
+        assert!(
+            targets
+                .first()
+                .is_some_and(|path| path.to_string_lossy() == command),
+            "the full command stays the first candidate"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "parsing a 16 KiB command took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn is_under_resolves_dot_and_dotdot_components() {
+        fn joined(parts: &[&str]) -> PathBuf {
+            let mut path = PathBuf::new();
+            for part in parts {
+                path.push(part);
+            }
+            path
+        }
+
+        let data = joined(&["ProgramData", "Aegis"]);
+        assert!(is_under(
+            &joined(&["ProgramData", "Aegis", "quarantine", "x.exe"]),
+            &data
+        ));
+        // The raw string does not start with the root, but the resolved path
+        // does.
+        assert!(is_under(
+            &joined(&["ProgramData", "Other", "..", "Aegis", "quarantine", "x.exe"]),
+            &data
+        ));
+        assert!(is_under(
+            &joined(&["ProgramData", ".", "Aegis", "state", "file.db"]),
+            &data
+        ));
+        assert!(!is_under(
+            &joined(&["ProgramData", "Aegis2", "x.exe"]),
+            &data
+        ));
+        assert!(!is_under(
+            &joined(&["ProgramData", "Other", "x.exe"]),
+            &data
+        ));
+        // A leading `..` on a relative path is kept: it really climbs.
+        assert!(!is_under(&joined(&["..", "Aegis", "x.exe"]), &data));
+    }
+
+    #[test]
+    fn is_skippable_treats_oversized_registry_values_as_warnings() {
+        assert!(is_skippable(&std::io::Error::from_raw_os_error(
+            ERROR_MORE_DATA
+        )));
+        assert!(is_skippable(&std::io::Error::from(
+            std::io::ErrorKind::InvalidData
+        )));
+        assert!(is_skippable(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(is_skippable(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(!is_skippable(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]
