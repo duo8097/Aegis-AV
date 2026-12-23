@@ -1,14 +1,52 @@
 //! Command-line interface for Aegis AV.
+//!
+//! The CLI wires the M2 scanner pipeline together: it loads the configuration,
+//! resolves quick/full/custom scan targets, applies exclusions, consults the
+//! scan cache and, when asked, quarantines eligible detections. Quarantine
+//! management (list/show/restore/purge) and audit verification live here too.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use aegis_common::audit::{AuditEvent, AuditLog};
+use aegis_common::exclusions::ExclusionSet;
 use aegis_common::logging::{self, LoggingGuard};
-use aegis_common::{Config, ConfigError, FileReport, ScanStatus, Severity, Verdict};
-use aegis_scanner::ScanReport;
+use aegis_common::win32::FileFingerprint;
+use aegis_common::{
+    Config, ConfigError, DetectionSource, FileReport, ScanStatus, Severity, Verdict,
+};
+use aegis_quarantine::restore::{purge, restore, RestoreOptions};
+use aegis_quarantine::store::{QuarantineItem, QuarantineStatus, QuarantineStore};
+use aegis_quarantine::{ProtectedPaths, QuarantineCandidate};
+use aegis_scanner::{
+    full_targets, quick_targets, walk, CachedEntry, ScanCache, WalkEntryKind, WalkOptions,
+};
 use clap::{Parser, Subcommand};
+use serde_json::json;
+
+/// Test-only escape hatch for the quarantine directory ACL check.
+///
+/// Debug builds honor `AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR=1` to skip the
+/// private-directory verification. It exists because a test temp directory is
+/// owned by the test user and therefore can never pass the SYSTEM/
+/// Administrators check. Release builds ignore it entirely.
+const TEST_ALLOW_INSECURE_QUARANTINE_ENV: &str = "AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR";
+
+/// File name of the DPAPI-protected quarantine master key inside `key_dir`.
+const QUARANTINE_KEY_FILE: &str = "quarantine.key";
+
+/// File name of the DPAPI-protected audit MAC key inside `key_dir`.
+const AUDIT_KEY_FILE: &str = "audit.key";
+
+/// Maximum directory depth inspected below a private directory.
+const PRIVATE_TREE_MAX_DEPTH: usize = 8;
+
+/// Maximum number of entries inspected below a private directory.
+const PRIVATE_TREE_MAX_ENTRIES: usize = 100_000;
 
 /// Process exit codes used by the CLI.
 ///
@@ -76,10 +114,21 @@ enum Command {
         command: ConfigCommand,
     },
 
-    /// Scan a path for threats.
-    Scan {
-        /// Path to scan.
-        path: PathBuf,
+    /// Scan files and directories for threats.
+    Scan(ScanArgs),
+
+    /// Inspect and manage quarantined files.
+    Quarantine {
+        /// Quarantine action to perform.
+        #[command(subcommand)]
+        command: QuarantineCommand,
+    },
+
+    /// Inspect the security audit log.
+    Audit {
+        /// Audit action to perform.
+        #[command(subcommand)]
+        command: AuditCommand,
     },
 }
 
@@ -88,6 +137,98 @@ enum Command {
 enum ConfigCommand {
     /// Load, validate and print the configuration.
     Check,
+}
+
+/// Arguments of `aegis scan`.
+///
+/// Exactly one mode must be selected: a custom path (positional or repeated
+/// `--path`), `--quick` or `--full`. The mode group is enforced by clap, so a
+/// missing or contradictory mode is a usage error (exit code 2).
+#[derive(Debug, clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("scan-mode")
+        .required(true)
+        .multiple(true)
+        .args(["quick", "full", "paths", "path"])
+))]
+struct ScanArgs {
+    /// Files or directories to scan (custom mode).
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
+
+    /// Additional path to scan; may be repeated (custom mode).
+    #[arg(long = "path", value_name = "PATH")]
+    path: Vec<PathBuf>,
+
+    /// Scan the configured quick-scan targets.
+    #[arg(long, conflicts_with_all = ["full", "paths", "path"])]
+    quick: bool,
+
+    /// Scan all fixed drives, or the configured full-scan roots.
+    #[arg(long, conflicts_with_all = ["quick", "paths", "path"])]
+    full: bool,
+
+    /// Exclude paths matching PATTERN; repeatable and added on top of the
+    /// configured exclusions.
+    #[arg(long = "exclude", value_name = "PATTERN")]
+    exclude: Vec<String>,
+
+    /// Ignore the configured and command-line exclusions.
+    #[arg(long, conflicts_with = "exclude")]
+    no_exclusions: bool,
+
+    /// Quarantine files that are malicious for a trusted reason.
+    #[arg(long)]
+    quarantine: bool,
+
+    /// Resume an interrupted full scan.
+    #[arg(long, conflicts_with_all = ["quick", "paths", "path"])]
+    resume: bool,
+
+    /// Write a JSON report to FILE.
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
+}
+
+/// Actions available under `aegis quarantine`.
+#[derive(Debug, Subcommand)]
+enum QuarantineCommand {
+    /// List quarantined items.
+    List,
+
+    /// Show one quarantined item.
+    Show {
+        /// Quarantine item id.
+        id: String,
+    },
+
+    /// Restore a quarantined item.
+    Restore {
+        /// Quarantine item id.
+        id: String,
+        /// Destination directory (required when the original directory is gone).
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Permanently delete a quarantined item.
+    Purge {
+        /// Quarantine item id.
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// Actions available under `aegis audit`.
+#[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// Recompute the audit log hash chain.
+    Verify,
 }
 
 fn main() -> ExitCode {
@@ -146,7 +287,11 @@ fn run(command: Command, config: &Config) -> CliExitCode {
         Command::Config {
             command: ConfigCommand::Check,
         } => config_check(config),
-        Command::Scan { path } => scan(&path, config),
+        Command::Scan(args) => scan(&args, config),
+        Command::Quarantine { command } => quarantine_command(&command, config),
+        Command::Audit {
+            command: AuditCommand::Verify,
+        } => audit_verify(config),
     }
 }
 
@@ -164,84 +309,1675 @@ fn config_check(config: &Config) -> CliExitCode {
     }
 }
 
-/// Scan a path and print the per-file report plus a summary.
-fn scan(path: &Path, config: &Config) -> CliExitCode {
-    tracing::info!(path = %path.display(), "scan requested");
+// ---------------------------------------------------------------------------
+// Scan pipeline
+// ---------------------------------------------------------------------------
 
-    let engine = match aegis_detection::default_engine(config) {
-        Ok(engine) => engine,
-        Err(error) => {
-            eprintln!(
-                "failed to initialize detection engine: {}",
-                sanitize(&error.to_string())
-            );
-            return CliExitCode::Error;
-        }
-    };
-
-    let report = match aegis_scanner::scan_path(path, config, &engine) {
-        Ok(report) => report,
-        Err(error) => {
-            eprintln!("scan failed: {}", sanitize(&error.to_string()));
-            return CliExitCode::Error;
-        }
-    };
-
-    print!("{}", render_report(&report));
-    exit_code_for(&report)
+/// How one report entry was produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryOutcome {
+    /// The file was scanned in this run.
+    Scanned,
+    /// A valid scan-cache entry was reused.
+    Cached,
+    /// The path matched an exclusion and was not scanned.
+    Excluded,
 }
 
-/// Map a scan report to the documented exit code.
-///
-/// Priority: a malicious detection (`4`) wins over an incomplete scan (`5`),
-/// which wins over success (`0`).
-fn exit_code_for(report: &ScanReport) -> CliExitCode {
-    if report.has_malicious() {
-        CliExitCode::ThreatDetected
-    } else if report.has_incomplete() {
-        CliExitCode::Incomplete
-    } else {
-        CliExitCode::Success
+/// One file-level entry of a scan run.
+#[derive(Debug)]
+struct ScannedEntry {
+    /// Path the entry is about.
+    path: PathBuf,
+    /// How the entry was produced.
+    outcome: EntryOutcome,
+    /// The file report, except for excluded paths.
+    report: Option<FileReport>,
+    /// Matching exclusion pattern, for excluded paths.
+    exclusion: Option<String>,
+}
+
+impl ScannedEntry {
+    /// Wrap a scanned (or skipped) file report.
+    fn from_report(report: FileReport) -> Self {
+        Self {
+            path: report.path.clone(),
+            outcome: EntryOutcome::Scanned,
+            report: Some(report),
+            exclusion: None,
+        }
     }
 }
 
-/// Render the per-file report and summary printed by `aegis scan`.
-fn render_report(report: &ScanReport) -> String {
-    let mut output = String::new();
-    for file in &report.files {
-        render_file(&mut output, file);
+/// One successfully quarantined file.
+#[derive(Debug)]
+struct QuarantineRecord {
+    /// Path the file was quarantined from.
+    path: PathBuf,
+    /// Quarantine item id.
+    item_id: String,
+}
+
+/// Everything one `aegis scan` invocation produced.
+#[derive(Debug, Default)]
+struct ScanRun {
+    /// Scan mode: `custom`, `quick` or `full`.
+    mode: String,
+    /// Requested roots.
+    roots: Vec<PathBuf>,
+    /// Active exclusion patterns.
+    exclusions: Vec<String>,
+    /// Per-pattern exclusion hit counts.
+    exclusion_hits: BTreeMap<String, usize>,
+    /// Per-file entries, sorted by path.
+    entries: Vec<ScannedEntry>,
+    /// Normalized paths already scanned in this run (case-insensitive on
+    /// Windows), so overlapping roots never scan or quarantine one file twice.
+    scanned_paths: HashSet<String>,
+    /// Files quarantined during this run.
+    quarantined: Vec<QuarantineRecord>,
+    /// Informational notes.
+    warnings: Vec<String>,
+    /// A requested quarantine operation failed.
+    quarantine_failed: bool,
+    /// An explicitly requested custom root could not be scanned.
+    root_failed: bool,
+}
+
+impl ScanRun {
+    /// Whether any file was classified malicious.
+    fn has_malicious(&self) -> bool {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.report.as_ref())
+            .any(|report| report.verdict == Verdict::Malicious)
     }
 
-    let mut malicious = 0usize;
-    let mut suspicious = 0usize;
-    let mut clean = 0usize;
-    let mut unknown = 0usize;
-    let mut incomplete = 0usize;
-    for file in &report.files {
-        match file.verdict {
-            Verdict::Malicious => malicious = malicious.saturating_add(1),
-            Verdict::Suspicious => suspicious = suspicious.saturating_add(1),
-            Verdict::Clean => clean = clean.saturating_add(1),
-            Verdict::Unknown => unknown = unknown.saturating_add(1),
-        }
-        if file.status != ScanStatus::Complete {
-            incomplete = incomplete.saturating_add(1);
-        }
+    /// Whether any file could not be fully analyzed.
+    fn has_incomplete(&self) -> bool {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.report.as_ref())
+            .any(|report| report.status != ScanStatus::Complete)
     }
 
-    let _ = writeln!(
-        output,
-        "summary: {} file(s), {malicious} malicious, {suspicious} suspicious, {clean} clean, {unknown} unknown, {incomplete} incomplete",
-        report.files.len()
-    );
-    if report.excluded_reparse_points > 0 {
-        let _ = writeln!(
-            output,
-            "excluded reparse points: {}",
-            report.excluded_reparse_points
+    /// Map the run to the documented exit code.
+    ///
+    /// Priority: a failed quarantine or an unscannable explicit root (`1`)
+    /// wins over a malicious detection (`4`), which wins over an incomplete
+    /// scan (`5`), which wins over success (`0`).
+    fn exit_code(&self) -> CliExitCode {
+        if self.quarantine_failed || self.root_failed {
+            CliExitCode::Error
+        } else if self.has_malicious() {
+            CliExitCode::ThreatDetected
+        } else if self.has_incomplete() {
+            CliExitCode::Incomplete
+        } else {
+            CliExitCode::Success
+        }
+    }
+}
+
+/// Counters rendered in the summary line and the JSON report.
+#[derive(Debug, Default, Clone, Copy)]
+struct RunSummary {
+    files: usize,
+    malicious: usize,
+    suspicious: usize,
+    clean: usize,
+    unknown: usize,
+    incomplete: usize,
+    excluded: usize,
+    cached: usize,
+}
+
+/// Aggregate the counters of a run.
+fn summarize(run: &ScanRun) -> RunSummary {
+    let mut summary = RunSummary::default();
+    for entry in &run.entries {
+        summary.files = summary.files.saturating_add(1);
+        if entry.exclusion.is_some() {
+            summary.excluded = summary.excluded.saturating_add(1);
+        }
+        if entry.outcome == EntryOutcome::Cached {
+            summary.cached = summary.cached.saturating_add(1);
+        }
+        if let Some(report) = &entry.report {
+            match report.verdict {
+                Verdict::Malicious => summary.malicious = summary.malicious.saturating_add(1),
+                Verdict::Suspicious => summary.suspicious = summary.suspicious.saturating_add(1),
+                Verdict::Clean => summary.clean = summary.clean.saturating_add(1),
+                Verdict::Unknown => summary.unknown = summary.unknown.saturating_add(1),
+            }
+            if report.status != ScanStatus::Complete {
+                summary.incomplete = summary.incomplete.saturating_add(1);
+            }
+        }
+    }
+    summary
+}
+
+/// Shared, read-only inputs of a scan.
+struct ScanInputs<'a> {
+    config: &'a Config,
+    exclusions: &'a ExclusionSet,
+    engine: &'a aegis_detection::DetectionEngine,
+    signature_version: String,
+    content_inputs_hash: String,
+}
+
+/// Run `aegis scan`.
+fn scan(args: &ScanArgs, config: &Config) -> CliExitCode {
+    match run_scan(args, config) {
+        Ok(run) => {
+            print!("{}", render_run(&run));
+            if let Some(path) = &args.report {
+                if let Err(error) = write_json_report(path, &run) {
+                    eprintln!("{error}");
+                    return CliExitCode::Error;
+                }
+            }
+            run.exit_code()
+        }
+        Err(error) => {
+            eprintln!("scan failed: {}", sanitize(&error));
+            CliExitCode::Error
+        }
+    }
+}
+
+/// Execute a scan and return its full result.
+fn run_scan(args: &ScanArgs, config: &Config) -> Result<ScanRun, String> {
+    let (mode, roots) = resolve_scan_roots(args, config)?;
+
+    let patterns = exclusion_patterns(args, config);
+    let exclusions = ExclusionSet::compile(&patterns)
+        .map_err(|error| format!("invalid exclusion pattern: {error}"))?;
+
+    let engine = aegis_detection::default_engine(config).map_err(|error| {
+        format!(
+            "failed to initialize the detection engine: {}",
+            sanitize(&error.to_string())
+        )
+    })?;
+
+    let mut cache = open_scan_cache(config);
+
+    let inputs = ScanInputs {
+        config,
+        exclusions: &exclusions,
+        engine: &engine,
+        signature_version: signature_db_version(config),
+        content_inputs_hash: content_inputs_hash(config),
+    };
+
+    let mut run = ScanRun {
+        mode: mode.to_owned(),
+        roots,
+        exclusions: exclusions.patterns().to_vec(),
+        ..ScanRun::default()
+    };
+
+    run.warnings.extend(exclusions.warnings().iter().cloned());
+    if args.resume {
+        run.warnings.push(
+            "--resume: completed files are reused from the scan cache; the directory walk restarts"
+                .to_owned(),
         );
     }
-    for warning in &report.warnings {
+    if run.roots.is_empty() {
+        run.warnings
+            .push("no scan targets were resolved".to_owned());
+    }
+
+    let roots = run.roots.clone();
+    for root in &roots {
+        scan_root(root, mode == "custom", &inputs, &mut cache, &mut run);
+    }
+    // Release the cache connection before quarantine opens the same state
+    // database, so the two writers cannot contend on a SQLite lock.
+    drop(cache);
+
+    run.entries
+        .sort_by(|left, right| left.path.cmp(&right.path));
+
+    quarantine_detections(args, config, &mut run);
+
+    Ok(run)
+}
+
+/// Resolve the scan mode and its roots.
+fn resolve_scan_roots(
+    args: &ScanArgs,
+    config: &Config,
+) -> Result<(&'static str, Vec<PathBuf>), String> {
+    if args.quick {
+        let targets = quick_targets(config)
+            .map_err(|error| format!("failed to resolve quick-scan targets: {error}"))?;
+        return Ok((
+            "quick",
+            dedup_roots(targets.into_iter().map(|target| target.path).collect()),
+        ));
+    }
+    if args.full {
+        let targets = full_targets(config)
+            .map_err(|error| format!("failed to resolve full-scan targets: {error}"))?;
+        return Ok((
+            "full",
+            dedup_roots(targets.into_iter().map(|target| target.path).collect()),
+        ));
+    }
+
+    let mut roots = args.paths.clone();
+    roots.extend(args.path.iter().cloned());
+    Ok(("custom", dedup_paths(roots)))
+}
+
+/// Drop exact duplicates while preserving order.
+///
+/// On Windows the comparison is case-insensitive: `C:\Temp\a.txt` and
+/// `c:\temp\A.TXT` are the same file.
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path_key(path)))
+        .collect()
+}
+
+/// Drop duplicates and roots that are already covered by another root.
+///
+/// Used for generated target lists (quick/full), where a target nested inside
+/// another one would otherwise be walked twice.
+fn dedup_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let paths = dedup_paths(paths);
+    paths
+        .iter()
+        .enumerate()
+        .filter(|(index, path)| {
+            !paths
+                .iter()
+                .enumerate()
+                .any(|(other_index, other)| other_index != *index && path_starts_with(path, other))
+        })
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+/// Normalized identity of a path for duplicate detection.
+///
+/// Components are compared case-insensitively on Windows, where the file
+/// system is case-insensitive; the separator marker keeps `C:\data` distinct
+/// from `C:\data2`.
+fn path_key(path: &Path) -> String {
+    let mut key = String::new();
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            key.push_str(&text.to_ascii_lowercase());
+        } else {
+            key.push_str(&text);
+        }
+        key.push('|');
+    }
+    key
+}
+
+/// Configured exclusions plus `--exclude`, unless `--no-exclusions` is set.
+fn exclusion_patterns(args: &ScanArgs, config: &Config) -> Vec<String> {
+    if args.no_exclusions {
+        return Vec::new();
+    }
+    let mut patterns = config.exclusions.clone();
+    patterns.extend(args.exclude.iter().cloned());
+    patterns
+}
+
+/// Open the scan cache, warning instead of failing when it is unavailable.
+///
+/// The cache is an optimization: an unreadable or locked state database must
+/// never turn a scan into a failure or a false clean.
+fn open_scan_cache(config: &Config) -> Option<ScanCache> {
+    let path = config.state_db_path();
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "warning: cannot create the scan-cache directory {}: {error}",
+                parent.display()
+            );
+            return None;
+        }
+        if !insecure_private_directory_allowed() {
+            if let Err(error) = aegis_common::win32::verify_private_directory(parent) {
+                eprintln!(
+                    "warning: scan cache disabled: the state directory {} is not private ({error}); run an elevated quarantine command to provision it",
+                    parent.display()
+                );
+                return None;
+            }
+        }
+    }
+    match ScanCache::open(&path, config.cache_ttl_days) {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            eprintln!(
+                "warning: scan cache unavailable ({}); every file is scanned: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Version marker of the signature database for cache invalidation.
+///
+/// The sidecar manifest changes whenever the database does (it carries the
+/// database hash and version), so hashing its bytes is a stable version
+/// without re-parsing the manifest format here.
+fn signature_db_version(config: &Config) -> String {
+    let database = config.signature_db_path();
+    let manifest = aegis_detection::bootstrap::sidecar_manifest_path(&database);
+    match std::fs::read(&manifest) {
+        Ok(bytes) => aegis_scanner::hash_bytes(&bytes).to_hex(),
+        Err(_) => "missing-manifest".to_owned(),
+    }
+}
+
+/// Bounds for hashing the YARA rule tree.
+///
+/// They mirror the loader bounds in `aegis-detection::yara` (which are not
+/// public): the hash then covers exactly the rule text the engine can load,
+/// and a huge rules directory cannot make cache initialization read unbounded
+/// data.
+const MAX_RULE_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RULE_HASH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RULE_HASH_FILES: usize = 4096;
+const MAX_RULE_HASH_DEPTH: usize = 32;
+
+/// Hash of the non-database engine inputs (engine version, YARA rule files).
+///
+/// The whole rule tree is covered, not just the top-level directory listing:
+/// a changed rule file - or a rule file in a subdirectory - changes the hash
+/// and therefore invalidates cached verdicts.
+fn content_inputs_hash(config: &Config) -> String {
+    let mut material = format!("aegis-cli/{}", env!("CARGO_PKG_VERSION"));
+    if let Some(rules) = config.yara_rules_path() {
+        let _ = write!(material, "|yara:{}", rules.display());
+        hash_rule_tree(&rules, &mut material);
+    }
+    aegis_scanner::hash_bytes(material.as_bytes()).to_hex()
+}
+
+/// Append the relative path and contents of every loadable rule file.
+///
+/// The tree is walked without following reparse points and bounded like the
+/// YARA loader (depth, file count, per-file and total bytes). Fields are
+/// length-prefixed before hashing, so concatenated files cannot be confused
+/// with a different split of the same bytes. Files the loader would reject are
+/// represented by a marker instead of their contents, so the hash stays
+/// deterministic and bounded while still changing when the ruleset changes.
+fn hash_rule_tree(rules: &Path, material: &mut String) {
+    // Follow a linked rules root once: the loader reads through it too.
+    let root = rules.canonicalize().unwrap_or_else(|_| rules.to_path_buf());
+    let options = WalkOptions {
+        follow_links: false,
+        max_depth: MAX_RULE_HASH_DEPTH,
+    };
+    let entries = match walk(&root, &options) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let _ = write!(material, "|yara-error:{}", sanitize(&error.to_string()));
+            return;
+        }
+    };
+
+    let mut payload: Vec<u8> = Vec::new();
+    let mut files = 0usize;
+    for entry in entries {
+        if entry.kind != WalkEntryKind::File || !is_rule_file(&entry.path) {
+            continue;
+        }
+        if files >= MAX_RULE_HASH_FILES {
+            append_hash_field(&mut payload, b"rule-file-limit");
+            break;
+        }
+        files = files.saturating_add(1);
+
+        let relative = entry.path.strip_prefix(&root).unwrap_or(&entry.path);
+        let used = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let remaining = MAX_RULE_HASH_TOTAL_BYTES.saturating_sub(used);
+        let limit = remaining.min(MAX_RULE_HASH_FILE_BYTES);
+        let relative = relative.as_os_str().to_string_lossy();
+        match read_bounded_rule(&entry.path, limit) {
+            Ok(bytes) => {
+                append_hash_field(&mut payload, b"rule");
+                append_hash_field(&mut payload, relative.as_bytes());
+                append_hash_field(&mut payload, &bytes);
+            }
+            Err(BoundedRuleRead::TooLarge(size)) => {
+                // The loader refuses an oversized ruleset, so the engine would
+                // not start; record the fact and stop reading.
+                append_hash_field(&mut payload, b"rule-too-large");
+                append_hash_field(&mut payload, relative.as_bytes());
+                append_hash_field(&mut payload, size.to_string().as_bytes());
+                break;
+            }
+            Err(BoundedRuleRead::Io(error)) => {
+                append_hash_field(&mut payload, b"rule-unreadable");
+                append_hash_field(&mut payload, relative.as_bytes());
+                append_hash_field(&mut payload, error.to_string().as_bytes());
+            }
+        }
+    }
+    append_hash_field(&mut payload, b"end");
+    let _ = write!(
+        material,
+        "|rule-tree:{}",
+        aegis_scanner::hash_bytes(&payload).to_hex()
+    );
+}
+
+/// Append one length-prefixed field to a hash payload.
+fn append_hash_field(payload: &mut Vec<u8>, field: &[u8]) {
+    payload.extend_from_slice(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
+    payload.extend_from_slice(field);
+}
+
+/// Whether `path` names a YARA rule file (`.yar`/`.yara`, case-insensitive).
+fn is_rule_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("yar") || extension.eq_ignore_ascii_case("yara")
+        })
+}
+
+/// Why a bounded rule-file read failed.
+enum BoundedRuleRead {
+    /// The file is larger than the remaining budget.
+    TooLarge(u64),
+    /// The file could not be read.
+    Io(std::io::Error),
+}
+
+/// Read at most `limit` bytes of a rule file.
+fn read_bounded_rule(path: &Path, limit: u64) -> Result<Vec<u8>, BoundedRuleRead> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(BoundedRuleRead::Io)?;
+    let metadata = file.metadata().map_err(BoundedRuleRead::Io)?;
+    if metadata.len() > limit {
+        return Err(BoundedRuleRead::TooLarge(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedRuleRead::Io)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > limit {
+        return Err(BoundedRuleRead::TooLarge(read));
+    }
+    Ok(bytes)
+}
+
+/// Component-aware path prefix test, case-insensitive on Windows.
+///
+/// [`Path::starts_with`] is component-aware but case-sensitive; Windows paths
+/// are not, so `C:\ProgramData\Aegis` and `c:\programdata\aegis` must compare
+/// equal.
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let mut path_components = path.components();
+    for prefix_component in prefix.components() {
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        let equal = if cfg!(windows) {
+            path_component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&prefix_component.as_os_str().to_string_lossy())
+        } else {
+            path_component == prefix_component
+        };
+        if !equal {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `path` is inside Aegis's own data directory (always excluded).
+fn is_internal_path(config: &Config, path: &Path) -> bool {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path_starts_with(&absolute, &config.data_dir)
+}
+
+/// First exclusion matching `path`, direct or inherited from an excluded
+/// directory.
+fn matched_exclusion(
+    exclusions: &ExclusionSet,
+    excluded_dirs: &[(PathBuf, String)],
+    path: &Path,
+) -> Option<String> {
+    if let Some(pattern) = exclusions.matched_pattern(path) {
+        return Some(pattern.to_owned());
+    }
+    excluded_dirs
+        .iter()
+        .find(|(directory, _)| path_starts_with(path, directory))
+        .map(|(_, pattern)| pattern.clone())
+}
+
+/// Record one excluded path and bump its pattern's hit counter.
+fn record_excluded(run: &mut ScanRun, path: &Path, pattern: &str) {
+    tracing::info!(path = %path.display(), pattern, "exclusion matched");
+    let hits = run.exclusion_hits.entry(pattern.to_owned()).or_insert(0);
+    *hits = hits.saturating_add(1);
+    run.entries.push(ScannedEntry {
+        path: path.to_path_buf(),
+        outcome: EntryOutcome::Excluded,
+        report: None,
+        exclusion: Some(pattern.to_owned()),
+    });
+}
+
+/// Walk one root and scan every non-excluded file.
+fn scan_root(
+    root: &Path,
+    custom_mode: bool,
+    inputs: &ScanInputs<'_>,
+    cache: &mut Option<ScanCache>,
+    run: &mut ScanRun,
+) {
+    if is_internal_path(inputs.config, root) {
+        run.warnings.push(format!(
+            "skipping {}: inside the Aegis data directory",
+            root.display()
+        ));
+        return;
+    }
+
+    let options = WalkOptions {
+        follow_links: inputs.config.follow_links,
+        ..WalkOptions::default()
+    };
+    let entries = match walk(root, &options) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let message = format!(
+                "cannot scan {}: {}",
+                root.display(),
+                sanitize(&error.to_string())
+            );
+            run.warnings.push(message);
+            run.entries.push(ScannedEntry::from_report(skipped_report(
+                root,
+                None,
+                "root could not be walked".to_owned(),
+            )));
+            if custom_mode {
+                run.root_failed = true;
+            }
+            return;
+        }
+    };
+
+    let mut root_kind: Option<WalkEntryKind> = None;
+    let mut excluded_dirs: Vec<(PathBuf, String)> = Vec::new();
+
+    for entry in entries {
+        if entry.path == root && root_kind.is_none() {
+            root_kind = Some(entry.kind.clone());
+        }
+        if is_internal_path(inputs.config, &entry.path) {
+            continue;
+        }
+        if let Some(pattern) = matched_exclusion(inputs.exclusions, &excluded_dirs, &entry.path) {
+            record_excluded(run, &entry.path, &pattern);
+            if entry.kind == WalkEntryKind::Directory {
+                excluded_dirs.push((entry.path, pattern));
+            }
+            continue;
+        }
+        match entry.kind {
+            WalkEntryKind::File => scan_file_entry(&entry.path, inputs, cache, run),
+            WalkEntryKind::Directory => {}
+            WalkEntryKind::ExcludedReparsePoint => run
+                .warnings
+                .push(format!("excluded reparse point: {}", entry.path.display())),
+            WalkEntryKind::Unreadable(reason) => run.entries.push(ScannedEntry::from_report(
+                skipped_report(&entry.path, None, reason),
+            )),
+            WalkEntryKind::DepthLimit => {
+                run.entries.push(ScannedEntry::from_report(skipped_report(
+                    &entry.path,
+                    None,
+                    format!(
+                        "directory exceeds the depth limit ({}); contents not scanned",
+                        aegis_scanner::walk::DEFAULT_MAX_DEPTH
+                    ),
+                )))
+            }
+        }
+    }
+
+    // An explicitly requested root that produced nothing scannable must not
+    // look like a successful empty scan.
+    match root_kind {
+        Some(WalkEntryKind::ExcludedReparsePoint) => {
+            run.entries.push(ScannedEntry::from_report(skipped_report(
+                root,
+                None,
+                "root is a reparse point excluded by the walk policy".to_owned(),
+            )));
+        }
+        Some(
+            WalkEntryKind::File
+            | WalkEntryKind::Directory
+            | WalkEntryKind::Unreadable(_)
+            | WalkEntryKind::DepthLimit,
+        ) => {}
+        None => run.entries.push(ScannedEntry::from_report(skipped_report(
+            root,
+            None,
+            "not a regular file".to_owned(),
+        ))),
+    }
+}
+
+/// Scan one file, reusing or updating the scan cache when possible.
+fn scan_file_entry(
+    path: &Path,
+    inputs: &ScanInputs<'_>,
+    cache: &mut Option<ScanCache>,
+    run: &mut ScanRun,
+) {
+    // Overlapping roots (or a file reachable through two spellings of the same
+    // path) must yield exactly one entry: a second entry would trigger a second
+    // quarantine attempt that fails and turns the run into exit code 1.
+    if !run.scanned_paths.insert(path_key(path)) {
+        return;
+    }
+
+    let fingerprint = fingerprint_of(path);
+    let mut cached: Option<CachedEntry> = None;
+    if let (Some(scan_cache), Some(identity)) = (cache.as_ref(), fingerprint.as_ref()) {
+        match scan_cache.lookup(path, identity) {
+            Ok(entry) => cached = entry,
+            Err(error) => run.warnings.push(format!(
+                "scan cache lookup failed for {}: {}",
+                path.display(),
+                sanitize(&error.to_string())
+            )),
+        }
+    }
+
+    if let Some(entry) = cached {
+        if entry.content_inputs_hash == inputs.content_inputs_hash {
+            if entry.signature_db_version == inputs.signature_version {
+                run.entries.push(ScannedEntry {
+                    path: path.to_path_buf(),
+                    outcome: EntryOutcome::Cached,
+                    report: Some(cached_report(path, &entry)),
+                    exclusion: None,
+                });
+                return;
+            }
+
+            // The signature database changed: re-run digest detectors on the
+            // cached digest without rereading the file.
+            let outcome = inputs.engine.scan_digest(path, entry.sha256);
+            if outcome.verdict == Verdict::Malicious {
+                let report = FileReport {
+                    path: path.to_path_buf(),
+                    sha256: Some(entry.sha256),
+                    size: None,
+                    status: outcome.status,
+                    verdict: outcome.verdict,
+                    detections: outcome.detections,
+                    errors: outcome.errors,
+                };
+                store_cache(cache, &report, fingerprint.as_ref(), inputs, run);
+                run.entries.push(ScannedEntry::from_report(report));
+                return;
+            }
+            if entry.verdict == Verdict::Malicious {
+                // The old verdict may have come from a removed hash signature;
+                // rescan instead of trusting a stale malicious verdict.
+                if let Some(scan_cache) = cache.as_mut() {
+                    if let Err(error) = scan_cache.invalidate(path) {
+                        run.warnings.push(format!(
+                            "scan cache invalidation failed for {}: {}",
+                            path.display(),
+                            sanitize(&error.to_string())
+                        ));
+                    }
+                }
+            } else {
+                // Non-hash detections stay valid: their inputs did not change.
+                // The refreshed verdict is the stronger of the old and the
+                // digest re-check result: a signature update must never turn a
+                // suspicious finding into a clean report.
+                let rechecked_detections = outcome.detections.len();
+                let mut detections: Vec<_> = entry
+                    .detections
+                    .iter()
+                    .filter(|detection| detection.source != DetectionSource::Hash)
+                    .cloned()
+                    .collect();
+                detections.extend(outcome.detections);
+                let refreshed = CachedEntry {
+                    verdict: refreshed_verdict(
+                        entry.verdict,
+                        outcome.verdict,
+                        rechecked_detections,
+                    ),
+                    detections,
+                    signature_db_version: inputs.signature_version.clone(),
+                    scanned_at: unix_now(),
+                    ..entry
+                };
+                if let (Some(scan_cache), Some(identity)) = (cache.as_mut(), fingerprint.as_ref()) {
+                    if let Err(error) =
+                        scan_cache.store_with_fingerprint(path, identity, &refreshed)
+                    {
+                        run.warnings.push(format!(
+                            "scan cache store failed for {}: {}",
+                            path.display(),
+                            sanitize(&error.to_string())
+                        ));
+                    }
+                }
+                run.entries.push(ScannedEntry {
+                    path: path.to_path_buf(),
+                    outcome: EntryOutcome::Cached,
+                    report: Some(cached_report(path, &refreshed)),
+                    exclusion: None,
+                });
+                return;
+            }
+        } else if let Some(scan_cache) = cache.as_mut() {
+            // Rule/engine inputs changed: the cached verdict cannot be reused.
+            if let Err(error) = scan_cache.invalidate(path) {
+                run.warnings.push(format!(
+                    "scan cache invalidation failed for {}: {}",
+                    path.display(),
+                    sanitize(&error.to_string())
+                ));
+            }
+        }
+    }
+
+    match aegis_scanner::scan_path(path, inputs.config, inputs.engine) {
+        Ok(report) => {
+            for file in report.files {
+                store_cache(cache, &file, fingerprint.as_ref(), inputs, run);
+                run.entries.push(ScannedEntry::from_report(file));
+            }
+            for warning in report.warnings {
+                run.warnings.push(warning);
+            }
+        }
+        Err(error) => run.entries.push(ScannedEntry::from_report(skipped_report(
+            path,
+            None,
+            format!("scan failed: {error}"),
+        ))),
+    }
+}
+
+/// Build a report from a cached entry.
+fn cached_report(path: &Path, entry: &CachedEntry) -> FileReport {
+    FileReport {
+        path: path.to_path_buf(),
+        sha256: Some(entry.sha256),
+        size: None,
+        status: ScanStatus::Complete,
+        verdict: entry.verdict,
+        detections: entry.detections.clone(),
+        errors: Vec::new(),
+    }
+}
+
+/// Store a completed report in the cache; incomplete results are never stored.
+fn store_cache(
+    cache: &mut Option<ScanCache>,
+    report: &FileReport,
+    fingerprint: Option<&FileFingerprint>,
+    inputs: &ScanInputs<'_>,
+    run: &mut ScanRun,
+) {
+    let Some(entry) = CachedEntry::from_complete_report(
+        report,
+        inputs.signature_version.clone(),
+        inputs.content_inputs_hash.clone(),
+        unix_now(),
+    ) else {
+        return;
+    };
+    if let Some(scan_cache) = cache.as_mut() {
+        let result = match fingerprint {
+            Some(identity) => scan_cache.store_with_fingerprint(&report.path, identity, &entry),
+            None => scan_cache.store(&report.path, &entry),
+        };
+        if let Err(error) = result {
+            run.warnings.push(format!(
+                "scan cache store failed for {}: {}",
+                report.path.display(),
+                sanitize(&error.to_string())
+            ));
+        }
+    }
+}
+
+/// File identity for the scan cache, or `None` when it cannot be read.
+fn fingerprint_of(path: &Path) -> Option<FileFingerprint> {
+    let file = std::fs::File::open(path).ok()?;
+    aegis_common::win32::file_fingerprint(&file).ok()
+}
+
+/// Unix timestamp, or 0 when the clock is before the epoch.
+fn unix_now() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+/// A report for a file that was not analyzed at all.
+fn skipped_report(path: &Path, size: Option<u64>, error: String) -> FileReport {
+    FileReport {
+        path: path.to_path_buf(),
+        sha256: None,
+        size,
+        status: ScanStatus::Skipped,
+        verdict: Verdict::Unknown,
+        detections: Vec::new(),
+        errors: vec![error],
+    }
+}
+
+/// Warning when the quarantine store exceeds the configured size threshold.
+///
+/// The size check is advisory: an unreadable objects directory is ignored
+/// rather than turned into a scan failure.
+fn quarantine_size_warning(config: &Config, store: &QuarantineStore) -> Option<String> {
+    let total = store.total_size().ok()?;
+    if total <= config.quarantine_warn_bytes {
+        return None;
+    }
+    Some(format!(
+        "quarantine store holds {total} byte(s), above the configured warning threshold of {}; consider purging old items",
+        config.quarantine_warn_bytes
+    ))
+}
+
+/// Print the quarantine size warning, if any.
+fn warn_quarantine_size(config: &Config, store: &QuarantineStore) {
+    if let Some(warning) = quarantine_size_warning(config, store) {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// Quarantine eligible detections when asked to.
+///
+/// Runs after the scan so a clean scan never needs the quarantine directory or
+/// keys. A failure is recorded (and makes the exit code 1) instead of aborting
+/// the already-finished scan.
+fn quarantine_detections(args: &ScanArgs, config: &Config, run: &mut ScanRun) {
+    if !(args.quarantine || config.quarantine_on_detect) {
+        return;
+    }
+
+    let candidates: Vec<QuarantineCandidate> = run
+        .entries
+        .iter()
+        .filter_map(|entry| entry.report.as_ref())
+        .filter_map(|report| QuarantineCandidate::try_new(report).ok())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let (mut store, mut audit) = match (open_store(config), open_audit(config)) {
+        (Ok(store), Ok(audit)) => (store, audit),
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!("quarantine failed: {error}");
+            run.quarantine_failed = true;
+            return;
+        }
+    };
+
+    let protected = ProtectedPaths::for_config(config);
+    for candidate in candidates {
+        let path = candidate.original_path().to_path_buf();
+        // Audit intent first: if it cannot be written durably, do not act.
+        if let Err(error) = audit.append(&AuditEvent::QuarantineIntent {
+            original_path: path.display().to_string(),
+            sha256: candidate.sha256().to_hex(),
+        }) {
+            eprintln!(
+                "quarantine refused for {}: the audit record could not be written: {error}",
+                path.display()
+            );
+            run.quarantine_failed = true;
+            continue;
+        }
+        match store.quarantine(&candidate, &protected) {
+            Ok(item_id) => {
+                if let Err(error) = audit.append(&AuditEvent::Quarantined {
+                    item_id: item_id.clone(),
+                    original_path: path.display().to_string(),
+                    sha256: candidate.sha256().to_hex(),
+                }) {
+                    eprintln!("quarantine succeeded but its audit record failed: {error}");
+                    run.quarantine_failed = true;
+                }
+                run.quarantined.push(QuarantineRecord { path, item_id });
+            }
+            Err(error) => {
+                eprintln!("quarantine failed for {}: {error}", path.display());
+                run.quarantine_failed = true;
+            }
+        }
+    }
+
+    if let Some(warning) = quarantine_size_warning(config, &store) {
+        run.warnings.push(warning);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quarantine commands
+// ---------------------------------------------------------------------------
+
+/// Run `aegis quarantine ...`.
+fn quarantine_command(command: &QuarantineCommand, config: &Config) -> CliExitCode {
+    let result = match command {
+        QuarantineCommand::List => quarantine_list(config),
+        QuarantineCommand::Show { id } => quarantine_show(config, id),
+        QuarantineCommand::Restore { id, to, yes } => {
+            quarantine_restore(config, id, to.as_deref(), *yes)
+        }
+        QuarantineCommand::Purge { id, yes } => quarantine_purge(config, id, *yes),
+    };
+    match result {
+        Ok(()) => CliExitCode::Success,
+        Err(error) => {
+            eprintln!("{error}");
+            CliExitCode::Error
+        }
+    }
+}
+
+/// `aegis quarantine list`.
+fn quarantine_list(config: &Config) -> Result<(), String> {
+    let store = open_store(config)?;
+    let items = store
+        .list()
+        .map_err(|error| format!("failed to list quarantined items: {error}"))?;
+    if items.is_empty() {
+        println!("no quarantined items");
+        return Ok(());
+    }
+    for item in &items {
+        println!(
+            "{} {} {} {} {}",
+            item.id,
+            quarantine_status_label(item.status),
+            item.sha256,
+            item.size,
+            sanitize(&item.original_path.display().to_string())
+        );
+    }
+    warn_quarantine_size(config, &store);
+    Ok(())
+}
+
+/// `aegis quarantine show <id>`.
+fn quarantine_show(config: &Config, id: &str) -> Result<(), String> {
+    let store = open_store(config)?;
+    let item = store
+        .get(id)
+        .map_err(|error| format!("failed to read quarantine item {id}: {error}"))?;
+    print_item(&item);
+    Ok(())
+}
+
+/// Print one item with labelled fields.
+fn print_item(item: &QuarantineItem) {
+    println!("id: {}", item.id);
+    println!("status: {}", quarantine_status_label(item.status));
+    println!(
+        "original path: {}",
+        sanitize(&item.original_path.display().to_string())
+    );
+    println!("sha256: {}", item.sha256);
+    println!("size: {}", item.size);
+    println!("quarantined at: {}", item.quarantined_at);
+    println!("detections: {}", sanitize(&item.detection_summary));
+}
+
+/// Human label of a quarantine status.
+fn quarantine_status_label(status: QuarantineStatus) -> &'static str {
+    match status {
+        QuarantineStatus::Active => "active",
+        QuarantineStatus::Restored => "restored",
+        QuarantineStatus::Purged => "purged",
+    }
+}
+
+/// `aegis quarantine restore <id> [--to DIR] [--yes]`.
+fn quarantine_restore(
+    config: &Config,
+    id: &str,
+    to: Option<&Path>,
+    yes: bool,
+) -> Result<(), String> {
+    if let Some(destination) = to {
+        if !destination.is_dir() {
+            return Err(format!(
+                "--to {} is not an existing directory",
+                destination.display()
+            ));
+        }
+    }
+
+    let mut store = open_store(config)?;
+    let item = store
+        .get(id)
+        .map_err(|error| format!("failed to read quarantine item {id}: {error}"))?;
+
+    // Show what is being restored and where, not just the opaque id.
+    let destination = match to {
+        Some(directory) => match item.original_path.file_name() {
+            Some(name) => directory.join(name),
+            None => directory.to_path_buf(),
+        },
+        None => item.original_path.clone(),
+    };
+    if !yes {
+        let prompt = format!(
+            "Restore quarantine item {id}?\n  original path: {}\n  detections: {}\n  destination: {}\n[y/N] ",
+            sanitize(&item.original_path.display().to_string()),
+            sanitize(&item.detection_summary),
+            sanitize(&destination.display().to_string()),
+        );
+        if !confirm(&prompt)? {
+            return Err("restore aborted: no confirmation".to_owned());
+        }
+    }
+
+    // Open the audit log before acting: an unusable audit key must refuse the
+    // restore instead of letting it happen unrecorded.
+    let mut audit = open_audit(config)?;
+    let protected = ProtectedPaths::for_config(config);
+    let options = RestoreOptions {
+        destination: to.map(Path::to_path_buf),
+        confirmed: true,
+    };
+    // Audit intent first: if it cannot be written durably, do not act.
+    audit
+        .append(&AuditEvent::RestoreIntent {
+            item_id: id.to_owned(),
+        })
+        .map_err(|error| {
+            format!("restore refused: the audit record could not be written: {error}")
+        })?;
+    let outcome = restore(&mut store, id, &options, &protected)
+        .map_err(|error| format!("restore failed: {error}"))?;
+    println!(
+        "restored {id} to {}",
+        sanitize(&outcome.destination.display().to_string())
+    );
+    audit
+        .append(&AuditEvent::Restored {
+            item_id: id.to_owned(),
+            destination: outcome.destination.display().to_string(),
+        })
+        .map_err(|error| format!("restore succeeded but its audit record failed: {error}"))?;
+    warn_quarantine_size(config, &store);
+    Ok(())
+}
+
+/// `aegis quarantine purge <id> [--yes]`.
+fn quarantine_purge(config: &Config, id: &str, yes: bool) -> Result<(), String> {
+    if !yes && !confirm(&format!("Permanently purge quarantine item {id}? [y/N] "))? {
+        return Err("purge aborted: no confirmation".to_owned());
+    }
+    let mut store = open_store(config)?;
+    let mut audit = open_audit(config)?;
+    // Audit intent first: if it cannot be written durably, do not act.
+    audit
+        .append(&AuditEvent::PurgeIntent {
+            item_id: id.to_owned(),
+        })
+        .map_err(|error| {
+            format!("purge refused: the audit record could not be written: {error}")
+        })?;
+    purge(&mut store, id, true).map_err(|error| format!("purge failed: {error}"))?;
+    println!("purged {id}");
+    audit
+        .append(&AuditEvent::Purged {
+            item_id: id.to_owned(),
+        })
+        .map_err(|error| format!("purge succeeded but its audit record failed: {error}"))?;
+    warn_quarantine_size(config, &store);
+    Ok(())
+}
+
+/// Ask the user for confirmation on stdin; non-interactive input declines.
+fn confirm(prompt: &str) -> Result<bool, String> {
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|error| format!("failed to write the prompt: {error}"))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| format!("failed to read the confirmation: {error}"))?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Prepare and verify the quarantine directory, then open the store.
+fn open_store(config: &Config) -> Result<QuarantineStore, String> {
+    prepare_quarantine_directory(config)?;
+    // The master key lives here: it must be private before anything is
+    // written, exactly like the quarantine directory.
+    ensure_private_directory(&config.key_dir(), &config.data_dir)?;
+    // The state database holds the quarantine index and the scan cache; a
+    // user-writable copy could hide malware from later scans.
+    if let Some(state_dir) = config.state_db_path().parent() {
+        ensure_private_directory(state_dir, &config.data_dir)?;
+    }
+    let key = QuarantineStore::load_or_create_master_key(&quarantine_key_path(config))
+        .map_err(|error| format!("failed to load the quarantine key: {error}"))?;
+    QuarantineStore::open(&config.quarantine_dir(), &config.state_db_path(), key)
+        .map_err(|error| format!("failed to open the quarantine store: {error}"))
+}
+
+/// Open the audit log with the DPAPI-protected key from `key_dir`.
+fn open_audit(config: &Config) -> Result<AuditLog, String> {
+    ensure_private_directory(&config.key_dir(), &config.data_dir)?;
+    ensure_private_directory(&config.audit_dir(), &config.data_dir)?;
+    let key = AuditLog::load_or_create_key(&audit_key_path(config))
+        .map_err(|error| format!("failed to load the audit key: {error}"))?;
+    AuditLog::open(&config.audit_dir(), &key)
+        .map_err(|error| format!("failed to open the audit log: {error}"))
+}
+
+/// Path of the DPAPI-protected quarantine master key.
+fn quarantine_key_path(config: &Config) -> PathBuf {
+    config.key_dir().join(QUARANTINE_KEY_FILE)
+}
+
+/// Path of the DPAPI-protected audit MAC key.
+fn audit_key_path(config: &Config) -> PathBuf {
+    config.key_dir().join(AUDIT_KEY_FILE)
+}
+
+/// Create the quarantine directory, ensure it is private, then probe it.
+///
+/// The probe file is only written after the ACL is verified, so an insecure
+/// directory never receives data.
+fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
+    let dir = config.quarantine_dir();
+    ensure_private_directory(&dir, &config.data_dir)?;
+
+    let probe = dir.join(format!(".aegis-write-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"aegis") {
+        Ok(()) => {
+            if let Err(error) = std::fs::remove_file(&probe) {
+                eprintln!(
+                    "warning: failed to remove the quarantine probe file {}: {error}",
+                    probe.display()
+                );
+            }
+        }
+        Err(error) => return Err(private_dir_error(&error, &dir)),
+    }
+    Ok(())
+}
+
+/// Create `path` and make sure only SYSTEM and Administrators can write to it.
+///
+/// `path` must be inside `data_dir`; `/reset` and every other ACL mutation are
+/// refused elsewhere. The directory is created if needed, a redirected
+/// (junction/reparse) path is rejected, its owner and DACL are restricted to
+/// SYSTEM/Administrators with `icacls` (reset, inheritance removed, then
+/// granted), and the result is verified with `win32::verify_private_path`.
+/// Existing children are then inspected too: a standard user can pre-create
+/// `Aegis\{keys,state,audit,quarantine}` and plant files with explicit ACEs
+/// before the first elevated run. Restricting the DACL requires administrator
+/// privileges, which the error message states.
+///
+/// Debug builds honor [`TEST_ALLOW_INSECURE_QUARANTINE_ENV`] for the test
+/// suite, which runs in user-owned temp directories; release builds ignore it.
+fn ensure_private_directory(path: &Path, data_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|error| private_dir_error(&error, path))?;
+
+    // Never mutate (especially never `/reset`) a path outside Aegis's own data
+    // directory, even in tests or when a caller passes a user-supplied path.
+    if !path_is_within(path, data_dir) {
+        return Err(format!(
+            "refusing to provision {}: it is outside Aegis's data directory {}",
+            path.display(),
+            data_dir.display()
+        ));
+    }
+
+    if insecure_private_directory_allowed() {
+        // Loud on purpose: this disables a security control and must never be
+        // used outside the test suite.
+        eprintln!(
+            "WARNING: private directory ACL verification is DISABLED by {TEST_ALLOW_INSECURE_QUARANTINE_ENV} (debug build only). Never use this outside tests."
+        );
+        return Ok(());
+    }
+
+    reject_redirected_path(path)?;
+
+    restrict_directory_acl(path)?;
+
+    match aegis_common::win32::verify_private_path(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return Err(format!(
+                "Aegis requires administrator privileges: the directory {} is not private ({error})",
+                path.display()
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            eprintln!(
+                "warning: directory ACL verification is not supported on this platform ({})",
+                path.display()
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to verify the private directory {}: {error}",
+                path.display()
+            ));
+        }
+    }
+
+    secure_existing_children(path)?;
+    // Re-check after the mutations: a junction swapped in during provisioning
+    // is detected before the caller trusts the result.
+    reject_redirected_path(path)
+}
+
+/// Whether `path` is lexically or canonically inside `root`.
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let normalized = |value: &Path| -> Vec<String> {
+        std::path::absolute(value)
+            .unwrap_or_else(|_| value.to_path_buf())
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    };
+    let path_components = normalized(path);
+    let root_components = normalized(root);
+    !root_components.is_empty()
+        && path_components.len() >= root_components.len()
+        && path_components[..root_components.len()] == root_components[..]
+}
+
+/// Reject a target whose path or any ancestor is a reparse point.
+///
+/// The platform check lives in [`aegis_common::win32`]; this wrapper only
+/// formats its error.
+fn reject_redirected_path(path: &Path) -> Result<(), String> {
+    aegis_common::win32::reject_redirected_path(path)
+        .map_err(|error| format!("refusing to use {}: {error}", path.display()))
+}
+/// Compare two paths the way Windows does: case-insensitively, ignoring the
+/// `\\?\` verbatim prefix and trailing separators.
+///
+/// Non-ASCII characters are compared exactly (only ASCII case is folded), so an
+/// unusual spelling is treated as a mismatch and rejected, never accepted.
+#[cfg(test)]
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    normalize_for_comparison(left).eq_ignore_ascii_case(&normalize_for_comparison(right))
+}
+
+/// Strip the verbatim prefix and trailing separators from a path for display
+/// and comparison. No filesystem access happens here.
+#[cfg(test)]
+fn normalize_for_comparison(path: &Path) -> String {
+    let text = path.as_os_str().to_string_lossy();
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.into_owned()
+    };
+    text.trim_end_matches(['\\', '/']).to_owned()
+}
+
+/// Whether `path` is a symlink, junction or any other reparse point.
+///
+/// Uses metadata that does not follow the link, so a junction is detected
+/// instead of being resolved to its target.
+fn is_reparse_point(path: &Path) -> Result<bool, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT: set for junctions, symlinks and mount
+        // points, which `is_symlink` alone does not always report.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(metadata.file_type().is_symlink())
+}
+
+/// Inspect and secure the entries that already exist below `root`.
+///
+/// Runs only after `root` itself is private. Every pre-existing child could
+/// have been planted by a standard user before the first elevated run, keeping
+/// an explicit ACE that the directory restriction does not remove. Each entry
+/// is verified and, if needed, reset to inherit the now-private parent; one
+/// that still fails is refused. Reparse points are never followed and never
+/// deleted: they fail closed so no user data is lost. Nothing outside `root`
+/// is touched.
+fn secure_existing_children(root: &Path) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+        format!(
+            "failed to canonicalize the private directory {}: {error}",
+            root.display()
+        )
+    })?;
+    let mut pending: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut inspected: usize = 0;
+
+    while let Some((directory, depth)) = pending.pop() {
+        // Re-check right before descending: the directory could have been
+        // swapped for a junction after it was queued.
+        let canonical = std::fs::canonicalize(&directory)
+            .map_err(|error| format!("failed to inspect {}: {error}", directory.display()))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!(
+                "refusing to use {}: {} resolves outside it to {}",
+                root.display(),
+                directory.display(),
+                canonical.display()
+            ));
+        }
+        if is_reparse_point(&directory)? {
+            return Err(format!(
+                "refusing to use {}: {} is a reparse point (junction or symlink); inspect and remove it",
+                root.display(),
+                directory.display()
+            ));
+        }
+
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            format!(
+                "failed to inspect the contents of {}: {error}",
+                directory.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "failed to inspect the contents of {}: {error}",
+                    directory.display()
+                )
+            })?;
+            inspected = inspected.saturating_add(1);
+            if inspected > PRIVATE_TREE_MAX_ENTRIES {
+                return Err(format!(
+                    "refusing to secure {}: more than {PRIVATE_TREE_MAX_ENTRIES} entries exist below it; inspect it manually",
+                    root.display()
+                ));
+            }
+            let path = entry.path();
+            if is_reparse_point(&path)? {
+                return Err(format!(
+                    "refusing to use {}: {} is a reparse point (junction or symlink); inspect and remove it",
+                    root.display(),
+                    path.display()
+                ));
+            }
+
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+
+            match aegis_common::win32::verify_private_path(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(()),
+                Err(_) => {
+                    repair_plausible_child(root, &canonical_root, &path)?;
+                }
+            }
+
+            if metadata.is_dir() {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > PRIVATE_TREE_MAX_DEPTH {
+                    return Err(format!(
+                        "refusing to secure {}: {} is nested deeper than {PRIVATE_TREE_MAX_DEPTH} levels; inspect it manually",
+                        root.display(),
+                        path.display()
+                    ));
+                }
+                pending.push((path, next_depth));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reset a child that failed verification so it inherits the private parent.
+///
+/// Refuses first when the reset could affect something outside `root`: a
+/// reparse point or hard link could make `icacls` change another object's ACL.
+fn repair_plausible_child(root: &Path, canonical_root: &Path, path: &Path) -> Result<(), String> {
+    if is_reparse_point(path)? {
+        return Err(format!(
+            "refusing to use {}: {} became a reparse point; inspect and remove it",
+            root.display(),
+            path.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(format!(
+            "refusing to use {}: {} resolves outside it to {}",
+            root.display(),
+            path.display(),
+            canonical.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let links = aegis_common::win32::hard_link_count(path)
+            .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+        if links > 1 {
+            return Err(format!(
+                "refusing to repair {}: it has {links} hard links, so an ACL reset could affect a file outside {}; inspect and remove it",
+                path.display(),
+                root.display()
+            ));
+        }
+    }
+
+    reset_path_acl(path).map_err(|error| {
+        format!(
+            "refusing to use {}: failed to reset the ACL of {}: {error}; inspect and remove it",
+            root.display(),
+            path.display()
+        )
+    })?;
+    aegis_common::win32::verify_private_path(path).map_err(|error| {
+        format!(
+            "refusing to use {}: {} is still not private after resetting its ACL ({error}); inspect and remove it",
+            root.display(),
+            path.display()
+        )
+    })
+}
+
+/// Reset an entry's ACL to inherit from its parent.
+#[cfg(windows)]
+fn reset_path_acl(path: &Path) -> Result<(), String> {
+    aegis_common::win32::reset_path_acl(path)
+        .map_err(|error| format!("failed to reset the ACL of {}: {error}", path.display()))
+}
+
+/// ACL reset is a no-op on platforms without `icacls`.
+#[cfg(not(windows))]
+fn reset_path_acl(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Restrict a directory to SYSTEM and Administrators.
+///
+/// The icacls sequence lives in [`aegis_common::win32::apply_private_dacl`] so
+/// tests and production cannot drift apart.
+fn restrict_directory_acl(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        aegis_common::win32::apply_private_dacl(path).map_err(|error| {
+            format!(
+                "Aegis requires administrator privileges to restrict the ACL of {}: {error}",
+                path.display()
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+/// Map a directory error to a clear message, elevating permission problems.
+fn private_dir_error(error: &std::io::Error, dir: &Path) -> String {
+    if error.kind() == ErrorKind::PermissionDenied {
+        format!(
+            "Aegis requires administrator privileges: cannot use the private directory {}: {error}",
+            dir.display()
+        )
+    } else {
+        format!(
+            "failed to prepare the private directory {}: {error}",
+            dir.display()
+        )
+    }
+}
+
+/// Whether the test-only ACL bypass is active (debug builds only).
+fn insecure_private_directory_allowed() -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    std::env::var_os(TEST_ALLOW_INSECURE_QUARANTINE_ENV)
+        .is_some_and(|value| !value.is_empty() && value.to_str() != Some("0"))
+}
+
+// ---------------------------------------------------------------------------
+// Audit command
+// ---------------------------------------------------------------------------
+
+/// Run `aegis audit verify`.
+fn audit_verify(config: &Config) -> CliExitCode {
+    match run_audit_verify(config) {
+        Ok(()) => CliExitCode::Success,
+        Err(error) => {
+            eprintln!("audit verification failed: {error}");
+            CliExitCode::Error
+        }
+    }
+}
+
+/// Verify the whole audit chain.
+fn run_audit_verify(config: &Config) -> Result<(), String> {
+    ensure_private_directory(&config.key_dir(), &config.data_dir)?;
+    let key = AuditLog::load_or_create_key(&audit_key_path(config))
+        .map_err(|error| format!("failed to load the audit key: {error}"))?;
+    let verification = AuditLog::verify(&config.audit_dir(), &key)
+        .map_err(|error| format!("audit chain verification failed: {error}"))?;
+    println!(
+        "audit chain verified: {} record(s), last sequence {}",
+        verification.records, verification.last_sequence
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/// Render the per-file report, quarantine actions, exclusions and summary.
+fn render_run(run: &ScanRun) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "scan mode: {} ({} root(s))",
+        run.mode,
+        run.roots.len()
+    );
+    for root in &run.roots {
+        let _ = writeln!(output, "  root: {}", sanitize(&root.display().to_string()));
+    }
+
+    for entry in &run.entries {
+        match (&entry.report, &entry.exclusion) {
+            (Some(report), _) => {
+                render_file(&mut output, report);
+                if entry.outcome == EntryOutcome::Cached {
+                    let _ = writeln!(output, "  cache: reused a complete scan-cache entry");
+                }
+            }
+            (None, Some(pattern)) => {
+                let _ = writeln!(
+                    output,
+                    "{}: excluded (pattern: {})",
+                    sanitize(&entry.path.display().to_string()),
+                    sanitize(pattern)
+                );
+            }
+            (None, None) => {}
+        }
+    }
+
+    for record in &run.quarantined {
+        let _ = writeln!(
+            output,
+            "quarantined: {} -> item {}",
+            sanitize(&record.path.display().to_string()),
+            record.item_id
+        );
+    }
+
+    let summary = summarize(run);
+    let _ = writeln!(
+        output,
+        "summary: {} file(s), {} malicious, {} suspicious, {} clean, {} unknown, {} incomplete, {} excluded, {} cached",
+        summary.files,
+        summary.malicious,
+        summary.suspicious,
+        summary.clean,
+        summary.unknown,
+        summary.incomplete,
+        summary.excluded,
+        summary.cached
+    );
+
+    for (pattern, hits) in &run.exclusion_hits {
+        let _ = writeln!(output, "exclusion: {} -> {hits} hit(s)", sanitize(pattern));
+    }
+    for warning in &run.warnings {
         let _ = writeln!(output, "warning: {}", sanitize(warning));
     }
     output
@@ -277,6 +2013,76 @@ fn render_file(output: &mut String, file: &FileReport) {
     for error in &file.errors {
         let _ = writeln!(output, "  error: {}", sanitize(error));
     }
+}
+
+/// Render the JSON report.
+fn report_json(run: &ScanRun) -> serde_json::Value {
+    let summary = summarize(run);
+    let files: Vec<serde_json::Value> = run.entries.iter().map(entry_json).collect();
+    json!({
+        "mode": run.mode,
+        "roots": run.roots.iter().map(|root| root.display().to_string()).collect::<Vec<_>>(),
+        "exclusions": run.exclusions,
+        "exclusion_hits": run.exclusion_hits,
+        "files": files,
+        "quarantined": run
+            .quarantined
+            .iter()
+            .map(|record| json!({
+                "path": record.path.display().to_string(),
+                "item_id": record.item_id,
+            }))
+            .collect::<Vec<_>>(),
+        "warnings": run.warnings,
+        "summary": {
+            "files": summary.files,
+            "malicious": summary.malicious,
+            "suspicious": summary.suspicious,
+            "clean": summary.clean,
+            "unknown": summary.unknown,
+            "incomplete": summary.incomplete,
+            "excluded": summary.excluded,
+            "cached": summary.cached,
+        },
+    })
+}
+
+/// Render one entry of the JSON report.
+fn entry_json(entry: &ScannedEntry) -> serde_json::Value {
+    match (&entry.report, &entry.exclusion) {
+        (Some(report), _) => json!({
+            "path": report.path.display().to_string(),
+            "status": status_label(report.status),
+            "verdict": verdict_label(report.verdict),
+            "sha256": report.sha256.map(|digest| digest.to_hex()),
+            "size": report.size,
+            "cached": entry.outcome == EntryOutcome::Cached,
+            "detections": report.detections,
+            "errors": report.errors,
+        }),
+        (None, Some(pattern)) => json!({
+            "path": entry.path.display().to_string(),
+            "status": "excluded",
+            "exclusion": pattern,
+        }),
+        (None, None) => json!({
+            "path": entry.path.display().to_string(),
+            "status": "unknown",
+        }),
+    }
+}
+
+/// Write the JSON report to `path`.
+fn write_json_report(path: &Path, run: &ScanRun) -> Result<(), String> {
+    let json = report_json(run);
+    let text = serde_json::to_string_pretty(&json)
+        .map_err(|error| format!("failed to render the JSON report: {error}"))?;
+    std::fs::write(path, format!("{text}\n")).map_err(|error| {
+        format!(
+            "failed to write the JSON report to {}: {error}",
+            path.display()
+        )
+    })
 }
 
 /// Escape control and format characters in untrusted text.
@@ -327,6 +2133,39 @@ fn verdict_label(verdict: Verdict) -> &'static str {
     }
 }
 
+/// Rank of a verdict, strongest last: Malicious > Suspicious > Unknown > Clean.
+fn verdict_rank(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Clean => 0,
+        Verdict::Unknown => 1,
+        Verdict::Suspicious => 2,
+        Verdict::Malicious => 3,
+    }
+}
+
+/// The stronger of two verdicts; a cache refresh must never downgrade one.
+fn stronger_verdict(left: Verdict, right: Verdict) -> Verdict {
+    if verdict_rank(left) >= verdict_rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
+/// Verdict for a digest-only cache refresh.
+///
+/// A digest re-check cannot prove a file clean: with no new detections it
+/// returns `Unknown`. The previous verdict stays valid because the content
+/// detectors' inputs did not change, so it is kept instead of caching
+/// `Unknown` as a complete result.
+fn refreshed_verdict(previous: Verdict, recheck: Verdict, recheck_detections: usize) -> Verdict {
+    if recheck_detections == 0 && recheck == Verdict::Unknown {
+        previous
+    } else {
+        stronger_verdict(previous, recheck)
+    }
+}
+
 fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::Info => "info",
@@ -337,13 +2176,17 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-fn source_label(source: aegis_common::DetectionSource) -> &'static str {
+fn source_label(source: DetectionSource) -> &'static str {
     match source {
-        aegis_common::DetectionSource::Hash => "hash",
-        aegis_common::DetectionSource::Yara => "yara",
-        aegis_common::DetectionSource::Heuristic => "heuristic",
+        DetectionSource::Hash => "hash",
+        DetectionSource::Yara => "yara",
+        DetectionSource::Heuristic => "heuristic",
     }
 }
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
 
 /// Resolve the configuration.
 ///
@@ -402,20 +2245,147 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn parses_scan_with_path() {
-        let cli = Cli::try_parse_from(["aegis", "scan", "samples"]).expect("scan should parse");
+    fn scan_args(cli: Cli) -> ScanArgs {
         match cli.command {
-            Command::Scan { path } => assert_eq!(path, PathBuf::from("samples")),
+            Command::Scan(args) => args,
             other => panic!("expected scan command, got {other:?}"),
         }
     }
 
     #[test]
-    fn rejects_scan_without_path() {
-        let error = Cli::try_parse_from(["aegis", "scan"]).expect_err("scan requires a path");
+    fn parses_scan_with_path_as_custom_mode() {
+        let args = scan_args(Cli::try_parse_from(["aegis", "scan", "samples"]).expect("scan"));
+        assert_eq!(args.paths, vec![PathBuf::from("samples")]);
+        assert!(!args.quick);
+        assert!(!args.full);
+    }
+
+    #[test]
+    fn parses_repeated_path_flags() {
+        let args = scan_args(
+            Cli::try_parse_from(["aegis", "scan", "--path", "one", "--path", "two"]).expect("scan"),
+        );
+        assert_eq!(args.path, vec![PathBuf::from("one"), PathBuf::from("two")]);
+        assert!(args.paths.is_empty());
+    }
+
+    #[test]
+    fn parses_quick_and_full_modes() {
+        let quick = scan_args(Cli::try_parse_from(["aegis", "scan", "--quick"]).expect("quick"));
+        assert!(quick.quick);
+        let full = scan_args(Cli::try_parse_from(["aegis", "scan", "--full"]).expect("full"));
+        assert!(full.full);
+        assert!(!full.resume);
+        let resume = scan_args(
+            Cli::try_parse_from(["aegis", "scan", "--full", "--resume"]).expect("resume"),
+        );
+        assert!(resume.resume);
+    }
+
+    #[test]
+    fn parses_scan_options() {
+        let args = scan_args(
+            Cli::try_parse_from([
+                "aegis",
+                "scan",
+                "samples",
+                "--exclude",
+                "**\\node_modules\\**",
+                "--exclude",
+                "*.tmp",
+                "--quarantine",
+                "--report",
+                "report.json",
+            ])
+            .expect("scan with options"),
+        );
+        assert_eq!(args.exclude.len(), 2);
+        assert!(args.quarantine);
+        assert_eq!(args.report, Some(PathBuf::from("report.json")));
+    }
+
+    #[test]
+    fn rejects_scan_without_path_or_mode() {
+        let error = Cli::try_parse_from(["aegis", "scan"]).expect_err("scan needs a mode");
         assert_eq!(error.kind(), ClapErrorKind::MissingRequiredArgument);
         assert_eq!(error.exit_code(), i32::from(CliExitCode::Usage.code()));
+    }
+
+    #[test]
+    fn rejects_conflicting_scan_modes() {
+        for argv in [
+            vec!["aegis", "scan", "--quick", "--full"],
+            vec!["aegis", "scan", "--quick", "samples"],
+            vec!["aegis", "scan", "--full", "--path", "samples"],
+        ] {
+            let error = Cli::try_parse_from(argv).expect_err("conflicting modes must be rejected");
+            assert_eq!(error.exit_code(), i32::from(CliExitCode::Usage.code()));
+        }
+    }
+
+    #[test]
+    fn rejects_resume_without_full() {
+        let error = Cli::try_parse_from(["aegis", "scan", "samples", "--resume"])
+            .expect_err("resume requires --full");
+        assert_eq!(error.exit_code(), i32::from(CliExitCode::Usage.code()));
+    }
+
+    #[test]
+    fn rejects_no_exclusions_with_exclude() {
+        let error = Cli::try_parse_from([
+            "aegis",
+            "scan",
+            "samples",
+            "--no-exclusions",
+            "--exclude",
+            "*.tmp",
+        ])
+        .expect_err("contradictory exclusion flags");
+        assert_eq!(error.exit_code(), i32::from(CliExitCode::Usage.code()));
+    }
+
+    #[test]
+    fn parses_quarantine_subcommands() {
+        assert!(matches!(
+            Cli::try_parse_from(["aegis", "quarantine", "list"])
+                .expect("list")
+                .command,
+            Command::Quarantine {
+                command: QuarantineCommand::List
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "aegis",
+            "quarantine",
+            "restore",
+            "abc",
+            "--to",
+            "dest",
+            "--yes",
+        ])
+        .expect("restore");
+        match cli.command {
+            Command::Quarantine {
+                command: QuarantineCommand::Restore { id, to, yes },
+            } => {
+                assert_eq!(id, "abc");
+                assert_eq!(to, Some(PathBuf::from("dest")));
+                assert!(yes);
+            }
+            other => panic!("expected restore, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_audit_verify() {
+        assert!(matches!(
+            Cli::try_parse_from(["aegis", "audit", "verify"])
+                .expect("audit verify")
+                .command,
+            Command::Audit {
+                command: AuditCommand::Verify
+            }
+        ));
     }
 
     #[test]
@@ -459,43 +2429,54 @@ mod tests {
         }
     }
 
-    fn report(files: Vec<FileReport>) -> ScanReport {
-        ScanReport {
-            files,
-            excluded_reparse_points: 0,
-            warnings: Vec::new(),
+    fn run_with(files: Vec<FileReport>) -> ScanRun {
+        ScanRun {
+            entries: files.into_iter().map(ScannedEntry::from_report).collect(),
+            ..ScanRun::default()
         }
     }
 
     #[test]
-    fn exit_code_priority_is_malicious_then_incomplete_then_success() {
-        let clean = report(vec![report_file(ScanStatus::Complete, Verdict::Clean)]);
-        assert_eq!(exit_code_for(&clean), CliExitCode::Success);
+    fn exit_code_priority_is_failure_then_malicious_then_incomplete_then_success() {
+        let clean = run_with(vec![report_file(ScanStatus::Complete, Verdict::Clean)]);
+        assert_eq!(clean.exit_code(), CliExitCode::Success);
 
-        let suspicious = report(vec![report_file(ScanStatus::Complete, Verdict::Suspicious)]);
-        assert_eq!(exit_code_for(&suspicious), CliExitCode::Success);
+        let suspicious = run_with(vec![report_file(ScanStatus::Complete, Verdict::Suspicious)]);
+        assert_eq!(suspicious.exit_code(), CliExitCode::Success);
 
-        let empty = report(Vec::new());
-        assert_eq!(exit_code_for(&empty), CliExitCode::Success);
+        let empty = run_with(Vec::new());
+        assert_eq!(empty.exit_code(), CliExitCode::Success);
 
-        let skipped = report(vec![report_file(ScanStatus::Skipped, Verdict::Unknown)]);
-        assert_eq!(exit_code_for(&skipped), CliExitCode::Incomplete);
+        let skipped = run_with(vec![report_file(ScanStatus::Skipped, Verdict::Unknown)]);
+        assert_eq!(skipped.exit_code(), CliExitCode::Incomplete);
 
-        let partial = report(vec![report_file(ScanStatus::Partial, Verdict::Unknown)]);
-        assert_eq!(exit_code_for(&partial), CliExitCode::Incomplete);
+        let partial = run_with(vec![report_file(ScanStatus::Partial, Verdict::Unknown)]);
+        assert_eq!(partial.exit_code(), CliExitCode::Incomplete);
 
-        let malicious = report(vec![report_file(ScanStatus::Complete, Verdict::Malicious)]);
-        assert_eq!(exit_code_for(&malicious), CliExitCode::ThreatDetected);
+        let malicious = run_with(vec![report_file(ScanStatus::Complete, Verdict::Malicious)]);
+        assert_eq!(malicious.exit_code(), CliExitCode::ThreatDetected);
 
-        let malicious_and_incomplete = report(vec![
+        let malicious_and_incomplete = run_with(vec![
             report_file(ScanStatus::Skipped, Verdict::Unknown),
             report_file(ScanStatus::Complete, Verdict::Malicious),
         ]);
         assert_eq!(
-            exit_code_for(&malicious_and_incomplete),
+            malicious_and_incomplete.exit_code(),
             CliExitCode::ThreatDetected,
             "a malicious detection must win over an incomplete scan"
         );
+
+        let failed = ScanRun {
+            quarantine_failed: true,
+            ..run_with(vec![report_file(ScanStatus::Complete, Verdict::Malicious)])
+        };
+        assert_eq!(failed.exit_code(), CliExitCode::Error);
+
+        let root_failed = ScanRun {
+            root_failed: true,
+            ..run_with(Vec::new())
+        };
+        assert_eq!(root_failed.exit_code(), CliExitCode::Error);
     }
 
     #[test]
@@ -506,11 +2487,11 @@ mod tests {
             name: "Test.Rule".to_owned(),
             severity: Severity::High,
             confidence: aegis_common::Confidence::new(80),
-            source: aegis_common::DetectionSource::Yara,
+            source: DetectionSource::Yara,
             description: "mock detection".to_owned(),
         }];
         let skipped = report_file(ScanStatus::Skipped, Verdict::Unknown);
-        let rendered = render_report(&report(vec![malicious, skipped]));
+        let rendered = render_run(&run_with(vec![malicious, skipped]));
 
         assert!(rendered.contains("complete / malicious"), "{rendered}");
         assert!(rendered.contains("skipped / unknown"), "{rendered}");
@@ -526,9 +2507,53 @@ mod tests {
     }
 
     #[test]
+    fn rendered_report_marks_excluded_and_cached_entries() {
+        let mut run = run_with(vec![report_file(ScanStatus::Complete, Verdict::Clean)]);
+        run.entries.push(ScannedEntry {
+            path: PathBuf::from("ignored.bin"),
+            outcome: EntryOutcome::Excluded,
+            report: None,
+            exclusion: Some("**\\ignored.bin".to_owned()),
+        });
+        run.exclusion_hits.insert("**\\ignored.bin".to_owned(), 1);
+        if let Some(entry) = run.entries.first_mut() {
+            entry.outcome = EntryOutcome::Cached;
+        }
+
+        let rendered = render_run(&run);
+        assert!(
+            rendered.contains("ignored.bin: excluded (pattern: **\\ignored.bin)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("cache: reused"), "{rendered}");
+        assert!(rendered.contains("1 excluded, 1 cached"), "{rendered}");
+    }
+
+    #[test]
+    fn json_report_serializes_excluded_and_scanned_entries() {
+        let mut run = run_with(vec![report_file(ScanStatus::Complete, Verdict::Clean)]);
+        run.mode = "custom".to_owned();
+        run.entries.push(ScannedEntry {
+            path: PathBuf::from("ignored.bin"),
+            outcome: EntryOutcome::Excluded,
+            report: None,
+            exclusion: Some("*.bin".to_owned()),
+        });
+        let json = report_json(&run);
+        assert_eq!(json["mode"], "custom");
+        assert_eq!(json["files"][0]["status"], "complete");
+        assert_eq!(json["files"][0]["verdict"], "clean");
+        assert_eq!(json["files"][1]["status"], "excluded");
+        assert_eq!(json["files"][1]["exclusion"], "*.bin");
+        assert_eq!(json["summary"]["files"], 2);
+        assert_eq!(json["summary"]["excluded"], 1);
+    }
+
+    #[test]
     fn run_scan_of_a_missing_path_is_an_error() {
-        // Give the engine a real database and manifest, so the only possible
-        // failure left is the missing scan path itself.
+        // Give the engine a real database and manifest, and keep the data
+        // directory in the temp dir, so the only possible failure left is the
+        // missing scan path itself.
         let dir = tempfile::tempdir().expect("temporary directory");
         let database = dir.path().join("signatures.db");
         let manifest = aegis_detection::bootstrap::sidecar_manifest_path(&database);
@@ -536,6 +2561,7 @@ mod tests {
             .build_with_manifest(&database, &manifest)
             .expect("build signature database");
         let config = Config {
+            data_dir: dir.path().join("data"),
             signature_db: Some(database),
             ..Config::default()
         };
@@ -575,11 +2601,11 @@ mod tests {
             name: "Name\nInjected".to_owned(),
             severity: Severity::High,
             confidence: aegis_common::Confidence::new(80),
-            source: aegis_common::DetectionSource::Yara,
+            source: DetectionSource::Yara,
             description: "desc\0with nul".to_owned(),
         }];
 
-        let rendered = render_report(&report(vec![file]));
+        let rendered = render_run(&run_with(vec![file]));
         assert!(!rendered.contains('\u{1b}'), "raw ESC leaked: {rendered}");
         assert!(!rendered.contains('\0'), "raw NUL leaked: {rendered}");
         assert!(rendered.contains("Name\\nInjected"), "{rendered}");
@@ -632,5 +2658,380 @@ mod tests {
 
         let error = load_config(Some(&path)).expect_err("a malformed configuration is an error");
         assert!(error.contains("broken.json"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn content_inputs_hash_tracks_nested_rule_changes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let rules = dir.path().join("rules");
+        let nested = rules.join("nested");
+        std::fs::create_dir_all(&nested).expect("rules directory");
+        let rule = nested.join("rule.yar");
+        std::fs::write(&rule, b"rule one { condition: true }").expect("rule file");
+        let config = Config {
+            yara_rules_dir: Some(rules),
+            ..Config::default()
+        };
+
+        let before = content_inputs_hash(&config);
+        assert_eq!(
+            before,
+            content_inputs_hash(&config),
+            "the hash must be deterministic"
+        );
+
+        std::fs::write(&rule, b"rule one { condition: false }").expect("rule file");
+        let changed = content_inputs_hash(&config);
+        assert_ne!(
+            before, changed,
+            "changed rule contents must invalidate the cache"
+        );
+
+        std::fs::write(nested.join("added.yara"), b"rule two { condition: true }")
+            .expect("rule file");
+        assert_ne!(
+            changed,
+            content_inputs_hash(&config),
+            "a new rule in a subdirectory must invalidate the cache"
+        );
+    }
+
+    #[test]
+    fn stronger_verdict_never_downgrades() {
+        assert_eq!(
+            stronger_verdict(Verdict::Clean, Verdict::Suspicious),
+            Verdict::Suspicious
+        );
+        assert_eq!(
+            stronger_verdict(Verdict::Unknown, Verdict::Clean),
+            Verdict::Unknown
+        );
+        assert_eq!(
+            stronger_verdict(Verdict::Suspicious, Verdict::Malicious),
+            Verdict::Malicious
+        );
+        assert_eq!(
+            stronger_verdict(Verdict::Malicious, Verdict::Unknown),
+            Verdict::Malicious
+        );
+    }
+
+    #[test]
+    fn empty_digest_recheck_keeps_the_previous_verdict() {
+        // No new detections: the digest-only re-check is Unknown, so the old
+        // verdict must be kept rather than cached as Unknown.
+        assert_eq!(
+            refreshed_verdict(Verdict::Clean, Verdict::Unknown, 0),
+            Verdict::Clean
+        );
+        assert_eq!(
+            refreshed_verdict(Verdict::Malicious, Verdict::Unknown, 0),
+            Verdict::Malicious
+        );
+        // A new detection always wins.
+        assert_eq!(
+            refreshed_verdict(Verdict::Clean, Verdict::Malicious, 1),
+            Verdict::Malicious
+        );
+    }
+
+    #[test]
+    fn internal_path_check_is_component_aware() {
+        let data_dir = if cfg!(windows) {
+            PathBuf::from(r"C:\ProgramData\Aegis")
+        } else {
+            PathBuf::from("/var/lib/aegis")
+        };
+        let config = Config {
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        };
+
+        let inside = data_dir.join("quarantine").join("object.bin");
+        assert!(is_internal_path(&config, &inside));
+
+        let sibling = if cfg!(windows) {
+            PathBuf::from(r"C:\ProgramData\Aegis-Other\file.txt")
+        } else {
+            PathBuf::from("/var/lib/aegis-other/file.txt")
+        };
+        assert!(
+            !is_internal_path(&config, &sibling),
+            "a shared name prefix is not containment"
+        );
+
+        #[cfg(windows)]
+        {
+            let different_case = PathBuf::from(r"c:\programdata\AEGIS\Quarantine\object.bin");
+            assert!(
+                is_internal_path(&config, &different_case),
+                "Windows paths compare case-insensitively"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dedup_roots_drops_nested_targets() {
+        let deduped = dedup_roots(vec![
+            PathBuf::from(r"C:\Data"),
+            PathBuf::from(r"C:\Data\Sub"),
+            PathBuf::from(r"c:\data"),
+            PathBuf::from(r"C:\Other"),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![PathBuf::from(r"C:\Data"), PathBuf::from(r"C:\Other")]
+        );
+    }
+
+    #[test]
+    fn path_comparison_strips_verbatim_prefixes_and_ignores_ascii_case() {
+        assert!(same_windows_path(
+            Path::new(r"C:\ProgramData\Aegis"),
+            Path::new(r"\\?\C:\ProgramData\Aegis")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"c:\programdata\aegis\"),
+            Path::new(r"\\?\C:\ProgramData\Aegis")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"\\server\share\Aegis"),
+            Path::new(r"\\?\UNC\server\share\Aegis")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\ProgramData\Aegis"),
+            Path::new(r"C:\ProgramData\Aegis-Other")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\Data"),
+            Path::new(r"D:\Data")
+        ));
+        assert!(
+            !same_windows_path(Path::new(r"C:\Data\Sub"), Path::new(r"C:\Data")),
+            "a child is not the same path as its parent"
+        );
+    }
+
+    /// Plant an arbitrary ACE on a path for a test (never used by production).
+    #[cfg(windows)]
+    fn plant_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let icacls = PathBuf::from(system_root)
+            .join("System32")
+            .join("icacls.exe");
+        let status = std::process::Command::new(icacls)
+            .arg(path)
+            .args(args)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("icacls {args:?} failed"))
+        }
+    }
+    /// Create an NTFS directory junction; available to standard users, unlike
+    /// directory symlinks. Returns `false` when the platform refuses.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_redirected_directory_is_rejected() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("link");
+        assert!(
+            create_junction(&link, target.path()),
+            "junction creation is required for this test"
+        );
+
+        let error = reject_redirected_path(&link).expect_err("a junction must be rejected");
+        assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_named_path_is_not_treated_as_a_redirect() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let long = dir.path().join("Aegis Long Directory Name");
+        std::fs::create_dir_all(&long).expect("create long directory");
+        let short = aegis_common::win32::short_path(&long).expect("short path query");
+        if short
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&long.to_string_lossy())
+        {
+            panic!(
+                "8.3 short names are disabled on this volume; the short-name redirect check cannot be verified"
+            );
+        }
+
+        reject_redirected_path(&short)
+            .expect("an 8.3 short name is not a junction or reparse point");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_in_an_ancestor_is_rejected() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("link");
+        assert!(
+            create_junction(&link, target.path()),
+            "junction creation is required for this test"
+        );
+        let nested = link.join("nested");
+        std::fs::create_dir(&nested).expect("nested directory");
+
+        let error = reject_redirected_path(&nested)
+            .expect_err("a junction in an ancestor must be rejected");
+        assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "symlink creation may be denied on Windows; CI runs ignored tests"]
+    fn symlink_in_an_ancestor_is_rejected() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("link");
+        std::os::windows::fs::symlink_dir(target.path(), &link)
+            .expect("this test requires symlink creation rights");
+        let nested = link.join("nested");
+        std::fs::create_dir(&nested).expect("nested directory");
+
+        let error =
+            reject_redirected_path(&nested).expect_err("a symlink in an ancestor must be rejected");
+        assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_swapped_in_after_a_check_is_detected_on_recheck() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path().join("data");
+        std::fs::create_dir(&path).expect("data directory");
+        reject_redirected_path(&path).expect("a real directory is accepted");
+
+        // Swap the directory for a junction, as an attacker would between the
+        // check and the next use.
+        std::fs::remove_dir(&path).expect("remove directory");
+        assert!(
+            create_junction(&path, target.path()),
+            "junction creation is required for this test"
+        );
+
+        let error =
+            reject_redirected_path(&path).expect_err("the swapped junction must be detected");
+        assert!(error.contains("data"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_reparse_child_fails_closed() {
+        let target = tempfile::tempdir().expect("target directory");
+        let root = tempfile::tempdir().expect("temporary directory");
+        let link = root.path().join("planted");
+        assert!(
+            create_junction(&link, target.path()),
+            "junction creation is required for this test"
+        );
+
+        let error = secure_existing_children(root.path())
+            .expect_err("a pre-existing junction must fail closed");
+        assert!(error.contains("planted"), "unexpected error: {error}");
+        assert!(error.contains("reparse point"), "unexpected error: {error}");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the junction must be refused, never deleted or followed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_user_owned_child_is_refused() {
+        // No administrator rights are needed: resetting the ACL of a file the
+        // user owns succeeds, but the owner stays the user, so it is refused
+        // instead of being silently accepted.
+        let root = tempfile::tempdir().expect("temporary directory");
+        let child = root.path().join("planted.bin");
+        std::fs::write(&child, b"planted").expect("planted child");
+
+        let error =
+            secure_existing_children(root.path()).expect_err("a user-owned child must be refused");
+        assert!(error.contains("planted.bin"), "unexpected error: {error}");
+        assert!(
+            error.contains("still not private"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires administrator rights; CI runs ignored tests"]
+    fn provisioning_repairs_a_permissive_existing_child() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().join("data");
+        std::fs::create_dir_all(&root).expect("data directory");
+        let child = root.join("planted.bin");
+        std::fs::write(&child, b"planted").expect("planted child");
+
+        // Administrator-owned but explicitly world-writable, like a child
+        // planted before the first elevated run.
+        plant_icacls(&child, &["/setowner", "*S-1-5-32-544"]).expect("set owner");
+        plant_icacls(&child, &["/grant", "*S-1-1-0:(F)"]).expect("grant Everyone");
+        aegis_common::win32::verify_private_path(&child)
+            .expect_err("the planted child starts insecure");
+
+        ensure_private_directory(&root, temp.path())
+            .expect("provisioning repairs the planted child");
+
+        aegis_common::win32::verify_private_path(&child)
+            .expect("the child inherits the private parent DACL");
+    }
+
+    #[test]
+    fn provisioning_outside_the_data_directory_is_refused() {
+        let data = tempfile::tempdir().expect("data directory");
+        let outside = tempfile::tempdir().expect("outside directory");
+        let target = outside.path().join("planted");
+
+        let error = ensure_private_directory(&target, data.path())
+            .expect_err("a path outside the data directory must be refused");
+        assert!(
+            error.contains("outside Aegis's data directory"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires administrator rights; CI runs ignored tests"]
+    fn provisioning_clears_explicit_and_inherited_aces() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let parent = temp.path().join("parent");
+        let root = parent.join("data");
+        std::fs::create_dir_all(&root).expect("data directory");
+
+        // An inherited permissive ACE from the parent ...
+        plant_icacls(&parent, &["/grant", "*S-1-1-0:(OI)(CI)F"]).expect("grant inherited");
+        // ... plus an explicit permissive ACE on the child itself.
+        plant_icacls(&root, &["/grant", "*S-1-1-0:(F)"]).expect("grant explicit");
+        aegis_common::win32::verify_private_path(&root).expect_err("starts insecure");
+
+        ensure_private_directory(&root, temp.path()).expect("provisioning must end private");
+
+        aegis_common::win32::verify_private_path(&root).expect("private after provisioning");
     }
 }

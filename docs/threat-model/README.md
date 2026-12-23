@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-This document describes the assets, trust boundaries, attacker profiles and threats for Aegis AV, and records which mitigations are planned. It is a living design document: it covers the whole planned product, but most controls are **planned**, because M1 contains the workspace, shared types, the CLI and the on-demand detection engine only.
+This document describes the assets, trust boundaries, attacker profiles and threats for Aegis AV, and records which mitigations are planned. It is a living design document: it covers the whole planned product, but most controls are **planned** or **partial**, because only on-demand detection (M1) is complete and M2 (scanner and quarantine) is in progress.
 
 **What M1 covers:**
 
@@ -12,7 +12,9 @@ This document describes the assets, trust boundaries, attacker profiles and thre
 - A scanner with a deterministic walker (reparse-point policy) and a CLI (`aegis version`, `aegis config check`, `aegis scan <path>` with exit codes 0/1/2/3/4/5).
 - Workspace lint policy that denies `unsafe_code`.
 
-**What does not exist yet:** the Windows service, named-pipe IPC, quarantine, update manager, real-time protection, kernel driver, dashboard and installer. Threats against those components are analyzed as design intent and are marked `Planned (Mx)`.
+**What M2 adds (in progress):** quick/full/custom scan targets, exclusions, the identity-based scan cache, encrypted quarantine with restore and purge, and the HMAC-chained audit log. These are designed and their interfaces and shared types exist in the tree; the implementations are landing in parallel, so their controls are marked `Partial (M2)` until code and tests are complete. The Windows service and named-pipe IPC remain M3.
+
+**What does not exist yet:** the Windows service, named-pipe IPC, the update manager, real-time protection, kernel driver, dashboard and installer. Threats against those components are analyzed as design intent and are marked `Planned (Mx)`.
 
 ## How to read the threat tables
 
@@ -71,11 +73,11 @@ Honest limits: Aegis cannot fully defend against AP3 or AP7 with user-mode compo
 
 | Area | Document | IDs | Highest-risk themes |
 |---|---|---|---|
-| Service foundation: privileges, config, logs, audit | [foundation.md](foundation.md) | CFG-1…CFG-12 | Service loading user-writable config; log path abuse; audit tampering |
+| Service foundation: privileges, config, logs, audit | [foundation.md](foundation.md) | CFG-1…CFG-16 | Service loading user-writable config; log path abuse; exclusion abuse; audit tampering; cache poisoning; quarantine ACLs |
 | IPC between CLI/UI and service | [ipc.md](ipc.md) | IPC-1…IPC-12 | Named-pipe squatting and impersonation; unauthorized privileged actions; replay |
-| Quarantine and restore | [quarantine.md](quarantine.md) | Q-1…Q-13 | Path traversal; TOCTOU; restoring malware; store ACLs and integrity |
+| Quarantine and restore | [quarantine.md](quarantine.md) | Q-1…Q-18 | Path traversal; TOCTOU; restoring malware; store ACLs and integrity; protected paths; key compromise; purge data loss |
 | Updates and update channel | [updates.md](updates.md) | UPD-1…UPD-13 | Signature verification; rollback/downgrade; atomic apply; metadata tampering |
-| Parsers of untrusted files | [parsers.md](parsers.md) | PAR-1…PAR-14 | Memory corruption; zip bombs; malformed PE/YARA; fuzzing and size limits |
+| Parsers of untrusted files | [parsers.md](parsers.md) | PAR-1…PAR-16 | Memory corruption; zip bombs; malformed PE/YARA; quarantine metadata and audit records; fuzzing and size limits |
 
 ## Cross-cutting assumptions
 
@@ -94,7 +96,8 @@ Honest limits: Aegis cannot fully defend against AP3 or AP7 with user-mode compo
 | Config and data paths are user-controlled in development | Only the current-directory `aegis.json` default is cwd-relative; `data_dir` defaults to an absolute path (`%PROGRAMDATA%\Aegis` on Windows) but is not yet ACL-protected. Convenient for development, unsafe for a privileged service. | Planned (M3/M5) |
 | Signature/update trust model is not defined | No signing keys or verification code exist yet. | Planned (M5) |
 | Supply chain is not audited | No `cargo audit`/`cargo vet` gate, no signed releases yet. | Planned (M5/M7) |
-| No fuzzing harness yet | Superseded by M1: fuzz targets exist for config, PE, YARA and manifest parsing; they run as a bounded smoke job in CI. | Partially resolved in M1 |
+| No fuzzing harness yet | Superseded by M1: fuzz targets exist for config, PE, YARA and manifest parsing; they run as a bounded smoke job in CI. M2 adds targets whose bodies are still landing. | Partially resolved in M1 |
+| Quarantine, audit and scan-cache implementations are still landing | M2 work is happening in parallel: interfaces, shared types and stubs exist, and unfinished stubs fail closed with `NotImplemented` rather than pretending to work. | Partial (M2) |
 
 ## Out of scope
 

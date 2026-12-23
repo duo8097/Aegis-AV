@@ -19,6 +19,16 @@ use thiserror::Error;
 /// Default directory depth cap.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
 
+/// Hard cap on the number of entries one walk may materialize.
+///
+/// Without a cap a full-drive walk would grow the returned entry list (and the
+/// pending stack) with the whole file system. When the cap is hit the walk
+/// stops and records a [`WalkEntryKind::Unreadable`] marker explaining that
+/// the remaining tree was not enumerated, so callers report an incomplete
+/// scan instead of a clean one. The marker counts toward the cap: a walk
+/// returns at most `MAX_WALK_ENTRIES` entries.
+pub const MAX_WALK_ENTRIES: usize = 1_000_000;
+
 /// One entry produced by the walker.
 ///
 /// A path may appear more than once: a `Directory` entry can be followed by a
@@ -93,10 +103,21 @@ pub enum WalkError {
 /// excluded. Unreadable entries below the root are reported as
 /// [`WalkEntryKind::Unreadable`] instead of being silently dropped, and a
 /// directory at the depth cap is reported as [`WalkEntryKind::DepthLimit`].
+/// The walk is bounded by [`MAX_WALK_ENTRIES`]: when the cap is reached it
+/// stops and its last problem entry says so.
 ///
 /// # Errors
 /// Returns [`WalkError`] if the root cannot be inspected or read.
 pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkError> {
+    walk_with_limit(root, options, MAX_WALK_ENTRIES)
+}
+
+/// [`walk`] with an explicit entry cap, so tests can exercise the limit.
+fn walk_with_limit(
+    root: &Path,
+    options: &WalkOptions,
+    max_entries: usize,
+) -> Result<Vec<WalkEntry>, WalkError> {
     // The root is not optional: failing to resolve it is an error, unlike an
     // unreadable entry deeper in the tree.
     std::fs::symlink_metadata(root).map_err(|source| WalkError::Io {
@@ -117,6 +138,11 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((path, depth)) = stack.pop() {
+        if at_entry_limit(entries.len(), stack.len(), max_entries) {
+            entries.push(unreadable(&path, entry_limit_reason(max_entries)));
+            tracing::warn!(path = %path.display(), limit = max_entries, "walk entry limit reached");
+            break;
+        }
         let is_root = path.as_path() == root;
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -187,7 +213,10 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
                     kind: WalkEntryKind::Directory,
                 });
                 if depth < options.max_depth {
-                    push_children(&path, depth, is_root, &mut stack, &mut entries)?;
+                    if push_children(&path, depth, is_root, &mut stack, &mut entries, max_entries)?
+                    {
+                        break;
+                    }
                 } else {
                     entries.push(WalkEntry {
                         path,
@@ -219,7 +248,9 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
                 kind: WalkEntryKind::Directory,
             });
             if depth < options.max_depth {
-                push_children(&path, depth, is_root, &mut stack, &mut entries)?;
+                if push_children(&path, depth, is_root, &mut stack, &mut entries, max_entries)? {
+                    break;
+                }
             } else {
                 entries.push(WalkEntry {
                     path,
@@ -249,13 +280,17 @@ pub fn walk(root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkEr
 /// asked to scan it. Deeper failures are recorded as
 /// [`WalkEntryKind::Unreadable`] entries so the report can mark the scan
 /// incomplete instead of pretending the missing subtree was clean.
+///
+/// Returns `true` when the entry cap was reached: a marker entry was appended
+/// and the caller must stop the walk.
 fn push_children(
     path: &Path,
     depth: usize,
     is_root: bool,
     stack: &mut Vec<(PathBuf, usize)>,
     entries: &mut Vec<WalkEntry>,
-) -> Result<(), WalkError> {
+    max_entries: usize,
+) -> Result<bool, WalkError> {
     let read_dir = match std::fs::read_dir(path) {
         Ok(read_dir) => read_dir,
         Err(source) => {
@@ -266,7 +301,7 @@ fn push_children(
                 });
             }
             entries.push(unreadable(path, format!("cannot read directory: {source}")));
-            return Ok(());
+            return Ok(false);
         }
     };
 
@@ -292,9 +327,27 @@ fn push_children(
 
     let child_depth = depth.saturating_add(1);
     for name in names.into_iter().rev() {
+        if at_entry_limit(entries.len(), stack.len(), max_entries) {
+            entries.push(unreadable(path, entry_limit_reason(max_entries)));
+            tracing::warn!(path = %path.display(), limit = max_entries, "walk entry limit reached");
+            return Ok(true);
+        }
         stack.push((path.join(name), child_depth));
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Whether the walk has reached its entry cap.
+///
+/// `pending` counts queued paths that will still become entries, so the check
+/// bounds the returned list and the memory held while walking.
+fn at_entry_limit(entries: usize, pending: usize, max_entries: usize) -> bool {
+    entries.saturating_add(pending).saturating_add(1) >= max_entries.max(1)
+}
+
+/// Reason recorded when the entry cap stopped the walk.
+fn entry_limit_reason(limit: usize) -> String {
+    format!("walk entry limit ({limit}) reached; remaining entries were not enumerated")
 }
 
 /// An entry that could not be scanned, with the reason kept for the report.
@@ -794,5 +847,37 @@ mod tests {
             .collect();
         assert_eq!(inside.len(), 1, "the junction target must be walked once");
         assert_eq!(inside[0].kind, WalkEntryKind::File);
+    }
+
+    #[test]
+    fn entry_cap_is_surfaced() {
+        let dir = root_dir();
+        for index in 0..10 {
+            write_file(&dir.path().join(format!("file-{index}.txt")), b"x");
+        }
+
+        let capped = walk_with_limit(dir.path(), &policy(false), 5).expect("walk should succeed");
+        assert!(
+            capped.len() <= 5,
+            "the entry cap must bound the result, got {} entries",
+            capped.len()
+        );
+        assert!(
+            capped.iter().any(|entry| matches!(
+                &entry.kind,
+                WalkEntryKind::Unreadable(reason) if reason.contains("entry limit")
+            )),
+            "hitting the cap must be surfaced: {capped:?}"
+        );
+
+        let uncapped =
+            walk_with_limit(dir.path(), &policy(false), 1000).expect("walk should succeed");
+        assert!(
+            !uncapped.iter().any(|entry| matches!(
+                &entry.kind,
+                WalkEntryKind::Unreadable(reason) if reason.contains("entry limit")
+            )),
+            "a generous cap must not truncate: {uncapped:?}"
+        );
     }
 }

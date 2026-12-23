@@ -99,6 +99,24 @@ pub struct Config {
     /// Whether directory walks follow symbolic links, junctions and other
     /// reparse points.
     pub follow_links: bool,
+    /// Extra protected paths that are never quarantined.
+    ///
+    /// Must be absolute. The built-in protection list cannot be removed.
+    pub protected_paths_extra: Vec<PathBuf>,
+    /// Glob patterns for files and directories to exclude from scans.
+    pub exclusions: Vec<String>,
+    /// Roots scanned by a quick scan; `%VAR%` references are expanded.
+    pub quick_scan_targets: Vec<PathBuf>,
+    /// Roots scanned by a full scan. Empty means every fixed drive.
+    ///
+    /// Each entry must be absolute.
+    pub full_scan_roots: Vec<PathBuf>,
+    /// Whether a scan quarantines malicious files automatically (opt-in).
+    pub quarantine_on_detect: bool,
+    /// How long a clean scan-cache entry is trusted, in days.
+    pub cache_ttl_days: u64,
+    /// Warn when the quarantine store exceeds this size, in bytes.
+    pub quarantine_warn_bytes: u64,
 }
 
 impl Default for Config {
@@ -113,8 +131,36 @@ impl Default for Config {
             yara_rules_dir: None,
             signature_db: None,
             follow_links: false,
+            protected_paths_extra: Vec::new(),
+            exclusions: Vec::new(),
+            quick_scan_targets: default_quick_scan_targets(),
+            full_scan_roots: Vec::new(),
+            quarantine_on_detect: false,
+            cache_ttl_days: 7,
+            quarantine_warn_bytes: 1024 * 1024 * 1024,
         }
     }
+}
+
+/// Default quick-scan roots, relative to environment variables.
+///
+/// They are expanded at scan time; entries whose variable is unset or whose
+/// directory does not exist are skipped.
+fn default_quick_scan_targets() -> Vec<PathBuf> {
+    [
+        r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs\StartUp",
+        r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\StartUp",
+        r"%WINDIR%\System32\Tasks",
+        r"%TEMP%",
+        r"%WINDIR%\Temp",
+        r"%LOCALAPPDATA%\Temp",
+        r"%USERPROFILE%\Downloads",
+        r"%USERPROFILE%\Desktop",
+        r"%PROGRAMDATA%",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
 }
 
 /// Resolve the fallback data directory used by [`Config::default`].
@@ -289,7 +335,81 @@ impl Config {
             validate_contained_path("yara_rules_dir", rules_dir, false)?;
         }
 
+        for (index, path) in self.protected_paths_extra.iter().enumerate() {
+            if path.as_os_str().is_empty() || !path.is_absolute() {
+                return Err(ConfigError::Invalid(format!(
+                    "protected_paths_extra[{index}] must be an absolute path, got `{}`",
+                    path.display()
+                )));
+            }
+        }
+
+        for (index, root) in self.full_scan_roots.iter().enumerate() {
+            if root.as_os_str().is_empty() || !root.is_absolute() {
+                return Err(ConfigError::Invalid(format!(
+                    "full_scan_roots[{index}] must be an absolute path, got `{}`",
+                    root.display()
+                )));
+            }
+        }
+
+        for target in &self.quick_scan_targets {
+            if target.as_os_str().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "quick_scan_targets entries must not be empty".to_owned(),
+                ));
+            }
+        }
+
+        for pattern in &self.exclusions {
+            crate::exclusions::validate_pattern(pattern)
+                .map_err(|error| ConfigError::Invalid(format!("exclusions: {error}")))?;
+        }
+
+        if self.cache_ttl_days == 0 {
+            return Err(ConfigError::Invalid(
+                "cache_ttl_days must be greater than zero".to_owned(),
+            ));
+        }
+
+        if self.quarantine_warn_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "quarantine_warn_bytes must be greater than zero".to_owned(),
+            ));
+        }
+
         Ok(())
+    }
+
+    /// Directory containing quarantined objects and their metadata.
+    #[must_use]
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.data_dir.join("quarantine")
+    }
+
+    /// Directory containing encrypted quarantine objects.
+    #[must_use]
+    pub fn quarantine_objects_dir(&self) -> PathBuf {
+        self.quarantine_dir().join("objects")
+    }
+
+    /// Directory containing DPAPI-protected keys.
+    #[must_use]
+    pub fn key_dir(&self) -> PathBuf {
+        self.data_dir.join("keys")
+    }
+
+    /// Directory containing the append-only audit logs.
+    #[must_use]
+    pub fn audit_dir(&self) -> PathBuf {
+        self.data_dir.join("audit")
+    }
+
+    /// Path of the operational SQLite database (scan cache, sessions,
+    /// quarantine index).
+    #[must_use]
+    pub fn state_db_path(&self) -> PathBuf {
+        self.data_dir.join("state").join("aegis-state.db")
     }
 
     /// Resolve the configured log file prefix to a concrete path.

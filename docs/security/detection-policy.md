@@ -1,13 +1,14 @@
 # Detection policy
 
-How a scan result becomes a verdict and an exit code in M1. This is the
-user-facing summary of the decisions in
-[`docs/architecture/m1-detection-design.md`](../architecture/m1-detection-design.md);
-the design document is the source of truth.
+How a scan result becomes a verdict and an exit code. This is the user-facing
+summary of the decisions in
+[`docs/architecture/m1-detection-design.md`](../architecture/m1-detection-design.md)
+and [`docs/architecture/m2-scanner-quarantine-design.md`](../architecture/m2-scanner-quarantine-design.md);
+the design documents are the source of truth.
 
-Scope: local, on-demand detection (hash signatures, YARA rules, static
-heuristics, PE metadata). M1 only detects and reports. It never deletes,
-quarantines or blocks anything.
+Scope: local, on-demand scanning and remediation. M1 detects and reports only.
+M2 adds opt-in quarantine, restore and purge; a scan never quarantines unless
+`--quarantine` or `quarantine_on_detect` is set. Real-time blocking is later.
 
 ## Verdicts
 
@@ -44,6 +45,42 @@ matter its severity or confidence. This follows PLAN.md's rule that Aegis must
 not take destructive action based solely on heuristic results. Confirming a
 verdict requires a hash signature or a YARA rule.
 
+## Quarantine eligibility (M2)
+
+Quarantine removes a file from its original location, so it is narrower than
+the `Malicious` verdict and always opt-in:
+
+- Only a `Malicious` verdict is eligible.
+- At least one `Hash` or `YARA` detection must have severity `High` or
+  `Critical` **and** confidence of at least 70. YARA counts only when its
+  metadata provides that severity/confidence.
+- Heuristic-only results are never eligible, even at maximum severity and
+  confidence. `Suspicious`, `Unknown` and `Clean` are never eligible.
+- Opt-in only: `--quarantine` or `quarantine_on_detect: true`. The default is
+  off, so a scan reports without removing anything.
+
+The check is type-enforced: `QuarantineCandidate` is the only way into the
+store, so an ineligible report cannot be quarantined even by a caller that
+tries. The threshold matches the `Malicious` verdict, so quarantine only ever
+holds files that were already `Malicious` for a hash/YARA reason.
+
+## Restore and purge (M2)
+
+- Restore and purge always require explicit confirmation. `--yes` skips the
+  prompt for scripts; it does not skip the safety checks.
+- Restore never overwrites. An existing destination is refused; the content is
+  written to a temp file, hash-verified, then renamed without replace.
+- The destination must be an existing, canonical directory that is not a
+  reparse trick and not a protected path. If the original directory is gone,
+  restore is refused until `--to <existing directory>` is given.
+- Protected system locations are never a restore destination.
+- Purge deletes the encrypted object (the secure erase) and is irreversible.
+  Quarantine is not a backup: retention is indefinite until purge, and
+  `quarantine_warn_bytes` only warns before the store grows.
+
+A failed quarantine, restore or purge is a runtime error, not a scan verdict;
+it does not change the exit-code contract below.
+
 ## Complete, partial and skipped files
 
 | Status | Meaning |
@@ -65,6 +102,9 @@ Key cases:
 - Symbolic links and junctions excluded by the walk policy
   (`follow_links = false`) are informational exclusions, not `Skipped`, so a
   repository containing a symlink does not fail a scan.
+- A file matched by a configured exclusion is reported as `Excluded` (a
+  `Skipped` status), never as `Clean`. `--no-exclusions` overrides the
+  exclusions for one scan.
 
 **A skipped or partial file is never reported as `Clean`.**
 
