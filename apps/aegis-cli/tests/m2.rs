@@ -5,17 +5,10 @@
 //! destinations included - and [`guard`] panics if a path ever escapes that
 //! root. `%PROGRAMDATA%\Aegis`, the real registry, Defender and system paths
 //! are never touched. EICAR is assembled from fragments at runtime.
-//!
-//! The M2 crate workstreams (targets, exclusions, cache, quarantine, audit)
-//! land in parallel with the CLI. While one of them is still a Phase 0 stub,
-//! the affected test prints `SKIP: ...` and returns instead of failing on
-//! another workstream's unfinished code; once the stub is implemented the
-//! full assertions run.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use aegis_common::exclusions::ExclusionSet;
 use aegis_common::{Confidence, Severity};
 use aegis_signatures::{SignatureDatabaseBuilder, SignatureRecord};
 
@@ -88,19 +81,6 @@ fn assert_code(output: &Output, expected: i32) {
         stdout(output),
         stderr(output)
     );
-}
-
-/// Whether the output comes from a dependency that is still a Phase 0 stub.
-///
-/// Prints the reason and returns `true` so the caller can skip the rest of the
-/// test instead of failing on another workstream's unfinished code.
-fn blocked(output: &Output) -> bool {
-    let combined = format!("{}\n{}", stdout(output), stderr(output));
-    if combined.contains("not implemented") {
-        eprintln!("SKIP: an M2 dependency is still a Phase 0 stub:\n{combined}");
-        return true;
-    }
-    false
 }
 
 /// One isolated test environment: temp root, signature DB with EICAR, config.
@@ -207,13 +187,10 @@ fn item_id(listing: &str, path_fragment: &str) -> String {
         .unwrap_or_else(|| panic!("no quarantine item for {path_fragment} in:\n{listing}"))
 }
 
-/// Quarantine one EICAR sample and return its item id, or `None` when blocked.
-fn quarantine_sample(env: &TestEnv, name: &str) -> Option<String> {
+/// Quarantine one EICAR sample and return its item id.
+fn quarantine_sample(env: &TestEnv, name: &str) -> String {
     let sample = write_sample(env.root(), name, EICAR.as_bytes());
     let output = env.run_quarantine(&["scan", path_str(&sample), "--quarantine"]);
-    if blocked(&output) {
-        return None;
-    }
     assert_code(&output, MALICIOUS);
     assert!(
         !sample.exists(),
@@ -227,11 +204,8 @@ fn quarantine_sample(env: &TestEnv, name: &str) -> Option<String> {
     );
 
     let list = env.run_quarantine(&["quarantine", "list"]);
-    if blocked(&list) {
-        return None;
-    }
     assert_code(&list, SUCCESS);
-    Some(item_id(&stdout(&list), name))
+    item_id(&stdout(&list), name)
 }
 
 #[test]
@@ -269,6 +243,42 @@ fn repeated_path_flags_scan_every_path() {
     let rendered = stdout(&output);
     assert!(rendered.contains("first.txt"), "{rendered}");
     assert!(rendered.contains("second.txt"), "{rendered}");
+}
+
+#[test]
+fn overlapping_roots_scan_a_file_once() {
+    let env = TestEnv::new();
+    let sample = write_sample(env.root(), "eicar.com", EICAR.as_bytes());
+    let samples = env.root().join("samples");
+
+    // The file is reachable both through its directory and directly.
+    let output = env.run(&["scan", path_str(&samples), "--path", path_str(&sample)]);
+    assert_code(&output, MALICIOUS);
+    let rendered = stdout(&output);
+    assert!(
+        rendered.contains("summary: 1 file(s)"),
+        "an overlapping root must not scan the file twice:\n{rendered}"
+    );
+}
+
+#[test]
+fn quarantine_size_warning_is_reported() {
+    let env = TestEnv::new();
+    env.write_config(&serde_json::json!({
+        "data_dir": env.data_dir(),
+        "signature_db": env.root().join("signatures.db"),
+        "log_level": "error",
+        "quarantine_warn_bytes": 1,
+    }));
+    let sample = write_sample(env.root(), "eicar.com", EICAR.as_bytes());
+
+    let output = env.run_quarantine(&["scan", path_str(&sample), "--quarantine"]);
+    assert_code(&output, MALICIOUS);
+    let rendered = stdout(&output);
+    assert!(
+        rendered.contains("warning: quarantine store holds"),
+        "the configured size threshold must be reported:\n{rendered}"
+    );
 }
 
 #[test]
@@ -329,9 +339,6 @@ fn full_scan_uses_configured_roots() {
     }));
 
     let output = env.run(&["scan", "--full"]);
-    if blocked(&output) {
-        return;
-    }
     assert_code(&output, MALICIOUS);
     let rendered = stdout(&output);
     assert!(rendered.contains("scan mode: full"), "{rendered}");
@@ -343,18 +350,9 @@ fn exclusions_skip_matching_files() {
     let env = TestEnv::new();
     let samples = env.root().join("samples");
     write_sample(env.root(), "keep.txt", b"harmless keep");
-    let skipped = write_sample(env.root(), "skip.txt", b"harmless skip");
+    write_sample(env.root(), "skip.txt", b"harmless skip");
 
-    // Probe the exclusion matcher first: it is a Phase 0 stub until the
-    // exclusions workstream lands.
     let pattern = "**\\skip.txt".to_owned();
-    let probe = ExclusionSet::compile(std::slice::from_ref(&pattern))
-        .expect("the probe pattern should compile");
-    if !probe.is_excluded(&skipped) {
-        eprintln!("SKIP: exclusion matching is not implemented yet");
-        return;
-    }
-
     let output = env.run(&["scan", path_str(&samples), "--exclude", &pattern]);
     assert_code(&output, SUCCESS);
     let rendered = stdout(&output);
@@ -372,17 +370,10 @@ fn exclusions_skip_matching_files() {
 #[test]
 fn quarantine_restore_and_overwrite_refusal() {
     let env = TestEnv::new();
-    let Some(first_id) = quarantine_sample(&env, "one/eicar.com") else {
-        return;
-    };
-    let Some(second_id) = quarantine_sample(&env, "two/eicar.com") else {
-        return;
-    };
+    let first_id = quarantine_sample(&env, "one/eicar.com");
+    let second_id = quarantine_sample(&env, "two/eicar.com");
 
     let show = env.run_quarantine(&["quarantine", "show", &first_id]);
-    if blocked(&show) {
-        return;
-    }
     assert_code(&show, SUCCESS);
     assert!(
         stdout(&show).contains("sha256:"),
@@ -432,14 +423,9 @@ fn quarantine_restore_and_overwrite_refusal() {
 #[test]
 fn purge_removes_the_item() {
     let env = TestEnv::new();
-    let Some(id) = quarantine_sample(&env, "eicar.com") else {
-        return;
-    };
+    let id = quarantine_sample(&env, "eicar.com");
 
     let purge = env.run_quarantine(&["quarantine", "purge", &id, "--yes"]);
-    if blocked(&purge) {
-        return;
-    }
     assert_code(&purge, SUCCESS);
 
     let list = env.run_quarantine(&["quarantine", "list"]);
@@ -454,14 +440,9 @@ fn purge_removes_the_item() {
 #[test]
 fn audit_verify_succeeds_after_operations_and_fails_after_tampering() {
     let env = TestEnv::new();
-    if quarantine_sample(&env, "eicar.com").is_none() {
-        return;
-    }
+    quarantine_sample(&env, "eicar.com");
 
     let verify = env.run_quarantine(&["audit", "verify"]);
-    if blocked(&verify) {
-        return;
-    }
     assert_code(&verify, SUCCESS);
     assert!(
         stdout(&verify).contains("audit chain verified"),

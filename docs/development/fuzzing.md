@@ -34,19 +34,20 @@ The workspace itself stays on stable; nightly is only for the `fuzz/` crate.
 | `manifest_parse` | Arbitrary bytes | `aegis_signatures::DatabaseManifest::parse` (sidecar manifest text) | panic; allocate without bound |
 | `exclusion_pattern` | Arbitrary bytes as a UTF-8-lossy string | `aegis_common::exclusions::validate_pattern` (exclusion globs) | panic; accept an empty or all-matching pattern |
 | `registry_path` | Arbitrary bytes as a command line | `aegis_scanner::parse_registry_command` (`Run`/`RunOnce` and service `ImagePath` strings) | panic; return a path it did not strictly parse |
-| `quarantine_metadata` | Arbitrary bytes | Quarantine metadata parsing and validation (item id, original path, hash, size, status) | panic; allocate from untrusted sizes; accept an unvalidated id, hash or status |
-| `audit_record` | Arbitrary bytes | Audit record parsing and HMAC-chain verification | panic; accept a record whose chain does not verify |
-| `restore_path` | Arbitrary bytes | Restore destination/path validation (canonicalization, protected paths, overwrite refusal) | panic; accept a path that escapes the chosen directory or is protected |
+| `quarantine_metadata` | Arbitrary bytes | `aegis_quarantine::store::ObjectHeader::parse` (object header) and `parse_detection_metadata` (stored metadata JSON) | panic; allocate from untrusted sizes; accept a malformed header or metadata |
+| `audit_record` | Arbitrary bytes | `aegis_common::audit::parse_record` (record structure only; the HMAC chain is not verified here) | panic; accept a structurally invalid record |
+| `restore_path` | First line: stored original path; rest: `--to` destination | `aegis_quarantine::restore::resolve_destination` (lexical destination resolution only) | panic; resolve a path outside the chosen destination or accept a relative, `..` or device-namespace path |
 
 List them with `cargo fuzz list` (from `fuzz/`). Every new parser should get a
 target, or extend an existing one.
 
-The M2 target bodies are being filled in by their workstreams:
-`exclusion_pattern` and `registry_path` already call their parsers, while
-`quarantine_metadata`, `audit_record` and `restore_path` are wired to the
-storage, audit and restore code as it lands. A placeholder target still runs in
-CI, so adding it early keeps the loop complete without pretending it covers
-code that does not exist yet.
+Each target covers exactly what its row says. `audit_record` parses one record
+line but does not verify the HMAC chain: that needs the key and the preceding
+record, and is covered by the audit unit tests. `quarantine_metadata` parses the
+object header and the stored detection-metadata JSON, not the SQLite rows.
+`restore_path` exercises `resolve_destination` only; the canonicalization,
+reparse-point and protected-path checks happen later in `prepare_destination`
+and are covered by unit tests, not by this target.
 
 SQLite row parsing is **not** fuzzed: SQLite itself is fuzzed upstream, and our
 row mapping in `aegis-signatures` is unit-tested against tampered databases

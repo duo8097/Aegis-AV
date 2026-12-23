@@ -429,6 +429,10 @@ mod platform {
 
     /// Read one string value from the registry (read-only).
     ///
+    /// Only `REG_SZ` and `REG_EXPAND_SZ` values are returned as text. Other
+    /// value types (binary, DWORD, multi-string, ...) do not hold a single
+    /// UTF-16 string and yield `Ok(None)`, as does a missing value.
+    ///
     /// # Errors
     /// Returns the OS error if the key or value cannot be read.
     pub fn registry_string(
@@ -440,14 +444,16 @@ mod platform {
         let value_name = wide_str(value);
         let mut data = [0u8; DATA_CAPACITY];
         let mut data_len = DATA_CAPACITY as u32;
+        let mut value_type: REG_VALUE_TYPE = 0;
 
-        // SAFETY: `handle` is open; buffers and length are valid.
+        // SAFETY: `handle` is open; buffers and length are valid, and
+        // `value_type` is a valid out-parameter.
         let status = unsafe {
             RegQueryValueExW(
                 handle,
                 value_name.as_ptr(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &raw mut value_type,
                 data.as_mut_ptr(),
                 &raw mut data_len,
             )
@@ -459,7 +465,15 @@ mod platform {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        Ok(Some(utf16_bytes_to_string(&data[..data_len as usize])))
+        // Decoding arbitrary value data as UTF-16 text would turn e.g. a
+        // REG_BINARY blob into a bogus path; only the string types are text.
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return Ok(None);
+        }
+        let Some(bytes) = data.get(..data_len as usize) else {
+            return Ok(None);
+        };
+        Ok(Some(utf16_bytes_to_string(bytes)))
     }
 
     fn open_key(hive: RegistryHive, key: &str) -> io::Result<(HKEY, HKEY)> {
@@ -733,3 +747,57 @@ pub use platform::{
     open_for_quarantine, registry_string, registry_subkeys, registry_values,
     verify_private_directory,
 };
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::io::ErrorKind;
+    use std::process::{Command, Stdio};
+
+    use super::verify_private_directory;
+
+    // Well-known SIDs: SYSTEM and the Administrators group. The numeric form
+    // keeps the test independent of localized account names.
+    const SYSTEM_SID: &str = "*S-1-5-18";
+    const ADMINISTRATORS_SID: &str = "*S-1-5-32-544";
+
+    #[test]
+    fn user_owned_temp_directory_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        // A plain user-owned directory is not private; no administrator
+        // rights are needed to observe the rejection.
+        let error = verify_private_directory(dir.path())
+            .expect_err("a plain user temp directory must be rejected");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
+    fn private_administrator_directory_is_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().to_string_lossy().into_owned();
+
+        let icacls = |args: &[&str]| {
+            let status = Command::new("icacls")
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("icacls must be available");
+            assert!(status.success(), "icacls {args:?} failed");
+        };
+
+        // Owned by Administrators, no inherited ACEs, write access only for
+        // SYSTEM and Administrators.
+        icacls(&[&path, "/setowner", ADMINISTRATORS_SID]);
+        icacls(&[
+            &path,
+            "/inheritance:r",
+            "/grant:r",
+            &format!("{SYSTEM_SID}:(OI)(CI)F"),
+            &format!("{ADMINISTRATORS_SID}:(OI)(CI)F"),
+        ]);
+
+        verify_private_directory(dir.path()).expect("a private administrator DACL is accepted");
+    }
+}

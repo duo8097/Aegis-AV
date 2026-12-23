@@ -44,9 +44,9 @@ pub fn validate_pattern(pattern: &str) -> Result<(), ExclusionError> {
     if trimmed.is_empty() {
         return Err(ExclusionError::Empty);
     }
-    build_glob(trimmed)?;
+    let glob = build_glob(trimmed)?;
     let normalized = normalize_pattern(trimmed);
-    if is_bare_all(&normalized) || is_drive_prefix_only(&normalized) {
+    if is_bare_all(&normalized) || matches_every_path(&glob) || is_drive_prefix_only(&normalized) {
         return Err(ExclusionError::TooBroad(pattern.to_owned()));
     }
     Ok(())
@@ -156,6 +156,22 @@ fn is_bare_all(pattern: &str) -> bool {
     matches!(pattern, "*" | "**" | "**/*" | "*/*")
 }
 
+/// Whether `glob` matches every path the exclusion matcher can see.
+///
+/// Matching considers both the plain path and its trailing-separator form, so
+/// `**/` matches everything even though it never matches a path without a
+/// trailing separator. The check therefore requires a representative probe to
+/// match in at least one form.
+fn matches_every_path(glob: &Glob) -> bool {
+    let matcher = glob.compile_matcher();
+    ROOT_PROBES
+        .iter()
+        .chain(TOP_LEVEL_PROBES.iter())
+        .chain(FILE_PROBES.iter())
+        .chain(EXECUTABLE_PROBES.iter())
+        .all(|probe| matcher.is_match(probe) || matcher.is_match(format!("{probe}/")))
+}
+
 /// Patterns that only name a drive (`C:`, `C:\`, `C:/`).
 fn is_drive_prefix_only(pattern: &str) -> bool {
     let mut chars = pattern.chars();
@@ -255,6 +271,14 @@ const FILE_PROBES: [&str; 4] = [
     "D:/projects/app/src/main.rs",
     "//server/share/docs/report.pdf",
 ];
+/// Executable files across drives and depths: a pattern matching all of them
+/// (for example `**\*.exe`) silently disables scanning of executables.
+const EXECUTABLE_PROBES: [&str; 4] = [
+    "C:/Windows/System32/notepad.exe",
+    "C:/Users/Public/Downloads/setup.exe",
+    "D:/tools/aegis-test.exe",
+    "//server/share/deploy/installer.exe",
+];
 
 /// Collect one warning per pattern that would exclude far more than intended.
 fn collect_warnings(matcher: &GlobSet, patterns: &[String]) -> Vec<String> {
@@ -265,6 +289,8 @@ fn collect_warnings(matcher: &GlobSet, patterns: &[String]) -> Vec<String> {
             Some("it matches a drive root")
         } else if FILE_PROBES.iter().all(|probe| matches(probe)) {
             Some("it matches every file")
+        } else if EXECUTABLE_PROBES.iter().all(|probe| matches(probe)) {
+            Some("it matches every executable")
         } else if TOP_LEVEL_PROBES.iter().any(|probe| matches(probe)) {
             Some("it matches an entire top-level directory")
         } else {
@@ -317,6 +343,14 @@ mod tests {
             validate_pattern(r"**\*"),
             Err(ExclusionError::TooBroad(_))
         ));
+        // Trailing-separator and equivalent recursive forms match everything
+        // because matching also tries the path with a trailing separator.
+        for pattern in ["**/", r"**\", "**/**", "*/**"] {
+            assert!(
+                matches!(validate_pattern(pattern), Err(ExclusionError::TooBroad(_))),
+                "`{pattern}` must be rejected"
+            );
+        }
         assert!(matches!(
             validate_pattern("["),
             Err(ExclusionError::Invalid { .. })
@@ -510,6 +544,16 @@ mod tests {
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(warnings[0].contains(r"C:\**"));
         assert!(warnings[0].contains("drive root"));
+    }
+
+    #[test]
+    fn executable_wildcards_produce_warnings() {
+        let exclusions = set(&[r"**\*.exe"]);
+        let warnings = exclusions.warnings();
+
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains(r"**\*.exe"));
+        assert!(warnings[0].contains("executable"), "warnings: {warnings:?}");
     }
 
     #[test]

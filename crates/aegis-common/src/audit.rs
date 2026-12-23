@@ -49,7 +49,7 @@
 //! directory is assumed.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rand::RngCore;
@@ -359,6 +359,10 @@ impl AuditLog {
 
     fn open_inner(dir: &Path, key: &[u8; 32], rotation_limit: u64) -> Result<Self, AuditError> {
         fs::create_dir_all(dir)?;
+        // A crash during `append` can leave a partial final line. Repair it
+        // before verification; the head checkpoint still detects any loss of
+        // complete records.
+        repair_incomplete_tail(dir)?;
         let chain = verify_chain(dir, key)?;
         let (next_seq, last_mac) = match chain.last {
             Some((seq, mac)) => {
@@ -438,6 +442,13 @@ impl AuditLog {
             mac: hex_encode(&mac),
         };
         let mut line = serde_json::to_vec(&wire)?;
+        // The same limit `verify` enforces on read: never write a record that
+        // could not be verified back.
+        if line.len() > MAX_RECORD_BYTES {
+            return Err(AuditError::InvalidRecord(format!(
+                "audit record exceeds {MAX_RECORD_BYTES} bytes"
+            )));
+        }
         line.push(b'\n');
 
         let Some(segment) = self.segment.as_mut() else {
@@ -583,6 +594,54 @@ struct ChainState {
     last: Option<(u64, [u8; 32])>,
 }
 
+/// Truncate an incomplete trailing record in the active segment.
+///
+/// The log assumes a single writer, so only the active segment can end in a
+/// torn line: a crash during [`AuditLog::append`] may persist part of a record
+/// without its terminating newline. The incomplete tail is dropped and the
+/// file is synced before verification. This cannot hide real truncation:
+/// removing whole records still leaves the head checkpoint ahead of the
+/// chain, and a malformed record anywhere before the tail is still an error.
+fn repair_incomplete_tail(dir: &Path) -> Result<(), AuditError> {
+    let active = dir.join(ACTIVE_FILE);
+    let mut file = match OpenOptions::new().read(true).write(true).open(&active) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(());
+    }
+
+    // Scan backwards in bounded chunks for the last record terminator.
+    const CHUNK: usize = 64 * 1024;
+    let mut end = length;
+    let mut last_newline: Option<u64> = None;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK as u64);
+        let span = usize::try_from(end - start).map_err(|_| {
+            AuditError::InvalidRecord("audit segment offset does not fit in memory".to_owned())
+        })?;
+        let mut chunk = vec![0u8; span];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk)?;
+        if let Some(index) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            last_newline = Some(start + index as u64);
+            break;
+        }
+        end = start;
+    }
+
+    // No terminator at all means the whole file is one torn record.
+    let keep = last_newline.map_or(0, |offset| offset.saturating_add(1));
+    if keep < length {
+        file.set_len(keep)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Verify every segment in order and compare the tail with the head.
 fn verify_chain(dir: &Path, key: &[u8; 32]) -> Result<ChainState, AuditError> {
     let mut expected_seq: u64 = 1;
@@ -599,6 +658,14 @@ fn verify_chain(dir: &Path, key: &[u8; 32]) -> Result<ChainState, AuditError> {
             let read = reader.read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
+            }
+            // The writer always terminates a record with a newline, so an
+            // unterminated line is an incomplete tail. `open` repairs it; a
+            // read-only verify refuses instead of silently accepting it.
+            if line.last() != Some(&b'\n') {
+                return Err(AuditError::InvalidRecord(
+                    "incomplete trailing audit record (open the log to repair it)".to_owned(),
+                ));
             }
             while let Some(byte) = line.last() {
                 if *byte == b'\n' || *byte == b'\r' {
@@ -1155,6 +1222,90 @@ mod tests {
         assert!(matches!(
             AuditLog::verify(dir.path(), &key),
             Err(AuditError::InvalidRecord(_))
+        ));
+        // A malformed record in the middle is never repaired by open.
+        assert!(matches!(
+            AuditLog::open(dir.path(), &key),
+            Err(AuditError::InvalidRecord(_))
+        ));
+    }
+
+    #[test]
+    fn append_rejects_records_over_the_limit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = sample_key();
+        let mut log = AuditLog::open(dir.path(), &key).expect("open log");
+        let oversized = AuditEvent::Quarantined {
+            item_id: "item".to_owned(),
+            original_path: "x".repeat(MAX_RECORD_BYTES),
+            sha256: "ab".repeat(32),
+        };
+
+        assert!(matches!(
+            log.append(&oversized),
+            Err(AuditError::InvalidRecord(_))
+        ));
+        // Nothing was written or acknowledged.
+        assert_eq!(log.next_seq, 1);
+        drop(log);
+        let verification = AuditLog::verify(dir.path(), &key).expect("verify");
+        assert_eq!(verification.records, 0);
+    }
+
+    #[test]
+    fn torn_tail_is_repaired_on_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = sample_key();
+        {
+            let mut log = AuditLog::open(dir.path(), &key).expect("open log");
+            log.append(&quarantine_event(1)).expect("append");
+        }
+
+        // Simulate a crash during the next append: partial bytes without the
+        // terminating newline, and no head checkpoint update.
+        let path = active_path(dir.path());
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open segment");
+        file.write_all(b"{\"seq\":2,\"timestamp\":")
+            .expect("partial write");
+        file.sync_all().expect("sync");
+
+        // The read-only verifier refuses the incomplete tail...
+        assert!(matches!(
+            AuditLog::verify(dir.path(), &key),
+            Err(AuditError::InvalidRecord(_))
+        ));
+        // ...while open repairs it and the chain continues where it stopped.
+        {
+            let mut log = AuditLog::open(dir.path(), &key).expect("open repairs the torn tail");
+            assert_eq!(log.append(&quarantine_event(2)).expect("append"), 2);
+        }
+        let verification = AuditLog::verify(dir.path(), &key).expect("verify");
+        assert_eq!(verification.records, 2);
+        assert_eq!(verification.last_sequence, 2);
+    }
+
+    #[test]
+    fn truncating_a_complete_record_is_not_repaired() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = sample_key();
+        {
+            let mut log = AuditLog::open(dir.path(), &key).expect("open log");
+            log.append(&quarantine_event(1)).expect("append");
+            log.append(&quarantine_event(2)).expect("append");
+        }
+
+        // Cut into the second record: the tail is incomplete, but the head
+        // checkpoint proves a complete record was lost, so open must fail.
+        let path = active_path(dir.path());
+        let bytes = fs::read(&path).expect("read segment");
+        fs::write(&path, &bytes[..bytes.len() - 10]).expect("truncate segment");
+
+        assert!(matches!(
+            AuditLog::open(dir.path(), &key),
+            Err(AuditError::BrokenChain(2))
         ));
     }
 

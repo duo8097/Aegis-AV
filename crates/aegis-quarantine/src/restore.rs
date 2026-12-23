@@ -50,7 +50,8 @@ pub struct RestoreOutcome {
 ///
 /// # Errors
 /// Returns [`QuarantineError::InvalidPath`] for empty, relative, drive-relative
-/// or `..`-containing paths, device namespaces, or a path without a file name.
+/// or `..`-containing paths, device namespaces, alternate data streams,
+/// reserved device names, or a path without a file name.
 pub fn resolve_destination(
     original: &Path,
     destination: Option<&Path>,
@@ -62,6 +63,7 @@ pub fn resolve_destination(
             original.display()
         ))
     })?;
+    validate_file_name(file_name)?;
 
     match destination {
         Some(directory) => {
@@ -126,6 +128,19 @@ pub fn restore(
 
     file.sync_all()?;
     drop(file);
+
+    // The destination directory was canonicalized before the temporary file
+    // was created. Re-canonicalize it (through the temp file) now, after the
+    // write and before publishing: a junction swapped in meanwhile would have
+    // redirected the elevated restore outside the chosen directory. On a
+    // mismatch the guard below removes the temporary file.
+    let expected_directory = destination.parent().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "restore destination has no parent directory: {}",
+            destination.display()
+        ))
+    })?;
+    verify_temp_location(expected_directory, &temp_path)?;
 
     // `std::fs::rename` replaces an existing destination on Windows, so link
     // the finished file under its final name instead: creating the hard link
@@ -206,6 +221,45 @@ fn validate_untrusted_path(path: &Path, what: &str) -> Result<(), QuarantineErro
         return Err(QuarantineError::InvalidPath(format!(
             "{what} contains '..': {}",
             path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Windows device names that can never be an ordinary file name.
+///
+/// They are reserved with or without an extension (`CON.txt` still opens the
+/// console device), so the check is on the part before the first dot.
+const RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Reject the final file name if it names an alternate data stream or a
+/// reserved Windows device.
+fn validate_file_name(name: &std::ffi::OsStr) -> Result<(), QuarantineError> {
+    let text = name.to_string_lossy();
+
+    // A colon in the final component selects an alternate data stream
+    // (`sample.exe:evil`), which would write outside the intended file.
+    if text.contains(':') {
+        return Err(QuarantineError::InvalidPath(format!(
+            "file name selects an alternate data stream: {text}"
+        )));
+    }
+
+    // Windows ignores trailing spaces and everything after the first dot when
+    // resolving a device name, and is case-insensitive.
+    let stem = text
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if RESERVED_DEVICE_NAMES.contains(&stem.as_str()) {
+        return Err(QuarantineError::InvalidPath(format!(
+            "file name is a reserved Windows device name: {text}"
         )));
     }
 
@@ -301,6 +355,31 @@ fn create_temp_file(destination: &Path) -> Result<(PathBuf, File), QuarantineErr
         io::ErrorKind::AlreadyExists,
         "could not create a unique temporary restore file",
     )))
+}
+
+/// Re-verify, after the temporary file has been written, that it and its
+/// parent directory still resolve inside the expected canonical directory.
+///
+/// `canonicalize` follows junctions and reparse points, so a directory that
+/// was swapped for a junction after the initial check is detected here.
+fn verify_temp_location(expected: &Path, temp_path: &Path) -> Result<(), QuarantineError> {
+    let parent = temp_path.parent().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "temporary restore file has no parent directory: {}",
+            temp_path.display()
+        ))
+    })?;
+    let canonical_temp = simplify_verbatim(&fs::canonicalize(temp_path)?);
+    let canonical_parent = simplify_verbatim(&fs::canonicalize(parent)?);
+
+    if !canonical_temp.starts_with(expected) || !canonical_parent.starts_with(expected) {
+        return Err(QuarantineError::InvalidPath(format!(
+            "restore destination changed while writing: {} is no longer inside {}",
+            temp_path.display(),
+            expected.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Removes a temporary file when dropped.
@@ -610,6 +689,49 @@ mod tests {
             Some(Path::new(r"C:\Restored\..\Windows"))
         )
         .is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_alternate_data_streams() {
+        assert!(resolve_destination(Path::new(r"C:\Users\public\sample.bin:evil"), None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_rejects_reserved_device_names() {
+        for name in [
+            "CON", "con", "CON.txt", "NUL", "nul.log", "AUX", "PRN", "COM1", "com9.dat", "LPT1",
+        ] {
+            let path = PathBuf::from(format!(r"C:\Users\public\{name}"));
+            assert!(
+                resolve_destination(&path, None).is_err(),
+                "{name} must be rejected"
+            );
+        }
+        for name in ["CONSOLE", "COM0", "COM10", "sample.con", "auxiliary.txt"] {
+            let path = PathBuf::from(format!(r"C:\Users\public\{name}"));
+            assert!(
+                resolve_destination(&path, None).is_ok(),
+                "{name} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_temp_location_rejects_a_swapped_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let expected = temp.path().join("expected");
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir_all(&expected).expect("expected dir");
+        fs::create_dir_all(&elsewhere).expect("elsewhere dir");
+        let file = elsewhere.join(".aegis-restore.tmp");
+        fs::write(&file, b"payload").expect("temp file");
+
+        assert!(
+            verify_temp_location(&expected, &file).is_err(),
+            "a temporary file outside the expected directory must be refused"
+        );
+        assert!(verify_temp_location(&elsewhere, &file).is_ok());
     }
 
     proptest! {

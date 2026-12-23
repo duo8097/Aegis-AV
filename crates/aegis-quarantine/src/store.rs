@@ -96,6 +96,24 @@ CREATE INDEX IF NOT EXISTS quarantine_items_quarantined_at
 const SELECT_COLUMNS: &str =
     "id, original_path, sha256, size, detection_summary, quarantined_at, status";
 
+/// Open the metadata database with `synchronous = FULL`.
+///
+/// `open_state` configures `NORMAL`, which does not fsync the WAL on every
+/// commit. A quarantine row (and the object's directory entry) must be
+/// durable *before* the original file is deleted: otherwise a power loss
+/// right after the delete could lose the metadata and leave the item
+/// impossible to restore or purge. `FULL` fsyncs on commit; quarantine is a
+/// rare, explicit operation, so the cost does not matter.
+macro_rules! state_connection {
+    ($path:expr) => {{
+        let connection = aegis_database::cache::open_state($path)?;
+        connection
+            .execute_batch("PRAGMA synchronous = FULL;")
+            .map_err(map_sqlite)?;
+        connection
+    }};
+}
+
 /// State of a quarantined item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuarantineStatus {
@@ -271,7 +289,7 @@ impl QuarantineStore {
             }
         }
 
-        let connection = aegis_database::cache::open_state(state_db)?;
+        let connection = state_connection!(state_db);
         connection.execute_batch(SCHEMA).map_err(map_sqlite)?;
 
         Ok(Self {
@@ -502,7 +520,7 @@ impl QuarantineStore {
     /// # Errors
     /// Returns [`QuarantineError`] if the index cannot be read.
     pub fn list(&self) -> Result<Vec<QuarantineItem>, QuarantineError> {
-        let connection = aegis_database::cache::open_state(&self.state_db)?;
+        let connection = state_connection!(&self.state_db);
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM quarantine_items ORDER BY quarantined_at DESC, id DESC"
         );
@@ -536,7 +554,7 @@ impl QuarantineStore {
     /// Returns [`QuarantineError::NotFound`] if the id is unknown, or a
     /// database error if the index cannot be read.
     pub fn get(&self, id: &str) -> Result<QuarantineItem, QuarantineError> {
-        let connection = aegis_database::cache::open_state(&self.state_db)?;
+        let connection = state_connection!(&self.state_db);
         let sql = format!("SELECT {SELECT_COLUMNS} FROM quarantine_items WHERE id = ?1");
         let mut statement = connection.prepare(&sql).map_err(map_sqlite)?;
         let mut rows = statement.query([id]).map_err(map_sqlite)?;
@@ -589,7 +607,7 @@ impl QuarantineStore {
     /// Returns [`QuarantineError::NotFound`] for an unknown id, or a database
     /// error if the index cannot be updated.
     pub fn mark_restored(&mut self, id: &str) -> Result<(), QuarantineError> {
-        let connection = aegis_database::cache::open_state(&self.state_db)?;
+        let connection = state_connection!(&self.state_db);
         let changed = connection
             .execute(
                 "UPDATE quarantine_items SET status = 'restored' WHERE id = ?1",
@@ -620,7 +638,7 @@ impl QuarantineStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let connection = aegis_database::cache::open_state(&self.state_db)?;
+        let connection = state_connection!(&self.state_db);
         connection
             .execute(
                 "DELETE FROM quarantine_items WHERE id = ?1",
@@ -689,7 +707,7 @@ impl QuarantineStore {
                 item.size
             )))
         })?;
-        let connection = aegis_database::cache::open_state(&self.state_db)?;
+        let connection = state_connection!(&self.state_db);
         connection
             .execute(
                 "INSERT INTO quarantine_items \
@@ -711,7 +729,7 @@ impl QuarantineStore {
     }
 
     fn delete_row(&self, id: &str) -> Result<(), QuarantineError> {
-        let connection = aegis_database::cache::open_state(&self.state_db)?;
+        let connection = state_connection!(&self.state_db);
         connection
             .execute("DELETE FROM quarantine_items WHERE id = ?1", [id])
             .map_err(map_sqlite)?;
@@ -1244,6 +1262,34 @@ mod tests {
         assert_eq!(decrypted, content);
 
         assert!(fixture.store.total_size().expect("total size") > 0);
+    }
+
+    #[test]
+    fn stored_object_is_ciphertext_not_plaintext() {
+        let mut fixture = fixture([0x9a; 32]);
+        const MARKER: &[u8] = b"AEGIS-PLAINTEXT-MARKER-0123456789";
+        let mut content = MARKER.to_vec();
+        content.extend_from_slice(&[0x42; 4096]);
+
+        let file = write_sample(&fixture, "secret.bin", &content);
+        let id = fixture
+            .store
+            .quarantine(&candidate(&file, &content), &fixture.protected)
+            .expect("quarantine");
+
+        let stored = fs::read(object_path(&fixture, &id)).expect("read object");
+        assert_ne!(stored, content, "the stored object must not be plaintext");
+        assert!(
+            !stored.windows(MARKER.len()).any(|window| window == MARKER),
+            "the stored object must not contain the plaintext marker"
+        );
+
+        let mut decrypted = Vec::new();
+        fixture
+            .store
+            .decrypt_to(&id, &mut decrypted)
+            .expect("decrypt");
+        assert_eq!(decrypted, content);
     }
 
     #[test]

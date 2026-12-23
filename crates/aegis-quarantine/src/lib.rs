@@ -168,14 +168,22 @@ impl ProtectedPaths {
                     .join("Windows Defender"),
             );
         }
+        // Protect the boot/recovery trees on *every* fixed volume, not only
+        // the system drive: a second disk can hold an EFI system partition, a
+        // recovery image or a shadow-copy store. Drive enumeration failures
+        // are ignored; the Windows directory still covers the critical trees.
+        let mut volumes = aegis_common::win32::fixed_drive_roots().unwrap_or_default();
         if let Some(system_drive) = std::env::var_os("SystemDrive") {
-            let drive = PathBuf::from(system_drive);
-            for dir in ["EFI", "Boot", "Recovery", "System Volume Information"] {
-                roots.push(drive.join(dir));
+            let root = PathBuf::from(format!("{}\\", system_drive.to_string_lossy()));
+            let normalized = normalize(&root);
+            if !volumes.iter().any(|volume| normalize(volume) == normalized) {
+                volumes.push(root);
             }
-        } else {
-            // Without a drive letter the Windows directory still covers the
-            // critical system trees; boot-file names are checked separately.
+        }
+        for volume in &volumes {
+            for dir in ["EFI", "Boot", "Recovery", "System Volume Information"] {
+                roots.push(volume.join(dir));
+            }
         }
 
         roots.push(config.data_dir.clone());
@@ -192,21 +200,37 @@ impl ProtectedPaths {
 
     /// Whether `path` is protected.
     ///
-    /// The check is lexical (no filesystem access) and case-insensitive, and
-    /// also rejects device namespaces and the root boot files.
+    /// The lexical check runs first as a fast pre-check (no filesystem
+    /// access). When the path exists it is also canonicalized: that resolves
+    /// `.`/`..`, trailing dots, verbatim forms and junctions, which the
+    /// lexical form alone cannot see (`\\?\C:\Windows\...` and
+    /// `C:\Windows.\...` open the real `C:\Windows`).
     #[must_use]
     pub fn is_protected(&self, path: &Path) -> bool {
+        if self.is_protected_lexically(path) {
+            return true;
+        }
+        match std::fs::canonicalize(path) {
+            Ok(canonical) => self.is_protected_lexically(&canonical),
+            Err(_) => false,
+        }
+    }
+
+    /// Lexical, case-insensitive protection check.
+    fn is_protected_lexically(&self, path: &Path) -> bool {
         if path.as_os_str().is_empty() {
+            return true;
+        }
+
+        // Device namespaces are never trusted as file paths. This is checked
+        // on the raw text because normalization strips verbatim prefixes.
+        let raw = path.to_string_lossy().to_ascii_lowercase();
+        if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\globalroot") {
             return true;
         }
 
         let normalized = normalize(path);
         if normalized.is_empty() {
-            return true;
-        }
-
-        // Device namespaces are never trusted as file paths.
-        if normalized.starts_with(r"\\.\") || normalized.starts_with(r"\\?\globalroot") {
             return true;
         }
 
@@ -246,10 +270,12 @@ impl ProtectedPaths {
     }
 }
 
-/// Lexically normalize a path: make it absolute, resolve `.`/`..` without
-/// touching the filesystem, and lowercase it for Windows-style comparison.
+/// Lexically normalize a path: strip Win32 verbatim prefixes, make it
+/// absolute, resolve `.`/`..` without touching the filesystem, and lowercase
+/// it for Windows-style comparison.
 fn normalize(path: &Path) -> String {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let stripped = strip_verbatim_prefix(path);
+    let absolute = std::path::absolute(&stripped).unwrap_or(stripped);
     let mut normalized = String::new();
     for component in absolute.components() {
         match component {
@@ -270,6 +296,27 @@ fn normalize(path: &Path) -> String {
         }
     }
     normalized
+}
+
+/// Remove a Win32 verbatim prefix: `\\?\C:\...` becomes `C:\...` and
+/// `\\?\UNC\server\share\...` becomes `\\server\share\...`.
+///
+/// Both forms name the same files as the plain forms, so the protection check
+/// must not treat them as different paths. Other `\\?\` namespaces (such as
+/// `\\?\globalroot`) are left untouched: un-prefixing them would yield a
+/// relative path, and device namespaces are rejected separately.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        // Only drive-letter verbatim paths (`\\?\C:\...`) are un-prefixed.
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Component-aware prefix check on normalized paths.
@@ -369,5 +416,59 @@ mod tests {
         assert!(protected.is_protected(&config.data_dir.join("quarantine")));
         assert!(protected.is_protected(Path::new(r"\\.\PhysicalDrive0")));
         assert!(!protected.is_protected(Path::new(r"C:\Users\public\download.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize(Path::new(r"\\?\C:\Windows\System32")),
+            r"c:\windows\system32"
+        );
+        assert_eq!(
+            normalize(Path::new(r"\\?\UNC\server\share\dir")),
+            r"\\server\share\dir"
+        );
+        // Device namespaces are kept verbatim so they stay recognizable.
+        assert_eq!(
+            normalize(Path::new(r"\\?\globalroot\Device\HarddiskVolume1")),
+            r"\\?\globalroot\device\harddiskvolume1"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_aliases_of_system_paths_are_protected() {
+        let protected = ProtectedPaths::for_config(&Config::default());
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+        let target = PathBuf::from(&system_root)
+            .join("System32")
+            .join("kernel32.dll");
+        assert!(target.exists(), "{} should exist", target.display());
+
+        let verbatim = PathBuf::from(format!(r"\\?\{}", target.display()));
+        assert!(
+            protected.is_protected(&verbatim),
+            "the verbatim form must be protected: {}",
+            verbatim.display()
+        );
+
+        let trailing_dot = PathBuf::from(format!("{}.", system_root.to_string_lossy()))
+            .join("System32")
+            .join("kernel32.dll");
+        assert!(
+            protected.is_protected(&trailing_dot),
+            "the trailing-dot form must be protected: {}",
+            trailing_dot.display()
+        );
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let benign = temp.path().join("benign.bin");
+        std::fs::write(&benign, b"benign").expect("write benign file");
+        assert!(
+            !protected.is_protected(&benign),
+            "a temporary file must not be protected: {}",
+            benign.display()
+        );
     }
 }

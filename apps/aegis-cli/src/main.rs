@@ -365,6 +365,9 @@ struct ScanRun {
     exclusion_hits: BTreeMap<String, usize>,
     /// Per-file entries, sorted by path.
     entries: Vec<ScannedEntry>,
+    /// Normalized paths already scanned in this run (case-insensitive on
+    /// Windows), so overlapping roots never scan or quarantine one file twice.
+    scanned_paths: HashSet<String>,
     /// Files quarantined during this run.
     quarantined: Vec<QuarantineRecord>,
     /// Informational notes.
@@ -548,7 +551,7 @@ fn resolve_scan_roots(
             .map_err(|error| format!("failed to resolve quick-scan targets: {error}"))?;
         return Ok((
             "quick",
-            dedup_paths(targets.into_iter().map(|target| target.path).collect()),
+            dedup_roots(targets.into_iter().map(|target| target.path).collect()),
         ));
     }
     if args.full {
@@ -556,7 +559,7 @@ fn resolve_scan_roots(
             .map_err(|error| format!("failed to resolve full-scan targets: {error}"))?;
         return Ok((
             "full",
-            dedup_paths(targets.into_iter().map(|target| target.path).collect()),
+            dedup_roots(targets.into_iter().map(|target| target.path).collect()),
         ));
     }
 
@@ -566,12 +569,53 @@ fn resolve_scan_roots(
 }
 
 /// Drop exact duplicates while preserving order.
+///
+/// On Windows the comparison is case-insensitive: `C:\Temp\a.txt` and
+/// `c:\temp\A.TXT` are the same file.
 fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     paths
         .into_iter()
-        .filter(|path| seen.insert(path.clone()))
+        .filter(|path| seen.insert(path_key(path)))
         .collect()
+}
+
+/// Drop duplicates and roots that are already covered by another root.
+///
+/// Used for generated target lists (quick/full), where a target nested inside
+/// another one would otherwise be walked twice.
+fn dedup_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let paths = dedup_paths(paths);
+    paths
+        .iter()
+        .enumerate()
+        .filter(|(index, path)| {
+            !paths
+                .iter()
+                .enumerate()
+                .any(|(other_index, other)| other_index != *index && path_starts_with(path, other))
+        })
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+/// Normalized identity of a path for duplicate detection.
+///
+/// Components are compared case-insensitively on Windows, where the file
+/// system is case-insensitive; the separator marker keeps `C:\data` distinct
+/// from `C:\data2`.
+fn path_key(path: &Path) -> String {
+    let mut key = String::new();
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            key.push_str(&text.to_ascii_lowercase());
+        } else {
+            key.push_str(&text);
+        }
+        key.push('|');
+    }
+    key
 }
 
 /// Configured exclusions plus `--exclude`, unless `--no-exclusions` is set.
@@ -625,33 +669,173 @@ fn signature_db_version(config: &Config) -> String {
     }
 }
 
+/// Bounds for hashing the YARA rule tree.
+///
+/// They mirror the loader bounds in `aegis-detection::yara` (which are not
+/// public): the hash then covers exactly the rule text the engine can load,
+/// and a huge rules directory cannot make cache initialization read unbounded
+/// data.
+const MAX_RULE_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RULE_HASH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RULE_HASH_FILES: usize = 4096;
+const MAX_RULE_HASH_DEPTH: usize = 32;
+
 /// Hash of the non-database engine inputs (engine version, YARA rule files).
+///
+/// The whole rule tree is covered, not just the top-level directory listing:
+/// a changed rule file - or a rule file in a subdirectory - changes the hash
+/// and therefore invalidates cached verdicts.
 fn content_inputs_hash(config: &Config) -> String {
     let mut material = format!("aegis-cli/{}", env!("CARGO_PKG_VERSION"));
     if let Some(rules) = config.yara_rules_path() {
         let _ = write!(material, "|yara:{}", rules.display());
-        if let Ok(entries) = std::fs::read_dir(&rules) {
-            let mut listing: Vec<String> = entries
-                .flatten()
-                .map(|entry| {
-                    let path = entry.path();
-                    let size = entry.metadata().map_or(0, |metadata| metadata.len());
-                    format!("{}:{size}", path.display())
-                })
-                .collect();
-            listing.sort();
-            for item in listing {
-                let _ = write!(material, "|{item}");
+        hash_rule_tree(&rules, &mut material);
+    }
+    aegis_scanner::hash_bytes(material.as_bytes()).to_hex()
+}
+
+/// Append the relative path and contents of every loadable rule file.
+///
+/// The tree is walked without following reparse points and bounded like the
+/// YARA loader (depth, file count, per-file and total bytes). Fields are
+/// length-prefixed before hashing, so concatenated files cannot be confused
+/// with a different split of the same bytes. Files the loader would reject are
+/// represented by a marker instead of their contents, so the hash stays
+/// deterministic and bounded while still changing when the ruleset changes.
+fn hash_rule_tree(rules: &Path, material: &mut String) {
+    // Follow a linked rules root once: the loader reads through it too.
+    let root = rules.canonicalize().unwrap_or_else(|_| rules.to_path_buf());
+    let options = WalkOptions {
+        follow_links: false,
+        max_depth: MAX_RULE_HASH_DEPTH,
+    };
+    let entries = match walk(&root, &options) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let _ = write!(material, "|yara-error:{}", sanitize(&error.to_string()));
+            return;
+        }
+    };
+
+    let mut payload: Vec<u8> = Vec::new();
+    let mut files = 0usize;
+    for entry in entries {
+        if entry.kind != WalkEntryKind::File || !is_rule_file(&entry.path) {
+            continue;
+        }
+        if files >= MAX_RULE_HASH_FILES {
+            append_hash_field(&mut payload, b"rule-file-limit");
+            break;
+        }
+        files = files.saturating_add(1);
+
+        let relative = entry.path.strip_prefix(&root).unwrap_or(&entry.path);
+        let used = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let remaining = MAX_RULE_HASH_TOTAL_BYTES.saturating_sub(used);
+        let limit = remaining.min(MAX_RULE_HASH_FILE_BYTES);
+        let relative = relative.as_os_str().to_string_lossy();
+        match read_bounded_rule(&entry.path, limit) {
+            Ok(bytes) => {
+                append_hash_field(&mut payload, b"rule");
+                append_hash_field(&mut payload, relative.as_bytes());
+                append_hash_field(&mut payload, &bytes);
+            }
+            Err(BoundedRuleRead::TooLarge(size)) => {
+                // The loader refuses an oversized ruleset, so the engine would
+                // not start; record the fact and stop reading.
+                append_hash_field(&mut payload, b"rule-too-large");
+                append_hash_field(&mut payload, relative.as_bytes());
+                append_hash_field(&mut payload, size.to_string().as_bytes());
+                break;
+            }
+            Err(BoundedRuleRead::Io(error)) => {
+                append_hash_field(&mut payload, b"rule-unreadable");
+                append_hash_field(&mut payload, relative.as_bytes());
+                append_hash_field(&mut payload, error.to_string().as_bytes());
             }
         }
     }
-    aegis_scanner::hash_bytes(material.as_bytes()).to_hex()
+    append_hash_field(&mut payload, b"end");
+    let _ = write!(
+        material,
+        "|rule-tree:{}",
+        aegis_scanner::hash_bytes(&payload).to_hex()
+    );
+}
+
+/// Append one length-prefixed field to a hash payload.
+fn append_hash_field(payload: &mut Vec<u8>, field: &[u8]) {
+    payload.extend_from_slice(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
+    payload.extend_from_slice(field);
+}
+
+/// Whether `path` names a YARA rule file (`.yar`/`.yara`, case-insensitive).
+fn is_rule_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("yar") || extension.eq_ignore_ascii_case("yara")
+        })
+}
+
+/// Why a bounded rule-file read failed.
+enum BoundedRuleRead {
+    /// The file is larger than the remaining budget.
+    TooLarge(u64),
+    /// The file could not be read.
+    Io(std::io::Error),
+}
+
+/// Read at most `limit` bytes of a rule file.
+fn read_bounded_rule(path: &Path, limit: u64) -> Result<Vec<u8>, BoundedRuleRead> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(BoundedRuleRead::Io)?;
+    let metadata = file.metadata().map_err(BoundedRuleRead::Io)?;
+    if metadata.len() > limit {
+        return Err(BoundedRuleRead::TooLarge(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedRuleRead::Io)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > limit {
+        return Err(BoundedRuleRead::TooLarge(read));
+    }
+    Ok(bytes)
+}
+
+/// Component-aware path prefix test, case-insensitive on Windows.
+///
+/// [`Path::starts_with`] is component-aware but case-sensitive; Windows paths
+/// are not, so `C:\ProgramData\Aegis` and `c:\programdata\aegis` must compare
+/// equal.
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let mut path_components = path.components();
+    for prefix_component in prefix.components() {
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        let equal = if cfg!(windows) {
+            path_component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&prefix_component.as_os_str().to_string_lossy())
+        } else {
+            path_component == prefix_component
+        };
+        if !equal {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `path` is inside Aegis's own data directory (always excluded).
 fn is_internal_path(config: &Config, path: &Path) -> bool {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    absolute.starts_with(&config.data_dir)
+    path_starts_with(&absolute, &config.data_dir)
 }
 
 /// First exclusion matching `path`, direct or inherited from an excluded
@@ -794,6 +978,13 @@ fn scan_file_entry(
     cache: &mut Option<ScanCache>,
     run: &mut ScanRun,
 ) {
+    // Overlapping roots (or a file reachable through two spellings of the same
+    // path) must yield exactly one entry: a second entry would trigger a second
+    // quarantine attempt that fails and turns the run into exit code 1.
+    if !run.scanned_paths.insert(path_key(path)) {
+        return;
+    }
+
     let fingerprint = fingerprint_of(path);
     let mut cached: Option<CachedEntry> = None;
     if let (Some(scan_cache), Some(identity)) = (cache.as_ref(), fingerprint.as_ref()) {
@@ -850,6 +1041,9 @@ fn scan_file_entry(
                 }
             } else {
                 // Non-hash detections stay valid: their inputs did not change.
+                // The refreshed verdict is the stronger of the old and the
+                // digest re-check result: a signature update must never turn a
+                // suspicious finding into a clean report.
                 let mut detections: Vec<_> = entry
                     .detections
                     .iter()
@@ -858,6 +1052,7 @@ fn scan_file_entry(
                     .collect();
                 detections.extend(outcome.detections);
                 let refreshed = CachedEntry {
+                    verdict: stronger_verdict(entry.verdict, outcome.verdict),
                     detections,
                     signature_db_version: inputs.signature_version.clone(),
                     scanned_at: unix_now(),
@@ -983,6 +1178,28 @@ fn skipped_report(path: &Path, size: Option<u64>, error: String) -> FileReport {
     }
 }
 
+/// Warning when the quarantine store exceeds the configured size threshold.
+///
+/// The size check is advisory: an unreadable objects directory is ignored
+/// rather than turned into a scan failure.
+fn quarantine_size_warning(config: &Config, store: &QuarantineStore) -> Option<String> {
+    let total = store.total_size().ok()?;
+    if total <= config.quarantine_warn_bytes {
+        return None;
+    }
+    Some(format!(
+        "quarantine store holds {total} byte(s), above the configured warning threshold of {}; consider purging old items",
+        config.quarantine_warn_bytes
+    ))
+}
+
+/// Print the quarantine size warning, if any.
+fn warn_quarantine_size(config: &Config, store: &QuarantineStore) {
+    if let Some(warning) = quarantine_size_warning(config, store) {
+        eprintln!("warning: {warning}");
+    }
+}
+
 /// Quarantine eligible detections when asked to.
 ///
 /// Runs after the scan so a clean scan never needs the quarantine directory or
@@ -1045,6 +1262,10 @@ fn quarantine_detections(args: &ScanArgs, config: &Config, run: &mut ScanRun) {
             }
         }
     }
+
+    if let Some(warning) = quarantine_size_warning(config, &store) {
+        run.warnings.push(warning);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,6 +1311,7 @@ fn quarantine_list(config: &Config) -> Result<(), String> {
             sanitize(&item.original_path.display().to_string())
         );
     }
+    warn_quarantine_size(config, &store);
     Ok(())
 }
 
@@ -1133,9 +1355,6 @@ fn quarantine_restore(
     to: Option<&Path>,
     yes: bool,
 ) -> Result<(), String> {
-    if !yes && !confirm(&format!("Restore quarantine item {id}? [y/N] "))? {
-        return Err("restore aborted: no confirmation".to_owned());
-    }
     if let Some(destination) = to {
         if !destination.is_dir() {
             return Err(format!(
@@ -1146,6 +1365,30 @@ fn quarantine_restore(
     }
 
     let mut store = open_store(config)?;
+    let item = store
+        .get(id)
+        .map_err(|error| format!("failed to read quarantine item {id}: {error}"))?;
+
+    // Show what is being restored and where, not just the opaque id.
+    let destination = match to {
+        Some(directory) => match item.original_path.file_name() {
+            Some(name) => directory.join(name),
+            None => directory.to_path_buf(),
+        },
+        None => item.original_path.clone(),
+    };
+    if !yes {
+        let prompt = format!(
+            "Restore quarantine item {id}?\n  original path: {}\n  detections: {}\n  destination: {}\n[y/N] ",
+            sanitize(&item.original_path.display().to_string()),
+            sanitize(&item.detection_summary),
+            sanitize(&destination.display().to_string()),
+        );
+        if !confirm(&prompt)? {
+            return Err("restore aborted: no confirmation".to_owned());
+        }
+    }
+
     // Open the audit log before acting: an unusable audit key must refuse the
     // restore instead of letting it happen unrecorded.
     let mut audit = open_audit(config)?;
@@ -1174,6 +1417,7 @@ fn quarantine_restore(
             destination: outcome.destination.display().to_string(),
         })
         .map_err(|error| format!("restore succeeded but its audit record failed: {error}"))?;
+    warn_quarantine_size(config, &store);
     Ok(())
 }
 
@@ -1199,6 +1443,7 @@ fn quarantine_purge(config: &Config, id: &str, yes: bool) -> Result<(), String> 
             item_id: id.to_owned(),
         })
         .map_err(|error| format!("purge succeeded but its audit record failed: {error}"))?;
+    warn_quarantine_size(config, &store);
     Ok(())
 }
 
@@ -1221,12 +1466,9 @@ fn confirm(prompt: &str) -> Result<bool, String> {
 /// Prepare and verify the quarantine directory, then open the store.
 fn open_store(config: &Config) -> Result<QuarantineStore, String> {
     prepare_quarantine_directory(config)?;
-    std::fs::create_dir_all(config.key_dir()).map_err(|error| {
-        format!(
-            "failed to create the key directory {}: {error}",
-            config.key_dir().display()
-        )
-    })?;
+    // The master key lives here: it must be private before anything is
+    // written, exactly like the quarantine directory.
+    ensure_private_directory(&config.key_dir())?;
     let key = QuarantineStore::load_or_create_master_key(&quarantine_key_path(config))
         .map_err(|error| format!("failed to load the quarantine key: {error}"))?;
     QuarantineStore::open(&config.quarantine_dir(), &config.state_db_path(), key)
@@ -1235,12 +1477,8 @@ fn open_store(config: &Config) -> Result<QuarantineStore, String> {
 
 /// Open the audit log with the DPAPI-protected key from `key_dir`.
 fn open_audit(config: &Config) -> Result<AuditLog, String> {
-    std::fs::create_dir_all(config.key_dir()).map_err(|error| {
-        format!(
-            "failed to create the key directory {}: {error}",
-            config.key_dir().display()
-        )
-    })?;
+    ensure_private_directory(&config.key_dir())?;
+    ensure_private_directory(&config.audit_dir())?;
     let key = AuditLog::load_or_create_key(&audit_key_path(config))
         .map_err(|error| format!("failed to load the audit key: {error}"))?;
     AuditLog::open(&config.audit_dir(), &key)
@@ -1257,10 +1495,13 @@ fn audit_key_path(config: &Config) -> PathBuf {
     config.key_dir().join(AUDIT_KEY_FILE)
 }
 
-/// Create, probe and verify the quarantine directory.
+/// Create the quarantine directory, ensure it is private, then probe it.
+///
+/// The probe file is only written after the ACL is verified, so an insecure
+/// directory never receives data.
 fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
     let dir = config.quarantine_dir();
-    std::fs::create_dir_all(&dir).map_err(|error| quarantine_dir_error(&error, &dir))?;
+    ensure_private_directory(&dir)?;
 
     let probe = dir.join(format!(".aegis-write-probe-{}", std::process::id()));
     match std::fs::write(&probe, b"aegis") {
@@ -1272,54 +1513,111 @@ fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
                 );
             }
         }
-        Err(error) => return Err(quarantine_dir_error(&error, &dir)),
+        Err(error) => return Err(private_dir_error(&error, &dir)),
     }
+    Ok(())
+}
 
-    if insecure_quarantine_dir_allowed() {
+/// Create `path` and make sure only SYSTEM and Administrators can write to it.
+///
+/// The directory is created if needed, its DACL is restricted to
+/// SYSTEM/Administrators (inheritance removed) with `icacls`, and the result
+/// is verified with `win32::verify_private_directory`. Restricting the DACL
+/// requires administrator privileges, which the error message states.
+///
+/// Debug builds honor [`TEST_ALLOW_INSECURE_QUARANTINE_ENV`] for the test
+/// suite, which runs in user-owned temp directories; release builds ignore it.
+fn ensure_private_directory(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|error| private_dir_error(&error, path))?;
+
+    if insecure_private_directory_allowed() {
         // Loud on purpose: this disables a security control and must never be
         // used outside the test suite.
         eprintln!(
-            "WARNING: quarantine directory ACL verification is DISABLED by {TEST_ALLOW_INSECURE_QUARANTINE_ENV} (debug build only). Never use this outside tests."
+            "WARNING: private directory ACL verification is DISABLED by {TEST_ALLOW_INSECURE_QUARANTINE_ENV} (debug build only). Never use this outside tests."
         );
         return Ok(());
     }
 
-    match aegis_common::win32::verify_private_directory(&dir) {
+    restrict_directory_acl(path)?;
+
+    match aegis_common::win32::verify_private_directory(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::PermissionDenied => Err(format!(
-            "quarantine requires administrator privileges: the quarantine directory {} is not private ({error})",
-            dir.display()
+            "Aegis requires administrator privileges: the directory {} is not private ({error})",
+            path.display()
         )),
         Err(error) if error.kind() == ErrorKind::Unsupported => {
             eprintln!(
-                "warning: quarantine directory ACL verification is not supported on this platform"
+                "warning: directory ACL verification is not supported on this platform ({})",
+                path.display()
             );
             Ok(())
         }
         Err(error) => Err(format!(
-            "failed to verify the quarantine directory {}: {error}",
-            dir.display()
+            "failed to verify the private directory {}: {error}",
+            path.display()
         )),
     }
 }
 
+/// Restrict a directory to SYSTEM and Administrators with `icacls`.
+///
+/// The command is invoked directly (never through a shell) with the path as
+/// one argument, so a path containing shell metacharacters cannot inject a
+/// command. The well-known SIDs are used instead of localized account names.
+fn restrict_directory_acl(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ])
+            .output()
+            .map_err(|error| format!("failed to run icacls for {}: {error}", path.display()))?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let detail = detail.trim();
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            };
+            return Err(format!(
+                "Aegis requires administrator privileges to restrict the ACL of {}{suffix}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Map a directory error to a clear message, elevating permission problems.
-fn quarantine_dir_error(error: &std::io::Error, dir: &Path) -> String {
+fn private_dir_error(error: &std::io::Error, dir: &Path) -> String {
     if error.kind() == ErrorKind::PermissionDenied {
         format!(
-            "quarantine requires administrator privileges: cannot use {}: {error}",
+            "Aegis requires administrator privileges: cannot use the private directory {}: {error}",
             dir.display()
         )
     } else {
         format!(
-            "failed to prepare the quarantine directory {}: {error}",
+            "failed to prepare the private directory {}: {error}",
             dir.display()
         )
     }
 }
 
 /// Whether the test-only ACL bypass is active (debug builds only).
-fn insecure_quarantine_dir_allowed() -> bool {
+fn insecure_private_directory_allowed() -> bool {
     if !cfg!(debug_assertions) {
         return false;
     }
@@ -1344,12 +1642,7 @@ fn audit_verify(config: &Config) -> CliExitCode {
 
 /// Verify the whole audit chain.
 fn run_audit_verify(config: &Config) -> Result<(), String> {
-    std::fs::create_dir_all(config.key_dir()).map_err(|error| {
-        format!(
-            "failed to create the key directory {}: {error}",
-            config.key_dir().display()
-        )
-    })?;
+    ensure_private_directory(&config.key_dir())?;
     let key = AuditLog::load_or_create_key(&audit_key_path(config))
         .map_err(|error| format!("failed to load the audit key: {error}"))?;
     let verification = AuditLog::verify(&config.audit_dir(), &key)
@@ -1577,6 +1870,25 @@ fn verdict_label(verdict: Verdict) -> &'static str {
         Verdict::Suspicious => "suspicious",
         Verdict::Malicious => "malicious",
         Verdict::Unknown => "unknown",
+    }
+}
+
+/// Rank of a verdict, strongest last: Malicious > Suspicious > Unknown > Clean.
+fn verdict_rank(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Clean => 0,
+        Verdict::Unknown => 1,
+        Verdict::Suspicious => 2,
+        Verdict::Malicious => 3,
+    }
+}
+
+/// The stronger of two verdicts; a cache refresh must never downgrade one.
+fn stronger_verdict(left: Verdict, right: Verdict) -> Verdict {
+    if verdict_rank(left) >= verdict_rank(right) {
+        left
+    } else {
+        right
     }
 }
 
@@ -2072,5 +2384,111 @@ mod tests {
 
         let error = load_config(Some(&path)).expect_err("a malformed configuration is an error");
         assert!(error.contains("broken.json"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn content_inputs_hash_tracks_nested_rule_changes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let rules = dir.path().join("rules");
+        let nested = rules.join("nested");
+        std::fs::create_dir_all(&nested).expect("rules directory");
+        let rule = nested.join("rule.yar");
+        std::fs::write(&rule, b"rule one { condition: true }").expect("rule file");
+        let config = Config {
+            yara_rules_dir: Some(rules),
+            ..Config::default()
+        };
+
+        let before = content_inputs_hash(&config);
+        assert_eq!(
+            before,
+            content_inputs_hash(&config),
+            "the hash must be deterministic"
+        );
+
+        std::fs::write(&rule, b"rule one { condition: false }").expect("rule file");
+        let changed = content_inputs_hash(&config);
+        assert_ne!(
+            before, changed,
+            "changed rule contents must invalidate the cache"
+        );
+
+        std::fs::write(nested.join("added.yara"), b"rule two { condition: true }")
+            .expect("rule file");
+        assert_ne!(
+            changed,
+            content_inputs_hash(&config),
+            "a new rule in a subdirectory must invalidate the cache"
+        );
+    }
+
+    #[test]
+    fn stronger_verdict_never_downgrades() {
+        assert_eq!(
+            stronger_verdict(Verdict::Clean, Verdict::Suspicious),
+            Verdict::Suspicious
+        );
+        assert_eq!(
+            stronger_verdict(Verdict::Unknown, Verdict::Clean),
+            Verdict::Unknown
+        );
+        assert_eq!(
+            stronger_verdict(Verdict::Suspicious, Verdict::Malicious),
+            Verdict::Malicious
+        );
+        assert_eq!(
+            stronger_verdict(Verdict::Malicious, Verdict::Unknown),
+            Verdict::Malicious
+        );
+    }
+
+    #[test]
+    fn internal_path_check_is_component_aware() {
+        let data_dir = if cfg!(windows) {
+            PathBuf::from(r"C:\ProgramData\Aegis")
+        } else {
+            PathBuf::from("/var/lib/aegis")
+        };
+        let config = Config {
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        };
+
+        let inside = data_dir.join("quarantine").join("object.bin");
+        assert!(is_internal_path(&config, &inside));
+
+        let sibling = if cfg!(windows) {
+            PathBuf::from(r"C:\ProgramData\Aegis-Other\file.txt")
+        } else {
+            PathBuf::from("/var/lib/aegis-other/file.txt")
+        };
+        assert!(
+            !is_internal_path(&config, &sibling),
+            "a shared name prefix is not containment"
+        );
+
+        #[cfg(windows)]
+        {
+            let different_case = PathBuf::from(r"c:\programdata\AEGIS\Quarantine\object.bin");
+            assert!(
+                is_internal_path(&config, &different_case),
+                "Windows paths compare case-insensitively"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dedup_roots_drops_nested_targets() {
+        let deduped = dedup_roots(vec![
+            PathBuf::from(r"C:\Data"),
+            PathBuf::from(r"C:\Data\Sub"),
+            PathBuf::from(r"c:\data"),
+            PathBuf::from(r"C:\Other"),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![PathBuf::from(r"C:\Data"), PathBuf::from(r"C:\Other")]
+        );
     }
 }
