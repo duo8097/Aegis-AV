@@ -702,9 +702,13 @@ mod platform {
                         | GENERIC_WRITE
                         | GENERIC_ALL);
                 if write_mask != 0 && !is_trusted_sid(sid) {
+                    let principal =
+                        sid_to_string(sid).unwrap_or_else(|| "an unknown principal".to_owned());
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "path DACL grants write access to a non-admin principal",
+                        format!(
+                            "path DACL entry {index} grants write access (mask {write_mask:#010x}) to {principal}"
+                        ),
                     ));
                 }
             }
@@ -717,6 +721,32 @@ mod platform {
             LocalFree(descriptor.cast());
         }
         result
+    }
+
+    /// Human-readable form of a SID (`S-1-5-32-544`), if the OS can produce it.
+    fn sid_to_string(sid: PSID) -> Option<String> {
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `sid` points into the valid security descriptor; on success
+        // the OS allocates a NUL-terminated UTF-16 string with LocalAlloc.
+        let ok = unsafe { ConvertSidToStringSidW(sid, &raw mut text) };
+        if ok == 0 || text.is_null() {
+            return None;
+        }
+        // SAFETY: the returned string is NUL-terminated.
+        let mut len = 0usize;
+        while unsafe { *text.add(len) } != 0 {
+            len = len.saturating_add(1);
+        }
+        // SAFETY: `len` units are valid before the NUL terminator.
+        let result = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: the pointer was allocated by ConvertSidToStringSidW and is
+        // freed exactly once.
+        unsafe {
+            LocalFree(text.cast());
+        }
+        Some(result)
     }
 
     /// Whether `sid` is SYSTEM or the Administrators group.

@@ -1846,6 +1846,10 @@ fn restrict_directory_acl(path: &Path) -> Result<(), String> {
         // standard user is owned by that user, and a restrictive DACL alone
         // would still leave them able to take it back.
         run_icacls(path, &["/setowner", "*S-1-5-32-544"])?;
+        // Reset first so any explicit ACE planted by a pre-creating user is
+        // wiped (inherited ACEs are then removed below), instead of surviving
+        // `/grant:r`, which only replaces ACEs for the granted SIDs.
+        run_icacls(path, &["/reset", "/Q"])?;
         run_icacls(
             path,
             &[
