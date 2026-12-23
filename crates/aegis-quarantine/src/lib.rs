@@ -234,11 +234,17 @@ impl ProtectedPaths {
             return true;
         }
 
-        if self
-            .roots
-            .iter()
-            .any(|root| starts_with_component(&normalized, &normalize(root)))
-        {
+        if self.roots.iter().any(|root| {
+            // Compare against both the configured form and its canonical form:
+            // the configured root may use 8.3 short names or a different case
+            // than the resolved path (e.g. RUNNER~1 on CI runners).
+            let configured = normalize(root);
+            if starts_with_component(&normalized, &configured) {
+                return true;
+            }
+            std::fs::canonicalize(root)
+                .is_ok_and(|canonical| starts_with_component(&normalized, &normalize(&canonical)))
+        }) {
             return true;
         }
 

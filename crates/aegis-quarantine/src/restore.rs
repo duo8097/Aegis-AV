@@ -438,10 +438,13 @@ fn verify_temp_location(expected: &Path, temp_path: &Path) -> Result<(), Quarant
             temp_path.display()
         ))
     })?;
+    // Canonicalize the expected side too: it may contain 8.3 short names or
+    // different case than the resolved path (e.g. RUNNER~1 on CI runners).
+    let expected = simplify_verbatim(&fs::canonicalize(expected)?);
     let canonical_temp = simplify_verbatim(&fs::canonicalize(temp_path)?);
     let canonical_parent = simplify_verbatim(&fs::canonicalize(parent)?);
 
-    if !canonical_temp.starts_with(expected) || !canonical_parent.starts_with(expected) {
+    if !canonical_temp.starts_with(&expected) || !canonical_parent.starts_with(&expected) {
         return Err(QuarantineError::InvalidPath(format!(
             "restore destination changed while writing: {} is no longer inside {}",
             temp_path.display(),
