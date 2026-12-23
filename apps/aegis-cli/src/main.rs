@@ -1597,33 +1597,34 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
     secure_existing_children(path)
 }
 
-/// Reject a target whose canonical path differs from its lexical absolute path.
+/// Reject a target whose path or any ancestor is a reparse point.
 ///
 /// A junction (or any other reparse point) somewhere in the path would make
-/// the directory that is checked a different object from the one later
-/// written to, so provisioning refuses instead of following it.
+/// the directory that is checked a different object from the one later written
+/// to, so provisioning refuses instead of following it. Unlike comparing
+/// canonical forms, this does not mistake 8.3 short names (e.g. `RUNNER~1` on
+/// CI runners) for a redirect.
 fn reject_redirected_path(path: &Path) -> Result<(), String> {
-    let lexical = std::path::absolute(path).map_err(|error| {
+    let absolute = std::path::absolute(path).map_err(|error| {
         format!(
             "failed to resolve the absolute path of {}: {error}",
             path.display()
         )
     })?;
-    let canonical = std::fs::canonicalize(path).map_err(|error| {
-        format!(
-            "failed to canonicalize the private directory {}: {error}",
-            path.display()
-        )
-    })?;
-    if same_windows_path(&lexical, &canonical) {
-        Ok(())
-    } else {
-        Err(format!(
-            "refusing to use {}: it resolves to {} through a junction or reparse point",
-            path.display(),
-            canonical.display()
-        ))
+    for ancestor in absolute.ancestors() {
+        if std::fs::symlink_metadata(ancestor).is_err() {
+            // A missing component is created later; nothing to redirect yet.
+            continue;
+        }
+        if is_reparse_point(ancestor)? {
+            return Err(format!(
+                "refusing to use {}: {} is a junction or reparse point",
+                path.display(),
+                ancestor.display()
+            ));
+        }
     }
+    Ok(())
 }
 
 /// Compare two paths the way Windows does: case-insensitively, ignoring the
@@ -1631,12 +1632,14 @@ fn reject_redirected_path(path: &Path) -> Result<(), String> {
 ///
 /// Non-ASCII characters are compared exactly (only ASCII case is folded), so an
 /// unusual spelling is treated as a mismatch and rejected, never accepted.
+#[cfg(test)]
 fn same_windows_path(left: &Path, right: &Path) -> bool {
     normalize_for_comparison(left).eq_ignore_ascii_case(&normalize_for_comparison(right))
 }
 
 /// Strip the verbatim prefix and trailing separators from a path for display
 /// and comparison. No filesystem access happens here.
+#[cfg(test)]
 fn normalize_for_comparison(path: &Path) -> String {
     let text = path.as_os_str().to_string_lossy();
     let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -2853,13 +2856,33 @@ mod tests {
         let target = tempfile::tempdir().expect("target directory");
         let root = tempfile::tempdir().expect("temporary directory");
         let link = root.path().join("link");
-        if !create_junction(&link, target.path()) {
-            eprintln!("skipping: junction creation is not available in this environment");
-            return;
-        }
+        assert!(
+            create_junction(&link, target.path()),
+            "junction creation is required for this test"
+        );
 
         let error = reject_redirected_path(&link).expect_err("a junction must be rejected");
         assert!(error.contains("link"), "unexpected error: {error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_named_path_is_not_treated_as_a_redirect() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let long = dir.path().join("Aegis Long Directory Name");
+        std::fs::create_dir_all(&long).expect("create long directory");
+        let short = aegis_common::win32::short_path(&long).expect("short path query");
+        if short
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&long.to_string_lossy())
+        {
+            panic!(
+                "8.3 short names are disabled on this volume; the short-name redirect check cannot be verified"
+            );
+        }
+
+        reject_redirected_path(&short)
+            .expect("an 8.3 short name is not a junction or reparse point");
     }
 
     #[cfg(windows)]
@@ -2868,10 +2891,10 @@ mod tests {
         let target = tempfile::tempdir().expect("target directory");
         let root = tempfile::tempdir().expect("temporary directory");
         let link = root.path().join("planted");
-        if !create_junction(&link, target.path()) {
-            eprintln!("skipping: junction creation is not available in this environment");
-            return;
-        }
+        assert!(
+            create_junction(&link, target.path()),
+            "junction creation is required for this test"
+        );
 
         let error = secure_existing_children(root.path())
             .expect_err("a pre-existing junction must fail closed");
