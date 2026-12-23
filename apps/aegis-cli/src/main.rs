@@ -642,6 +642,15 @@ fn open_scan_cache(config: &Config) -> Option<ScanCache> {
             );
             return None;
         }
+        if !insecure_private_directory_allowed() {
+            if let Err(error) = aegis_common::win32::verify_private_directory(parent) {
+                eprintln!(
+                    "warning: scan cache disabled: the state directory {} is not private ({error}); run an elevated quarantine command to provision it",
+                    parent.display()
+                );
+                return None;
+            }
+        }
     }
     match ScanCache::open(&path, config.cache_ttl_days) {
         Ok(cache) => Some(cache),
@@ -850,7 +859,7 @@ fn matched_exclusion(
     }
     excluded_dirs
         .iter()
-        .find(|(directory, _)| path.starts_with(directory))
+        .find(|(directory, _)| path_starts_with(path, directory))
         .map(|(_, pattern)| pattern.clone())
 }
 
@@ -1044,6 +1053,7 @@ fn scan_file_entry(
                 // The refreshed verdict is the stronger of the old and the
                 // digest re-check result: a signature update must never turn a
                 // suspicious finding into a clean report.
+                let rechecked_detections = outcome.detections.len();
                 let mut detections: Vec<_> = entry
                     .detections
                     .iter()
@@ -1052,7 +1062,11 @@ fn scan_file_entry(
                     .collect();
                 detections.extend(outcome.detections);
                 let refreshed = CachedEntry {
-                    verdict: stronger_verdict(entry.verdict, outcome.verdict),
+                    verdict: refreshed_verdict(
+                        entry.verdict,
+                        outcome.verdict,
+                        rechecked_detections,
+                    ),
                     detections,
                     signature_db_version: inputs.signature_version.clone(),
                     scanned_at: unix_now(),
@@ -1469,6 +1483,11 @@ fn open_store(config: &Config) -> Result<QuarantineStore, String> {
     // The master key lives here: it must be private before anything is
     // written, exactly like the quarantine directory.
     ensure_private_directory(&config.key_dir())?;
+    // The state database holds the quarantine index and the scan cache; a
+    // user-writable copy could hide malware from later scans.
+    if let Some(state_dir) = config.state_db_path().parent() {
+        ensure_private_directory(state_dir)?;
+    }
     let key = QuarantineStore::load_or_create_master_key(&quarantine_key_path(config))
         .map_err(|error| format!("failed to load the quarantine key: {error}"))?;
     QuarantineStore::open(&config.quarantine_dir(), &config.state_db_path(), key)
@@ -1569,36 +1588,49 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
 fn restrict_directory_acl(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("icacls")
-            .arg(path)
-            .args([
+        // The owner must be an administrator too: a directory pre-created by a
+        // standard user is owned by that user, and a restrictive DACL alone
+        // would still leave them able to take it back.
+        run_icacls(path, &["/setowner", "*S-1-5-32-544"])?;
+        run_icacls(
+            path,
+            &[
                 "/inheritance:r",
                 "/grant:r",
                 "*S-1-5-18:(OI)(CI)F",
                 "*S-1-5-32-544:(OI)(CI)F",
-            ])
-            .output()
-            .map_err(|error| format!("failed to run icacls for {}: {error}", path.display()))?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr);
-            let detail = detail.trim();
-            let suffix = if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            };
-            return Err(format!(
-                "Aegis requires administrator privileges to restrict the ACL of {}{suffix}",
-                path.display()
-            ));
-        }
-        Ok(())
+            ],
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = path;
         Ok(())
     }
+}
+
+/// Run `icacls` with fixed arguments (never through a shell).
+#[cfg(windows)]
+fn run_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to run icacls for {}: {error}", path.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Err(format!(
+            "Aegis requires administrator privileges to restrict the ACL of {}{suffix}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Map a directory error to a clear message, elevating permission problems.
@@ -1889,6 +1921,20 @@ fn stronger_verdict(left: Verdict, right: Verdict) -> Verdict {
         left
     } else {
         right
+    }
+}
+
+/// Verdict for a digest-only cache refresh.
+///
+/// A digest re-check cannot prove a file clean: with no new detections it
+/// returns `Unknown`. The previous verdict stays valid because the content
+/// detectors' inputs did not change, so it is kept instead of caching
+/// `Unknown` as a complete result.
+fn refreshed_verdict(previous: Verdict, recheck: Verdict, recheck_detections: usize) -> Verdict {
+    if recheck_detections == 0 && recheck == Verdict::Unknown {
+        previous
+    } else {
+        stronger_verdict(previous, recheck)
     }
 }
 
@@ -2438,6 +2484,25 @@ mod tests {
         );
         assert_eq!(
             stronger_verdict(Verdict::Malicious, Verdict::Unknown),
+            Verdict::Malicious
+        );
+    }
+
+    #[test]
+    fn empty_digest_recheck_keeps_the_previous_verdict() {
+        // No new detections: the digest-only re-check is Unknown, so the old
+        // verdict must be kept rather than cached as Unknown.
+        assert_eq!(
+            refreshed_verdict(Verdict::Clean, Verdict::Unknown, 0),
+            Verdict::Clean
+        );
+        assert_eq!(
+            refreshed_verdict(Verdict::Malicious, Verdict::Unknown, 0),
+            Verdict::Malicious
+        );
+        // A new detection always wins.
+        assert_eq!(
+            refreshed_verdict(Verdict::Clean, Verdict::Malicious, 1),
             Verdict::Malicious
         );
     }

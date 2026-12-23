@@ -2,6 +2,8 @@
 
 Covers the quarantine store (A2), the quarantine ↔ file-system boundary (TB5), and restore back to the user file system (A5). Quarantine, restore, purge and the audit trail are the M2 scope. The store, restore and audit code is implemented in `aegis-quarantine`/`aegis-common` and wired into `aegis-cli`; the statuses below describe the M2 state as of 2026-12-23 and name every remaining gap. Nothing existed in M0.
 
+The quarantine, key, audit and state directories are ACL-provisioned and owner/DACL-verified by the elevated CLI. Remaining gaps in this table that are still marked `Partial` are genuinely missing mitigations (key backup/rotation, metadata MAC, service authorization, signed audit checkpoints), not unlanded call sites.
+
 ## Design assumptions
 
 - Quarantine holds hostile content. Every byte in it must be treated as malicious input, even when it is "just a text file" that was flagged.

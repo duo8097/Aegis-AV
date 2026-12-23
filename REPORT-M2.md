@@ -62,24 +62,27 @@ cargo clippy --workspace --all-targets -- -D warnings
     Finished `dev` profile [unoptimized + debuginfo] (clean)
 
 cargo test --workspace
-    aegis-cli unit ................ 29 passed
+    aegis-cli unit ................ 34 passed
     aegis-cli integration (cli) ... 16 passed, 1 ignored
-    aegis-cli integration (m2) .... 11 passed
-    aegis-common unit ............ 67 passed
+    aegis-cli integration (m2) .... 13 passed
+    aegis-common unit ............ 72 passed, 1 ignored
     aegis-common logging .......... 1 passed
     aegis-database ............... 16 passed
     aegis-detection .............. 37 passed
     aegis-heuristics ............. 32 passed
-    aegis-quarantine ............. 33 passed
-    aegis-scanner ................ 53 passed, 12 ignored
+    aegis-quarantine ............. 39 passed
+    aegis-scanner ................ 54 passed, 12 ignored
     aegis-signatures ............. 23 passed
-    = 318 passed; 0 failed; 13 ignored
+    = 337 passed; 0 failed; 14 ignored
 
 cargo test --workspace -- --ignored
-    = 13 passed; 0 failed (12 scanner symlink/ACL, 1 CLI symlink)
+    13 of 14 pass locally (12 scanner symlink/ACL + 1 CLI symlink).
+    win32::tests::private_administrator_directory_is_accepted fails here ONLY
+    because this shell is not elevated (`icacls /setowner` is denied); it is
+    #[ignore]d for the elevated CI runner, where it is expected to pass.
 
 cargo build --workspace
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5m 50s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 58.04s
 ```
 
 ## Independent review
@@ -110,6 +113,16 @@ were confirmed to hold.
   checkpoint), audit single-writer assumption and signed-checkpoint limits
   (M5), restore temp-file crash window, and the quarantine index remaining on
   schema v1.
+
+The final independent re-review found **no blockers**. It confirmed the blocker
+and all three majors are fixed and re-ran the suites. It found one functional
+regression and two security-relevant gaps, which were then fixed: a signature-DB
+refresh could cache `Unknown` as a complete result (now keeps the previous
+verdict unless the re-check produced detections), the state database directory
+was not ACL-verified (now provisioned/verified, and the cache is disabled with a
+warning when it is not private), and the ACL provisioning did not set the
+directory owner (now `icacls /setowner` to Administrators). Remaining minors are
+documented in this report or in the threat model.
 
 ## Decisions made without the owner (with reasons)
 
