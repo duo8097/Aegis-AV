@@ -1488,11 +1488,11 @@ fn open_store(config: &Config) -> Result<QuarantineStore, String> {
     prepare_quarantine_directory(config)?;
     // The master key lives here: it must be private before anything is
     // written, exactly like the quarantine directory.
-    ensure_private_directory(&config.key_dir())?;
+    ensure_private_directory(&config.key_dir(), &config.data_dir)?;
     // The state database holds the quarantine index and the scan cache; a
     // user-writable copy could hide malware from later scans.
     if let Some(state_dir) = config.state_db_path().parent() {
-        ensure_private_directory(state_dir)?;
+        ensure_private_directory(state_dir, &config.data_dir)?;
     }
     let key = QuarantineStore::load_or_create_master_key(&quarantine_key_path(config))
         .map_err(|error| format!("failed to load the quarantine key: {error}"))?;
@@ -1502,8 +1502,8 @@ fn open_store(config: &Config) -> Result<QuarantineStore, String> {
 
 /// Open the audit log with the DPAPI-protected key from `key_dir`.
 fn open_audit(config: &Config) -> Result<AuditLog, String> {
-    ensure_private_directory(&config.key_dir())?;
-    ensure_private_directory(&config.audit_dir())?;
+    ensure_private_directory(&config.key_dir(), &config.data_dir)?;
+    ensure_private_directory(&config.audit_dir(), &config.data_dir)?;
     let key = AuditLog::load_or_create_key(&audit_key_path(config))
         .map_err(|error| format!("failed to load the audit key: {error}"))?;
     AuditLog::open(&config.audit_dir(), &key)
@@ -1526,7 +1526,7 @@ fn audit_key_path(config: &Config) -> PathBuf {
 /// directory never receives data.
 fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
     let dir = config.quarantine_dir();
-    ensure_private_directory(&dir)?;
+    ensure_private_directory(&dir, &config.data_dir)?;
 
     let probe = dir.join(format!(".aegis-write-probe-{}", std::process::id()));
     match std::fs::write(&probe, b"aegis") {
@@ -1545,18 +1545,30 @@ fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
 
 /// Create `path` and make sure only SYSTEM and Administrators can write to it.
 ///
-/// The directory is created if needed, a redirected (junction/reparse) path is
-/// rejected, its owner and DACL are restricted to SYSTEM/Administrators
-/// (inheritance removed) with `icacls`, and the result is verified with
-/// `win32::verify_private_path`. Existing children are then inspected too: a
-/// standard user can pre-create `Aegis\{keys,state,audit,quarantine}` and plant
-/// files with explicit ACEs before the first elevated run. Restricting the DACL
-/// requires administrator privileges, which the error message states.
+/// `path` must be inside `data_dir`; `/reset` and every other ACL mutation are
+/// refused elsewhere. The directory is created if needed, a redirected
+/// (junction/reparse) path is rejected, its owner and DACL are restricted to
+/// SYSTEM/Administrators with `icacls` (reset, inheritance removed, then
+/// granted), and the result is verified with `win32::verify_private_path`.
+/// Existing children are then inspected too: a standard user can pre-create
+/// `Aegis\{keys,state,audit,quarantine}` and plant files with explicit ACEs
+/// before the first elevated run. Restricting the DACL requires administrator
+/// privileges, which the error message states.
 ///
 /// Debug builds honor [`TEST_ALLOW_INSECURE_QUARANTINE_ENV`] for the test
 /// suite, which runs in user-owned temp directories; release builds ignore it.
-fn ensure_private_directory(path: &Path) -> Result<(), String> {
+fn ensure_private_directory(path: &Path, data_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|error| private_dir_error(&error, path))?;
+
+    // Never mutate (especially never `/reset`) a path outside Aegis's own data
+    // directory, even in tests or when a caller passes a user-supplied path.
+    if !path_is_within(path, data_dir) {
+        return Err(format!(
+            "refusing to provision {}: it is outside Aegis's data directory {}",
+            path.display(),
+            data_dir.display()
+        ));
+    }
 
     if insecure_private_directory_allowed() {
         // Loud on purpose: this disables a security control and must never be
@@ -1598,6 +1610,22 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
     // Re-check after the mutations: a junction swapped in during provisioning
     // is detected before the caller trusts the result.
     reject_redirected_path(path)
+}
+
+/// Whether `path` is lexically or canonically inside `root`.
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let normalized = |value: &Path| -> Vec<String> {
+        std::path::absolute(value)
+            .unwrap_or_else(|_| value.to_path_buf())
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    };
+    let path_components = normalized(path);
+    let root_components = normalized(root);
+    !root_components.is_empty()
+        && path_components.len() >= root_components.len()
+        && path_components[..root_components.len()] == root_components[..]
 }
 
 /// Reject a target whose path or any ancestor is a reparse point.
@@ -1842,23 +1870,16 @@ fn reset_path_acl(_path: &Path) -> Result<(), String> {
 fn restrict_directory_acl(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        // The owner must be an administrator too: a directory pre-created by a
-        // standard user is owned by that user, and a restrictive DACL alone
-        // would still leave them able to take it back.
-        run_icacls(path, &["/setowner", "*S-1-5-32-544"])?;
-        // Reset first so any explicit ACE planted by a pre-creating user is
-        // wiped (inherited ACEs are then removed below), instead of surviving
-        // `/grant:r`, which only replaces ACEs for the granted SIDs.
+        // Fixed order, each step re-checked for reparse points inside
+        // `run_icacls`: wipe planted explicit ACEs, drop inherited ones, grant
+        // only SYSTEM/Administrators, then take ownership.
         run_icacls(path, &["/reset", "/Q"])?;
+        run_icacls(path, &["/inheritance:r"])?;
         run_icacls(
             path,
-            &[
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-            ],
-        )
+            &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+        )?;
+        run_icacls(path, &["/setowner", "*S-1-5-32-544"])
     }
     #[cfg(not(windows))]
     {
@@ -1867,14 +1888,29 @@ fn restrict_directory_acl(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Run `icacls` with fixed arguments (never through a shell).
+/// Run `icacls` with fixed arguments.
+///
+/// The executable is addressed absolutely under `%SystemRoot%\System32` (never
+/// through `PATH`), the inherited environment is cleared, and no shell is
+/// involved. The path is re-checked for reparse points immediately before the
+/// call, so `icacls` never operates on a redirect.
 #[cfg(windows)]
 fn run_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
-    let output = std::process::Command::new("icacls")
+    reject_redirected_path(path)?;
+    let icacls = system32_directory()?.join("icacls.exe");
+
+    let output = std::process::Command::new(&icacls)
         .arg(path)
         .args(args)
+        .env_clear()
         .output()
-        .map_err(|error| format!("failed to run icacls for {}: {error}", path.display()))?;
+        .map_err(|error| {
+            format!(
+                "failed to run {} for {}: {error}",
+                icacls.display(),
+                path.display()
+            )
+        })?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         let detail = detail.trim();
@@ -1889,6 +1925,15 @@ fn run_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Absolute path of `%SystemRoot%\System32`.
+#[cfg(windows)]
+fn system32_directory() -> Result<PathBuf, String> {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join("System32"))
+        .ok_or_else(|| "SystemRoot is not set; cannot locate icacls.exe".to_owned())
 }
 
 /// Map a directory error to a clear message, elevating permission problems.
@@ -1932,7 +1977,7 @@ fn audit_verify(config: &Config) -> CliExitCode {
 
 /// Verify the whole audit chain.
 fn run_audit_verify(config: &Config) -> Result<(), String> {
-    ensure_private_directory(&config.key_dir())?;
+    ensure_private_directory(&config.key_dir(), &config.data_dir)?;
     let key = AuditLog::load_or_create_key(&audit_key_path(config))
         .map_err(|error| format!("failed to load the audit key: {error}"))?;
     let verification = AuditLog::verify(&config.audit_dir(), &key)
@@ -3006,9 +3051,44 @@ mod tests {
         aegis_common::win32::verify_private_path(&child)
             .expect_err("the planted child starts insecure");
 
-        ensure_private_directory(&root).expect("provisioning repairs the planted child");
+        ensure_private_directory(&root, temp.path())
+            .expect("provisioning repairs the planted child");
 
         aegis_common::win32::verify_private_path(&child)
             .expect("the child inherits the private parent DACL");
+    }
+
+    #[test]
+    fn provisioning_outside_the_data_directory_is_refused() {
+        let data = tempfile::tempdir().expect("data directory");
+        let outside = tempfile::tempdir().expect("outside directory");
+        let target = outside.path().join("planted");
+
+        let error = ensure_private_directory(&target, data.path())
+            .expect_err("a path outside the data directory must be refused");
+        assert!(
+            error.contains("outside Aegis's data directory"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires administrator rights; CI runs ignored tests"]
+    fn provisioning_clears_explicit_and_inherited_aces() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let parent = temp.path().join("parent");
+        let root = parent.join("data");
+        std::fs::create_dir_all(&root).expect("data directory");
+
+        // An inherited permissive ACE from the parent ...
+        run_icacls(&parent, &["/grant", "*S-1-1-0:(OI)(CI)F"]).expect("grant inherited");
+        // ... plus an explicit permissive ACE on the child itself.
+        run_icacls(&root, &["/grant", "*S-1-1-0:(F)"]).expect("grant explicit");
+        aegis_common::win32::verify_private_path(&root).expect_err("starts insecure");
+
+        ensure_private_directory(&root, temp.path()).expect("provisioning must end private");
+
+        aegis_common::win32::verify_private_path(&root).expect("private after provisioning");
     }
 }

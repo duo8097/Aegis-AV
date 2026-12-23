@@ -277,7 +277,24 @@ Consequences: a signature-database update can re-check cached digests without
 rereading files, while rule/engine changes force a rescan (the engine inputs
 hash is part of the entry).
 
+## ADR-021: `icacls` provisions private directories in M2
+
+Decision (2026-12-23): the CLI provisions the quarantine, key, audit and state
+directories by invoking `%SystemRoot%\System32\icacls.exe` with fixed arguments
+(no shell, cleared environment), then verifies owner and DACL independently with
+`win32::verify_private_path`.
+
+Why: setting an explicit DACL and owner from Rust would add more unsafe code to
+the one audited module; `icacls` is a signed OS component, and the independent
+verification catches a failed or partial command.
+
+Long term: moving to `SetNamedSecurityInfoW` (and handle-relative file
+operations) in `aegis-common::win32` removes the process-spawn and TOCTOU
+windows and is the cleaner fix. Recorded as an open question.
+
 ## Open questions (need owner approval)
 
 - Signature database format details and update trust model (M1/M5).
 - IPC authentication mechanism for the service (M3/M5).
+- Replace the M2 `icacls` provisioning with `SetNamedSecurityInfoW` in
+  `aegis-common::win32` (removes a process spawn and a TOCTOU window).
