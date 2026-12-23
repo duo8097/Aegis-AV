@@ -292,6 +292,22 @@ Long term: moving to `SetNamedSecurityInfoW` (and handle-relative file
 operations) in `aegis-common::win32` removes the process-spawn and TOCTOU
 windows and is the cleaner fix. Recorded as an open question.
 
+## ADR-022: Private directories trust only SYSTEM and the Administrators group
+
+Decision (2026-12-23): `win32::verify_private_path` accepts write access only
+for `NT AUTHORITY\SYSTEM` (`S-1-5-18`) and `BUILTIN\Administrators`
+(`S-1-5-32-544`), and the owner must be one of those two. The built-in
+Administrator *account* (RID 500, a user SID) is rejected on purpose, as is
+every other account, including an administrator's own account.
+
+Why: an administrator's rights are already represented by the Administrators
+group ACE; an ACE for an individual account on a service directory is an
+anomaly (a pre-created file, a botched installer, or an attacker's leftover),
+and failing closed is cheap. Tests:
+`win32::tests::private_administrator_directory_is_accepted` and
+`win32::tests::administrator_account_ace_is_rejected_on_purpose` (both
+`#[ignore]`d because they need elevation; CI runs them).
+
 ## Open questions (need owner approval)
 
 - Signature database format details and update trust model (M1/M5).

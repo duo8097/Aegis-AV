@@ -409,6 +409,103 @@ mod platform {
         Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
     }
 
+    /// Reject a path if it or any ancestor is a reparse point.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` for a junction/symlink in the chain, or an
+    /// I/O error if a component cannot be inspected.
+    pub fn reject_redirected_path(path: &Path) -> io::Result<()> {
+        let absolute = std::path::absolute(path)?;
+        for ancestor in absolute.ancestors() {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    if metadata_is_reparse_point(&metadata) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{} is a junction or reparse point", ancestor.display()),
+                        ));
+                    }
+                }
+                // A missing component is created later; nothing to redirect yet.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether metadata carries the reparse-point attribute.
+    fn metadata_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// Apply the private-directory DACL and owner with `icacls`.
+    ///
+    /// Runs `%SystemRoot%\System32\icacls.exe` directly with a cleared
+    /// environment in this fixed order: reset (wipes explicit ACEs), remove
+    /// inheritance, grant only SYSTEM and Administrators, set the owner. A
+    /// reparse point is rejected immediately before every invocation.
+    ///
+    /// # Errors
+    /// Returns the spawn error, or `PermissionDenied` when `icacls` fails
+    /// (usually because the process is not elevated).
+    pub fn apply_private_dacl(path: &Path) -> io::Result<()> {
+        let steps: &[&[&str]] = &[
+            &["/reset", "/Q"],
+            &["/inheritance:r"],
+            &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+            &["/setowner", "*S-1-5-32-544"],
+        ];
+        for args in steps {
+            // Never run icacls on a path that is (or became) a reparse point.
+            reject_redirected_path(path)?;
+            run_icacls(path, args)?;
+        }
+        Ok(())
+    }
+
+    /// Reset a path's ACL so it inherits from its parent.
+    ///
+    /// Rejects a reparse point immediately before running `icacls`.
+    ///
+    /// # Errors
+    /// Returns the spawn error or `PermissionDenied` if `icacls` fails.
+    pub fn reset_path_acl(path: &Path) -> io::Result<()> {
+        reject_redirected_path(path)?;
+        run_icacls(path, &["/reset", "/Q"])
+    }
+
+    /// Run `icacls` by absolute path with a cleared environment.
+    fn run_icacls(path: &Path, args: &[&str]) -> io::Result<()> {
+        let system_root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SystemRoot is not set"))?;
+        let icacls = PathBuf::from(system_root)
+            .join("System32")
+            .join("icacls.exe");
+
+        let output = std::process::Command::new(&icacls)
+            .arg(path)
+            .args(args)
+            .env_clear()
+            .output()?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let detail = detail.trim();
+            let detail = if detail.is_empty() {
+                "icacls reported no detail"
+            } else {
+                detail
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("icacls failed for {}: {detail}", path.display()),
+            ));
+        }
+        Ok(())
+    }
+
     /// Roots of all fixed local drives (e.g. `C:\`).
     ///
     /// # Errors
@@ -864,6 +961,30 @@ mod fallback {
         Err(unsupported())
     }
 
+    /// Reparse-point checks are Windows-only in M2.
+    ///
+    /// # Errors
+    /// Always succeeds on other platforms (documented Windows-only check).
+    pub fn reject_redirected_path(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// ACL provisioning is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn apply_private_dacl(_path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// ACL reset is a no-op on platforms without `icacls`.
+    ///
+    /// # Errors
+    /// Never fails on other platforms.
+    pub fn reset_path_acl(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Registry access is Windows-only.
     ///
     /// # Errors
@@ -911,28 +1032,26 @@ mod fallback {
 
 #[cfg(not(windows))]
 pub use fallback::{
-    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, final_path,
-    fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string, registry_subkeys,
-    registry_values, short_path, verify_private_directory, verify_private_path,
+    apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
+    final_path, fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string,
+    registry_subkeys, registry_values, reject_redirected_path, reset_path_acl, short_path,
+    verify_private_directory, verify_private_path,
 };
 #[cfg(windows)]
 pub use platform::{
-    delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint, final_path,
-    fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string, registry_subkeys,
-    registry_values, short_path, verify_private_directory, verify_private_path,
+    apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
+    final_path, fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string,
+    registry_subkeys, registry_values, reject_redirected_path, reset_path_acl, short_path,
+    verify_private_directory, verify_private_path,
 };
 
 #[cfg(all(test, windows))]
 mod tests {
     use std::io::ErrorKind;
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
-    use super::{verify_private_directory, verify_private_path};
-
-    // Well-known SIDs: SYSTEM and the Administrators group. The numeric form
-    // keeps the test independent of localized account names.
-    const SYSTEM_SID: &str = "*S-1-5-18";
-    const ADMINISTRATORS_SID: &str = "*S-1-5-32-544";
+    use super::{apply_private_dacl, verify_private_directory, verify_private_path};
 
     #[test]
     fn user_owned_temp_directory_is_rejected() {
@@ -962,32 +1081,65 @@ mod tests {
     #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
     fn private_administrator_directory_is_accepted() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().to_string_lossy().into_owned();
 
-        let icacls = |args: &[&str]| {
-            let status = Command::new("icacls")
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .expect("icacls must be available");
-            assert!(status.success(), "icacls {args:?} failed");
-        };
-
-        // Owned by Administrators, no inherited or explicit foreign ACEs, and
-        // write access only for SYSTEM and Administrators. Mirrors the
-        // production provisioning order (reset, drop inheritance, grant, owner).
-        icacls(&[&path, "/reset", "/Q"]);
-        icacls(&[&path, "/inheritance:r"]);
-        icacls(&[
-            &path,
-            "/grant:r",
-            &format!("{SYSTEM_SID}:(OI)(CI)F"),
-            &format!("{ADMINISTRATORS_SID}:(OI)(CI)F"),
-        ]);
-        icacls(&[&path, "/setowner", ADMINISTRATORS_SID]);
+        // The same provisioning helper the CLI uses, so test and production
+        // cannot drift apart.
+        apply_private_dacl(dir.path()).expect("apply the private DACL");
 
         verify_private_directory(dir.path()).expect("a private administrator DACL is accepted");
+    }
+
+    #[test]
+    #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
+    fn administrator_account_ace_is_rejected_on_purpose() {
+        // The allowed set is exactly SYSTEM and the Administrators GROUP. The
+        // built-in Administrator ACCOUNT (RID 500) is a user SID and is
+        // rejected deliberately (ADR-022).
+        let dir = tempfile::tempdir().expect("temp dir");
+        apply_private_dacl(dir.path()).expect("apply the private DACL");
+
+        let administrator = builtin_administrator_sid();
+        plant_ace(dir.path(), &format!("*{administrator}:(F)"));
+
+        let error = verify_private_directory(dir.path())
+            .expect_err("an individual account ACE must be rejected");
+        assert!(
+            error.to_string().contains(&administrator),
+            "the error must name the offending SID, got: {error}"
+        );
+    }
+
+    /// SID of the built-in Administrator account (`...-500`).
+    fn builtin_administrator_sid() -> String {
+        let output = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .expect("whoami must be available");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let sid = text
+            .split(',')
+            .nth(1)
+            .expect("whoami prints a SID field")
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        let mut parts: Vec<&str> = sid.split('-').collect();
+        if let Some(last) = parts.last_mut() {
+            *last = "500";
+        }
+        parts.join("-")
+    }
+
+    /// Grant one ACE on a path for a test setup.
+    fn plant_ace(path: &Path, ace: &str) {
+        let status = Command::new("icacls")
+            .arg(path)
+            .args(["/grant", ace])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("icacls must be available");
+        assert!(status.success(), "icacls /grant {ace} failed");
     }
 
     #[test]

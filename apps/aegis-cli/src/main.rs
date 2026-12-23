@@ -1630,34 +1630,12 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
 
 /// Reject a target whose path or any ancestor is a reparse point.
 ///
-/// A junction (or any other reparse point) somewhere in the path would make
-/// the directory that is checked a different object from the one later written
-/// to, so provisioning refuses instead of following it. Unlike comparing
-/// canonical forms, this does not mistake 8.3 short names (e.g. `RUNNER~1` on
-/// CI runners) for a redirect.
+/// The platform check lives in [`aegis_common::win32`]; this wrapper only
+/// formats its error.
 fn reject_redirected_path(path: &Path) -> Result<(), String> {
-    let absolute = std::path::absolute(path).map_err(|error| {
-        format!(
-            "failed to resolve the absolute path of {}: {error}",
-            path.display()
-        )
-    })?;
-    for ancestor in absolute.ancestors() {
-        if std::fs::symlink_metadata(ancestor).is_err() {
-            // A missing component is created later; nothing to redirect yet.
-            continue;
-        }
-        if is_reparse_point(ancestor)? {
-            return Err(format!(
-                "refusing to use {}: {} is a junction or reparse point",
-                path.display(),
-                ancestor.display()
-            ));
-        }
-    }
-    Ok(())
+    aegis_common::win32::reject_redirected_path(path)
+        .map_err(|error| format!("refusing to use {}: {error}", path.display()))
 }
-
 /// Compare two paths the way Windows does: case-insensitively, ignoring the
 /// `\\?\` verbatim prefix and trailing separators.
 ///
@@ -1853,7 +1831,8 @@ fn repair_plausible_child(root: &Path, canonical_root: &Path, path: &Path) -> Re
 /// Reset an entry's ACL to inherit from its parent.
 #[cfg(windows)]
 fn reset_path_acl(path: &Path) -> Result<(), String> {
-    run_icacls(path, &["/reset", "/Q"])
+    aegis_common::win32::reset_path_acl(path)
+        .map_err(|error| format!("failed to reset the ACL of {}: {error}", path.display()))
 }
 
 /// ACL reset is a no-op on platforms without `icacls`.
@@ -1862,24 +1841,19 @@ fn reset_path_acl(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Restrict a directory to SYSTEM and Administrators with `icacls`.
+/// Restrict a directory to SYSTEM and Administrators.
 ///
-/// The command is invoked directly (never through a shell) with the path as
-/// one argument, so a path containing shell metacharacters cannot inject a
-/// command. The well-known SIDs are used instead of localized account names.
+/// The icacls sequence lives in [`aegis_common::win32::apply_private_dacl`] so
+/// tests and production cannot drift apart.
 fn restrict_directory_acl(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        // Fixed order, each step re-checked for reparse points inside
-        // `run_icacls`: wipe planted explicit ACEs, drop inherited ones, grant
-        // only SYSTEM/Administrators, then take ownership.
-        run_icacls(path, &["/reset", "/Q"])?;
-        run_icacls(path, &["/inheritance:r"])?;
-        run_icacls(
-            path,
-            &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
-        )?;
-        run_icacls(path, &["/setowner", "*S-1-5-32-544"])
+        aegis_common::win32::apply_private_dacl(path).map_err(|error| {
+            format!(
+                "Aegis requires administrator privileges to restrict the ACL of {}: {error}",
+                path.display()
+            )
+        })
     }
     #[cfg(not(windows))]
     {
@@ -1887,55 +1861,6 @@ fn restrict_directory_acl(path: &Path) -> Result<(), String> {
         Ok(())
     }
 }
-
-/// Run `icacls` with fixed arguments.
-///
-/// The executable is addressed absolutely under `%SystemRoot%\System32` (never
-/// through `PATH`), the inherited environment is cleared, and no shell is
-/// involved. The path is re-checked for reparse points immediately before the
-/// call, so `icacls` never operates on a redirect.
-#[cfg(windows)]
-fn run_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
-    reject_redirected_path(path)?;
-    let icacls = system32_directory()?.join("icacls.exe");
-
-    let output = std::process::Command::new(&icacls)
-        .arg(path)
-        .args(args)
-        .env_clear()
-        .output()
-        .map_err(|error| {
-            format!(
-                "failed to run {} for {}: {error}",
-                icacls.display(),
-                path.display()
-            )
-        })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let detail = detail.trim();
-        let suffix = if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        };
-        return Err(format!(
-            "Aegis requires administrator privileges to restrict the ACL of {}{suffix}",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Absolute path of `%SystemRoot%\System32`.
-#[cfg(windows)]
-fn system32_directory() -> Result<PathBuf, String> {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .map(|root| root.join("System32"))
-        .ok_or_else(|| "SystemRoot is not set; cannot locate icacls.exe".to_owned())
-}
-
 /// Map a directory error to a clear message, elevating permission problems.
 fn private_dir_error(error: &std::io::Error, dir: &Path) -> String {
     if error.kind() == ErrorKind::PermissionDenied {
@@ -2888,6 +2813,24 @@ mod tests {
         );
     }
 
+    /// Plant an arbitrary ACE on a path for a test (never used by production).
+    #[cfg(windows)]
+    fn plant_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let icacls = PathBuf::from(system_root)
+            .join("System32")
+            .join("icacls.exe");
+        let status = std::process::Command::new(icacls)
+            .arg(path)
+            .args(args)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("icacls {args:?} failed"))
+        }
+    }
     /// Create an NTFS directory junction; available to standard users, unlike
     /// directory symlinks. Returns `false` when the platform refuses.
     #[cfg(windows)]
@@ -3046,8 +2989,8 @@ mod tests {
 
         // Administrator-owned but explicitly world-writable, like a child
         // planted before the first elevated run.
-        run_icacls(&child, &["/setowner", "*S-1-5-32-544"]).expect("set owner");
-        run_icacls(&child, &["/grant", "*S-1-1-0:(F)"]).expect("grant Everyone");
+        plant_icacls(&child, &["/setowner", "*S-1-5-32-544"]).expect("set owner");
+        plant_icacls(&child, &["/grant", "*S-1-1-0:(F)"]).expect("grant Everyone");
         aegis_common::win32::verify_private_path(&child)
             .expect_err("the planted child starts insecure");
 
@@ -3082,9 +3025,9 @@ mod tests {
         std::fs::create_dir_all(&root).expect("data directory");
 
         // An inherited permissive ACE from the parent ...
-        run_icacls(&parent, &["/grant", "*S-1-1-0:(OI)(CI)F"]).expect("grant inherited");
+        plant_icacls(&parent, &["/grant", "*S-1-1-0:(OI)(CI)F"]).expect("grant inherited");
         // ... plus an explicit permissive ACE on the child itself.
-        run_icacls(&root, &["/grant", "*S-1-1-0:(F)"]).expect("grant explicit");
+        plant_icacls(&root, &["/grant", "*S-1-1-0:(F)"]).expect("grant explicit");
         aegis_common::win32::verify_private_path(&root).expect_err("starts insecure");
 
         ensure_private_directory(&root, temp.path()).expect("provisioning must end private");
