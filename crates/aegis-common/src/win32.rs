@@ -974,16 +974,18 @@ mod tests {
             assert!(status.success(), "icacls {args:?} failed");
         };
 
-        // Owned by Administrators, no inherited ACEs, write access only for
-        // SYSTEM and Administrators.
-        icacls(&[&path, "/setowner", ADMINISTRATORS_SID]);
+        // Owned by Administrators, no inherited or explicit foreign ACEs, and
+        // write access only for SYSTEM and Administrators. Mirrors the
+        // production provisioning order (reset, drop inheritance, grant, owner).
+        icacls(&[&path, "/reset", "/Q"]);
+        icacls(&[&path, "/inheritance:r"]);
         icacls(&[
             &path,
-            "/inheritance:r",
             "/grant:r",
             &format!("{SYSTEM_SID}:(OI)(CI)F"),
             &format!("{ADMINISTRATORS_SID}:(OI)(CI)F"),
         ]);
+        icacls(&[&path, "/setowner", ADMINISTRATORS_SID]);
 
         verify_private_directory(dir.path()).expect("a private administrator DACL is accepted");
     }
