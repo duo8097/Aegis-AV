@@ -62,27 +62,21 @@ cargo clippy --workspace --all-targets -- -D warnings
     Finished `dev` profile [unoptimized + debuginfo] (clean)
 
 cargo test --workspace
-    aegis-cli unit ................ 34 passed
+    aegis-cli unit ................ 38 passed, 1 ignored
     aegis-cli integration (cli) ... 16 passed, 1 ignored
     aegis-cli integration (m2) .... 13 passed
-    aegis-common unit ............ 72 passed, 1 ignored
+    aegis-common unit ............ 75 passed, 1 ignored
     aegis-common logging .......... 1 passed
     aegis-database ............... 16 passed
     aegis-detection .............. 37 passed
     aegis-heuristics ............. 32 passed
-    aegis-quarantine ............. 39 passed
-    aegis-scanner ................ 54 passed, 12 ignored
+    aegis-quarantine ............. 42 passed
+    aegis-scanner ................ 58 passed, 12 ignored
     aegis-signatures ............. 23 passed
-    = 337 passed; 0 failed; 14 ignored
-
-cargo test --workspace -- --ignored
-    13 of 14 pass locally (12 scanner symlink/ACL + 1 CLI symlink).
-    win32::tests::private_administrator_directory_is_accepted fails here ONLY
-    because this shell is not elevated (`icacls /setowner` is denied); it is
-    #[ignore]d for the elevated CI runner, where it is expected to pass.
+    = 351 passed; 0 failed; 15 ignored
 
 cargo build --workspace
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 58.04s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 36s
 ```
 
 ## Independent review
@@ -123,6 +117,32 @@ was not ACL-verified (now provisioned/verified, and the cache is disabled with a
 warning when it is not private), and the ACL provisioning did not set the
 directory owner (now `icacls /setowner` to Administrators). Remaining minors are
 documented in this report or in the threat model.
+
+### Adversarial review (before pushing)
+
+A separate adversarial reviewer attacked quarantine, the audit chain, the scan
+cache and the registry-path parser. **No blockers**; two majors:
+
+- **F1 (major):** a standard user can pre-create files inside
+  `%PROGRAMDATA%\Aegis` before the first elevated run; securing only the
+  directory left the planted files with the attacker's ACEs (cache poisoning
+  could hide EICAR, fake detections could quarantine a victim file, keys could
+  be planted). Fixed: owner/DACL verification now applies to files as well as
+  directories (`verify_private_path`), redirected paths are rejected, and
+  existing children are checked (reparse points refused, permissive ACLs reset
+  and re-verified, hard-linked entries refused) before any key, database or
+  audit file is trusted.
+- **F2 (major):** no single-writer lock on the audit log; concurrent elevated
+  runs corrupted the chain permanently. Fixed: the active segment is held with
+  an exclusive share mode for the log's lifetime, a second writer fails closed,
+  and head temp files are unique.
+
+Minors fixed: unbounded registry-prefix explosion, oversized registry values
+aborting quick scans, hard-link-less restore destinations, superscript device
+names, object durability before deleting the original, `..`-based internal-path
+bypass, future-dated cache entries, unbounded audit line reads. Residual risks
+recorded: rename directory-entry durability is best-effort, and a narrow
+path-based TOCTOU window remains around ACL/inspection operations.
 
 ## Decisions made without the owner (with reasons)
 
