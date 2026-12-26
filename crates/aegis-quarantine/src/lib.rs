@@ -2,27 +2,23 @@
 //!
 //! Two safety invariants live here, in the type system rather than in callers:
 //!
-//! - only reports that are malicious for a *trusted* reason can become a
-//!   [`QuarantineCandidate`];
+//! - only reports that are `Complete` and malicious for a *trusted* reason can
+//!   become a [`QuarantineCandidate`];
 //! - protected Windows paths can never be quarantined or restored into.
 //!
 //! The storage workstream owns `store.rs` (encryption, metadata) and
 //! `restore.rs` (path safety, purge); Phase 0 fixes their interfaces.
 
+mod candidate;
 pub mod restore;
 pub mod store;
 
 use std::path::{Component, Path, PathBuf};
 
-use aegis_common::{
-    Config, Detection, DetectionSource, FileReport, Severity, Sha256Digest, Verdict,
-};
+use aegis_common::Config;
 use thiserror::Error;
 
-/// Minimum severity for a detection to justify quarantine.
-pub const QUARANTINE_MIN_SEVERITY: Severity = Severity::High;
-/// Minimum confidence for a detection to justify quarantine.
-pub const QUARANTINE_MIN_CONFIDENCE: u8 = 70;
+pub use candidate::{QuarantineCandidate, QUARANTINE_MIN_CONFIDENCE, QUARANTINE_MIN_SEVERITY};
 
 /// Errors from quarantine operations.
 #[derive(Debug, Error)]
@@ -66,78 +62,6 @@ pub enum QuarantineError {
     /// Work scheduled for a later phase.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
-}
-
-/// A file approved for quarantine.
-///
-/// The only constructor validates the report, so `Suspicious`, `Unknown`,
-/// `Clean` and heuristic-only results can never reach the storage layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuarantineCandidate {
-    original_path: PathBuf,
-    sha256: Sha256Digest,
-    detections: Vec<Detection>,
-}
-
-impl QuarantineCandidate {
-    /// Validate a file report and build a candidate.
-    ///
-    /// Eligible only when the verdict is [`Verdict::Malicious`] *and* at least
-    /// one `Hash` or `Yara` detection has severity >= [`QUARANTINE_MIN_SEVERITY`]
-    /// and confidence >= [`QUARANTINE_MIN_CONFIDENCE`]. Heuristic detections
-    /// never qualify.
-    ///
-    /// # Errors
-    /// Returns [`QuarantineError::NotEligible`] otherwise.
-    pub fn try_new(report: &FileReport) -> Result<Self, QuarantineError> {
-        if report.verdict != Verdict::Malicious {
-            return Err(QuarantineError::NotEligible(format!(
-                "verdict is {:?}, not malicious",
-                report.verdict
-            )));
-        }
-
-        let trusted = report.detections.iter().any(|detection| {
-            matches!(
-                detection.source,
-                DetectionSource::Hash | DetectionSource::Yara
-            ) && detection.severity >= QUARANTINE_MIN_SEVERITY
-                && detection.confidence.get() >= QUARANTINE_MIN_CONFIDENCE
-        });
-        if !trusted {
-            return Err(QuarantineError::NotEligible(
-                "no Hash or YARA detection with severity >= High and confidence >= 70".to_owned(),
-            ));
-        }
-
-        let sha256 = report.sha256.ok_or_else(|| {
-            QuarantineError::NotEligible("the file has no SHA-256 digest".to_owned())
-        })?;
-
-        Ok(Self {
-            original_path: report.path.clone(),
-            sha256,
-            detections: report.detections.clone(),
-        })
-    }
-
-    /// Path the file was read from.
-    #[must_use]
-    pub fn original_path(&self) -> &Path {
-        &self.original_path
-    }
-
-    /// SHA-256 of the content that was detected.
-    #[must_use]
-    pub fn sha256(&self) -> Sha256Digest {
-        self.sha256
-    }
-
-    /// Detections that justified quarantine.
-    #[must_use]
-    pub fn detections(&self) -> &[Detection] {
-        &self.detections
-    }
 }
 
 /// Paths that must never be quarantined or used as a restore destination.
@@ -381,7 +305,10 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use aegis_common::{Confidence, Detection};
+    use aegis_common::{
+        Confidence, Detection, DetectionSource, FileReport, ScanStatus, Severity, Sha256Digest,
+        Verdict,
+    };
 
     use super::*;
 
@@ -401,7 +328,7 @@ mod tests {
             path: PathBuf::from(r"C:\Users\public\sample.bin"),
             sha256: Some(Sha256Digest::from_bytes([7u8; 32])),
             size: Some(10),
-            status: aegis_common::ScanStatus::Complete,
+            status: ScanStatus::Complete,
             verdict,
             detections,
             errors: Vec::new(),

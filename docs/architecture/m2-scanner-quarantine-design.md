@@ -57,12 +57,13 @@ own data directory is always excluded internally.
 
 ### Eligibility (type-enforced)
 
-`QuarantineCandidate::try_new(&FileReport)` is the only constructor. It requires
-`Verdict::Malicious` **and** a `Hash` or `Yara` detection with severity >= High
-and confidence >= 70 (YARA only counts with that metadata). Heuristic-only,
-`Suspicious`, `Unknown` and `Clean` reports cannot construct a candidate.
-Quarantine is opt-in (`--quarantine` or `quarantine_on_detect`), never automatic
-in M2.
+`QuarantineCandidate::try_new(&FileReport)` is the only constructor, and its
+fields are private to `candidate.rs`. It requires `ScanStatus::Complete`,
+`Verdict::Malicious`, a SHA-256 digest, **and** a `Hash` or `Yara` detection
+with severity >= High and confidence >= 70 (YARA only counts with that
+metadata). `Partial`/`Skipped` scans, heuristic-only, `Suspicious`, `Unknown`
+and `Clean` reports cannot construct a candidate. Quarantine is opt-in
+(`--quarantine` or `quarantine_on_detect`), never automatic in M2.
 
 ### Protected paths
 

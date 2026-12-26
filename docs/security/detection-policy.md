@@ -50,19 +50,27 @@ verdict requires a hash signature or a YARA rule.
 Quarantine removes a file from its original location, so it is narrower than
 the `Malicious` verdict and always opt-in:
 
+- The scan must be `Complete`. A `Partial` or `Skipped` report is never
+  quarantined, even when its verdict is `Malicious` (for example a file
+  between `max_analysis_size` and `max_file_size`, or a run where a detector
+  failed).
 - Only a `Malicious` verdict is eligible.
 - At least one `Hash` or `YARA` detection must have severity `High` or
   `Critical` **and** confidence of at least 70. YARA counts only when its
   metadata provides that severity/confidence.
 - Heuristic-only results are never eligible, even at maximum severity and
   confidence. `Suspicious`, `Unknown` and `Clean` are never eligible.
+- A SHA-256 digest must be present.
 - Opt-in only: `--quarantine` or `quarantine_on_detect: true`. The default is
   off, so a scan reports without removing anything.
 
 The check is type-enforced: `QuarantineCandidate` is the only way into the
-store, so an ineligible report cannot be quarantined even by a caller that
-tries. The threshold matches the `Malicious` verdict, so quarantine only ever
-holds files that were already `Malicious` for a hash/YARA reason.
+store, its fields are private to its own module, and
+`QuarantineCandidate::try_new` is its only constructor, so an ineligible report
+cannot be quarantined even by a caller that tries. The threshold matches the
+`Malicious` verdict, so quarantine only ever holds files that were already
+`Complete` and `Malicious` for a hash/YARA reason. The invariants are covered
+by the property tests in `crates/aegis-quarantine/src/candidate.rs`.
 
 ## Restore and purge (M2)
 
