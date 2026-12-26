@@ -167,10 +167,13 @@ fn default_quick_scan_targets() -> Vec<PathBuf> {
 ///
 /// The result is absolute and never depends on the current working directory:
 ///
-/// 1. `%PROGRAMDATA%\Aegis` when `PROGRAMDATA` is set (normal on Windows),
-/// 2. `$XDG_DATA_HOME/aegis`,
-/// 3. `$HOME/.local/share/aegis`,
-/// 4. [`std::env::temp_dir`]`/aegis` as the last resort.
+/// 1. On Windows, the `ProgramData` known folder from
+///    [`crate::win32::program_data_directory`] (`SHGetKnownFolderPath`), never
+///    from an environment variable, giving `<ProgramData>\Aegis`;
+/// 2. otherwise `%PROGRAMDATA%\Aegis` when `PROGRAMDATA` is set,
+/// 3. `$XDG_DATA_HOME/aegis`,
+/// 4. `$HOME/.local/share/aegis`,
+/// 5. [`std::env::temp_dir`]`/aegis` as the last resort.
 ///
 /// Empty and relative environment variables are treated as unset, so a
 /// bogus `HOME=relative` cannot make the result relative. The temporary
@@ -184,6 +187,11 @@ fn default_data_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
+
+    #[cfg(windows)]
+    if let Ok(program_data) = crate::win32::program_data_directory() {
+        return program_data.join("Aegis");
+    }
 
     if let Some(program_data) = env_path("PROGRAMDATA") {
         program_data.join("Aegis")

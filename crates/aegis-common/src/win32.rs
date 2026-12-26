@@ -56,9 +56,10 @@ mod platform {
         CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
     use windows_sys::Win32::Security::{
-        CreateWellKnownSid, GetAce, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+        CreateWellKnownSid, GetAce, GetTokenInformation, TokenElevation,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
@@ -72,7 +73,11 @@ mod platform {
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
     };
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemDirectoryW, GetWindowsDirectoryW,
+    };
     use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
     use super::{FileFingerprint, RegistryHive, RegistryValue};
@@ -115,6 +120,264 @@ mod platform {
 
     fn last_error() -> io::Error {
         io::Error::last_os_error()
+    }
+
+    /// The Windows directory (`GetWindowsDirectoryW`), never from the
+    /// environment.
+    ///
+    /// # Errors
+    /// Returns the OS error if the path cannot be queried, or `InvalidData`
+    /// if the API did not return an absolute local drive path.
+    pub fn windows_directory() -> io::Result<PathBuf> {
+        query_system_directory(GetWindowsDirectoryW, "GetWindowsDirectoryW")
+    }
+
+    /// The System32 directory (`GetSystemDirectoryW`), never from the
+    /// environment.
+    ///
+    /// # Errors
+    /// Returns the OS error if the path cannot be queried, or `InvalidData`
+    /// if the API did not return an absolute local drive path.
+    pub fn system_directory() -> io::Result<PathBuf> {
+        query_system_directory(GetSystemDirectoryW, "GetSystemDirectoryW")
+    }
+
+    /// The `ProgramData` directory, never from the environment.
+    ///
+    /// Reads the expanded `Common AppData` shell folder from the registry and
+    /// falls back to `<system drive>\ProgramData` derived from
+    /// `GetWindowsDirectoryW`. Both sources are independent of the process
+    /// environment.
+    ///
+    /// # Errors
+    /// Returns the OS error if neither source resolves to an existing local
+    /// directory.
+    pub fn program_data_directory() -> io::Result<PathBuf> {
+        if let Ok(Some(text)) = registry_string(
+            RegistryHive::LocalMachine,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+            "Common AppData",
+        ) {
+            if let Ok(path) = validate_local_directory(Path::new(&text), "ProgramData") {
+                return Ok(path);
+            }
+        }
+        let fallback = system_drive_root()?.join("ProgramData");
+        validate_local_directory(&fallback, "ProgramData")
+    }
+
+    /// Root of the drive holding the Windows directory (e.g. `C:\`).
+    ///
+    /// # Errors
+    /// Returns the OS error if the Windows directory cannot be queried, or
+    /// `InvalidData` if it has no drive prefix.
+    pub fn system_drive_root() -> io::Result<PathBuf> {
+        use std::path::{Component, Prefix};
+        let windows = windows_directory()?;
+        match windows.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) => Ok(PathBuf::from(format!("{}:\\", char::from(letter)))),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the Windows directory {} has no drive prefix",
+                        windows.display()
+                    ),
+                )),
+            },
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the Windows directory {} has no drive prefix",
+                    windows.display()
+                ),
+            )),
+        }
+    }
+
+    /// Absolute, canonical path of the system `icacls.exe`, derived from the
+    /// OS (`GetSystemDirectoryW`), never from the environment.
+    ///
+    /// # Errors
+    /// Returns the OS error if the system directory or `icacls.exe` cannot be
+    /// resolved, or `InvalidData` if the result is not a local drive path.
+    pub fn icacls_path() -> io::Result<PathBuf> {
+        let directory = system_directory()?;
+        let icacls = directory.join("icacls.exe");
+        let metadata = std::fs::metadata(&icacls)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not a file", icacls.display()),
+            ));
+        }
+        let canonical = simplify_verbatim(&std::fs::canonicalize(&icacls)?);
+        validate_local_absolute_file(&canonical, "icacls.exe")
+    }
+
+    /// Whether the current process token is elevated.
+    ///
+    /// # Errors
+    /// Returns the OS error if the token cannot be queried.
+    pub fn is_elevated() -> io::Result<bool> {
+        let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        // SAFETY: pseudo handle for the current process; `token` is a valid
+        // out-parameter.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
+        if opened == 0 {
+            return Err(last_error());
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        // SAFETY: `token` is an open token handle and the out-structure has
+        // the exact size asked for.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&raw mut elevation).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &raw mut returned,
+            )
+        };
+        let error = if ok == 0 { Some(last_error()) } else { None };
+        // SAFETY: `token` was opened above and is closed exactly once.
+        unsafe {
+            CloseHandle(token);
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(elevation.TokenIsElevated != 0),
+        }
+    }
+
+    /// Query a Win32 directory API and return a validated, canonical local path.
+    fn query_system_directory(
+        query: unsafe extern "system" fn(*mut u16, u32) -> u32,
+        name: &str,
+    ) -> io::Result<PathBuf> {
+        let mut capacity = 260usize;
+        loop {
+            let mut buffer = vec![0u16; capacity];
+            // SAFETY: `buffer` has `capacity` UTF-16 units, as requested.
+            let written = unsafe { query(buffer.as_mut_ptr(), capacity as u32) };
+            if written == 0 {
+                return Err(last_error());
+            }
+            let written = written as usize;
+            if written < capacity {
+                buffer.truncate(written);
+                let text = String::from_utf16(&buffer).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} returned invalid UTF-16"),
+                    )
+                })?;
+                return validate_local_directory(Path::new(&text), name);
+            }
+            if written > 32_767 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{name} returned an implausible path length {written}"),
+                ));
+            }
+            capacity = written;
+        }
+    }
+
+    /// Require an absolute local drive path that resolves to an existing
+    /// directory, and return its canonical non-verbatim form.
+    pub(super) fn validate_local_directory(path: &Path, name: &str) -> io::Result<PathBuf> {
+        use std::path::{Component, Prefix};
+
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} returned a relative path: {}", path.display()),
+            ));
+        }
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{name} returned a path that is not a local drive path: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        let canonical = simplify_verbatim(&std::fs::canonicalize(path)?);
+        if !std::fs::metadata(&canonical)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{name} did not resolve to a directory: {}",
+                    canonical.display()
+                ),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    /// Require an absolute local drive path that names an existing file.
+    fn validate_local_absolute_file(path: &Path, name: &str) -> io::Result<PathBuf> {
+        use std::path::{Component, Prefix};
+
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} resolved to a relative path: {}", path.display()),
+            ));
+        }
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{name} resolved to a path that is not a local drive path: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not a file", path.display()),
+            ));
+        }
+        Ok(path.to_path_buf())
+    }
+
+    /// Reduce a canonical `\\?\C:\...` or `\\?\UNC\server\share\...` path to
+    /// its plain DOS / UNC form.
+    #[must_use]
+    pub fn simplify_verbatim(path: &Path) -> PathBuf {
+        use std::path::{Component, Prefix};
+
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return path.to_path_buf();
+        };
+        let base = match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => format!("{}:\\", char::from(letter)),
+            Prefix::VerbatimUNC(server, share) => format!(
+                "\\\\{}\\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            ),
+            _ => return path.to_path_buf(),
+        };
+        let mut simplified = PathBuf::from(base);
+        for component in components {
+            if let Component::Normal(part) = component {
+                simplified.push(part);
+            }
+        }
+        simplified
     }
 
     /// Protect `plaintext` with DPAPI (machine scope, no UI).
@@ -443,10 +706,12 @@ mod platform {
 
     /// Apply the private-directory DACL and owner with `icacls`.
     ///
-    /// Runs `%SystemRoot%\System32\icacls.exe` directly with a cleared
-    /// environment in this fixed order: reset (wipes explicit ACEs), remove
-    /// inheritance, grant only SYSTEM and Administrators, set the owner. A
-    /// reparse point is rejected immediately before every invocation.
+    /// Runs the OS-resolved `<System32>\icacls.exe` (from
+    /// `GetSystemDirectoryW`, never from the environment) directly with a
+    /// cleared environment and the system directory as working directory, in
+    /// this fixed order: reset (wipes explicit ACEs), remove inheritance,
+    /// grant only SYSTEM and Administrators, set the owner. A reparse point is
+    /// rejected immediately before every invocation.
     ///
     /// # Errors
     /// Returns the spawn error, or `PermissionDenied` when `icacls` fails
@@ -477,17 +742,26 @@ mod platform {
         run_icacls(path, &["/reset", "/Q"])
     }
 
-    /// Run `icacls` by absolute path with a cleared environment.
+    /// Run the OS-resolved `icacls` by absolute path with a cleared
+    /// environment and the system directory as its working directory.
     fn run_icacls(path: &Path, args: &[&str]) -> io::Result<()> {
-        let system_root = std::env::var_os("SystemRoot")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SystemRoot is not set"))?;
-        let icacls = PathBuf::from(system_root)
-            .join("System32")
-            .join("icacls.exe");
+        let system_dir = system_directory()?;
+        let icacls = icacls_path()?;
+        if !icacls.starts_with(&system_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "resolved icacls path {} is not inside {}",
+                    icacls.display(),
+                    system_dir.display()
+                ),
+            ));
+        }
 
         let output = std::process::Command::new(&icacls)
             .arg(path)
             .args(args)
+            .current_dir(&system_dir)
             .env_clear()
             .output()?;
         if !output.status.success() {
@@ -961,6 +1235,61 @@ mod fallback {
         Err(unsupported())
     }
 
+    /// Windows directory queries are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn windows_directory() -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// System directory queries are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn system_directory() -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// ProgramData known-folder queries are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn program_data_directory() -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// System drive root queries are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn system_drive_root() -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// `icacls` is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn icacls_path() -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// Process elevation is Windows-only; other platforms report not
+    /// elevated.
+    ///
+    /// # Errors
+    /// Never fails on other platforms.
+    pub fn is_elevated() -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Verbatim path simplification is a no-op on other platforms.
+    #[must_use]
+    pub fn simplify_verbatim(path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+
     /// Reparse-point checks are Windows-only in M2.
     ///
     /// # Errors
@@ -1033,16 +1362,18 @@ mod fallback {
 #[cfg(not(windows))]
 pub use fallback::{
     apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
-    final_path, fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string,
-    registry_subkeys, registry_values, reject_redirected_path, reset_path_acl, short_path,
-    verify_private_directory, verify_private_path,
+    final_path, fixed_drive_roots, hard_link_count, icacls_path, is_elevated, open_for_quarantine,
+    program_data_directory, registry_string, registry_subkeys, registry_values,
+    reject_redirected_path, reset_path_acl, short_path, simplify_verbatim, system_directory,
+    system_drive_root, verify_private_directory, verify_private_path, windows_directory,
 };
 #[cfg(windows)]
 pub use platform::{
     apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
-    final_path, fixed_drive_roots, hard_link_count, open_for_quarantine, registry_string,
-    registry_subkeys, registry_values, reject_redirected_path, reset_path_acl, short_path,
-    verify_private_directory, verify_private_path,
+    final_path, fixed_drive_roots, hard_link_count, icacls_path, is_elevated, open_for_quarantine,
+    program_data_directory, registry_string, registry_subkeys, registry_values,
+    reject_redirected_path, reset_path_acl, short_path, simplify_verbatim, system_directory,
+    system_drive_root, verify_private_directory, verify_private_path, windows_directory,
 };
 
 #[cfg(all(test, windows))]
@@ -1140,6 +1471,175 @@ mod tests {
             .status()
             .expect("icacls must be available");
         assert!(status.success(), "icacls /grant {ace} failed");
+    }
+
+    #[test]
+    fn system_directories_are_absolute_local_and_canonical() {
+        use std::path::Prefix;
+
+        let windows = super::windows_directory().expect("windows directory");
+        let system = super::system_directory().expect("system directory");
+        let icacls = super::icacls_path().expect("icacls path");
+
+        for path in [&windows, &system] {
+            assert!(path.is_absolute(), "{} must be absolute", path.display());
+            match path.components().next() {
+                Some(std::path::Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::Disk(_)) => {}
+                other => panic!(
+                    "{} must be a local drive path, got {other:?}",
+                    path.display()
+                ),
+            }
+            assert!(
+                std::fs::metadata(path)
+                    .expect("system path exists")
+                    .is_dir(),
+                "{} must be a directory",
+                path.display()
+            );
+            let canonical =
+                super::simplify_verbatim(&std::fs::canonicalize(path).expect("canonical"));
+            assert!(
+                canonical
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy()),
+                "{} must already be canonical ({})",
+                path.display(),
+                canonical.display()
+            );
+        }
+        assert!(
+            system.starts_with(&windows),
+            "{} should be inside {}",
+            system.display(),
+            windows.display()
+        );
+        assert!(
+            icacls
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&system.join("icacls.exe").to_string_lossy()),
+            "icacls must come from GetSystemDirectoryW: {}",
+            icacls.display()
+        );
+        assert!(icacls.is_absolute(), "icacls path must be absolute");
+    }
+
+    #[test]
+    fn local_directory_validation_rejects_relative_and_unc_paths() {
+        let invalid = [
+            std::path::Path::new(r"Windows"),
+            std::path::Path::new(r".\Windows"),
+            std::path::Path::new(r"\\server\share\Windows"),
+            std::path::Path::new(r"\\?\C:\Windows"),
+        ];
+        for path in invalid {
+            let error = super::platform::validate_local_directory(path, "test")
+                .expect_err("non-local or relative paths must be rejected");
+            assert!(
+                error.to_string().contains("relative")
+                    || error.to_string().contains("not a local drive path"),
+                "unexpected error for {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    const DIR_CHILD_ENV: &str = "AEGIS_WIN32_DIR_CHILD";
+    const DIR_EXPECT_WINDOWS_ENV: &str = "AEGIS_WIN32_EXPECT_WINDOWS";
+    const DIR_EXPECT_SYSTEM_ENV: &str = "AEGIS_WIN32_EXPECT_SYSTEM";
+
+    #[test]
+    fn system_directories_ignore_a_scrubbed_or_poisoned_environment() {
+        if std::env::var_os(DIR_CHILD_ENV).is_some() {
+            let expected_windows_value = std::env::var_os(DIR_EXPECT_WINDOWS_ENV).expect("windows");
+            let expected_system_value = std::env::var_os(DIR_EXPECT_SYSTEM_ENV).expect("system");
+            let expected_windows = Path::new(&expected_windows_value);
+            let expected_system = Path::new(&expected_system_value);
+            let windows = super::windows_directory().expect("windows directory");
+            let system = super::system_directory().expect("system directory");
+            let icacls = super::icacls_path().expect("icacls path");
+            assert!(
+                windows
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected_windows.to_string_lossy()),
+                "GetWindowsDirectoryW must ignore the environment: {} != {}",
+                windows.display(),
+                expected_windows.display()
+            );
+            assert!(
+                system
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected_system.to_string_lossy()),
+                "GetSystemDirectoryW must ignore the environment: {} != {}",
+                system.display(),
+                expected_system.display()
+            );
+            assert!(
+                icacls
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&system.join("icacls.exe").to_string_lossy()),
+                "icacls must be resolved from the OS system directory: {}",
+                icacls.display()
+            );
+            assert!(icacls.is_absolute());
+            return;
+        }
+
+        let expected_windows = super::windows_directory().expect("windows directory");
+        let expected_system = super::system_directory().expect("system directory");
+        let executable = std::env::current_exe().expect("test executable");
+        let test_name = "tests::system_directories_ignore_a_scrubbed_or_poisoned_environment";
+        let cases: Vec<Vec<(&str, Option<&str>)>> = vec![
+            vec![
+                ("SystemRoot", None),
+                ("windir", None),
+                ("ProgramData", None),
+                ("SystemDrive", None),
+            ],
+            vec![
+                ("SystemRoot", Some(r"C:\Aegis-Win32-Poisoned\Windows")),
+                ("windir", Some(r"C:\Aegis-Win32-Poisoned\Windows")),
+                ("ProgramData", Some(r"C:\Aegis-Win32-Poisoned\ProgramData")),
+                ("SystemDrive", Some("Q:")),
+            ],
+            vec![
+                ("SystemRoot", Some("Windows")),
+                ("windir", Some("relative")),
+                ("ProgramData", Some("relative")),
+                ("SystemDrive", Some("C")),
+            ],
+            vec![
+                ("SystemRoot", Some(r"\\server\share\Windows")),
+                ("windir", Some(r"\\server\share\Windows")),
+                ("ProgramData", Some(r"\\server\share\ProgramData")),
+                ("SystemDrive", Some(r"\\server\share")),
+            ],
+        ];
+        for case in cases {
+            let mut command = Command::new(&executable);
+            command.args(["--exact", test_name, "--nocapture"]);
+            for (key, value) in &case {
+                match value {
+                    Some(value) => {
+                        command.env(key, value);
+                    }
+                    None => {
+                        command.env_remove(key);
+                    }
+                }
+            }
+            command.env(DIR_CHILD_ENV, "1");
+            command.env(DIR_EXPECT_WINDOWS_ENV, &expected_windows);
+            command.env(DIR_EXPECT_SYSTEM_ENV, &expected_system);
+            let output = command.output().expect("run the child test process");
+            assert!(
+                output.status.success(),
+                "child failed for environment case {case:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

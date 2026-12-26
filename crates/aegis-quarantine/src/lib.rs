@@ -144,40 +144,64 @@ impl QuarantineCandidate {
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedPaths {
     roots: Vec<PathBuf>,
+    /// Root of the drive holding the Windows directory, derived from the OS
+    /// (`GetWindowsDirectoryW`), never from the environment.
+    system_drive: Option<PathBuf>,
 }
 
 impl ProtectedPaths {
     /// Build the protection list for a configuration.
     ///
-    /// Always includes the Windows directory, boot/recovery/system-volume
-    /// directories, Defender's data, Aegis's own data and install directories,
-    /// plus `protected_paths_extra` from the configuration.
+    /// Always includes the Windows directory, the system directory,
+    /// boot/recovery/system-volume directories, Defender's data, Aegis's own
+    /// data and install directories, plus `protected_paths_extra` from the
+    /// configuration.
+    ///
+    /// Every system location comes from the Win32 API
+    /// (`GetWindowsDirectoryW`, `GetSystemDirectoryW`,
+    /// `SHGetKnownFolderPath`, `GetLogicalDrives`), never from environment
+    /// variables, so a scrubbed or poisoned environment cannot remove the
+    /// protection of `C:\Windows`.
     #[must_use]
     pub fn for_config(config: &Config) -> Self {
         let mut roots: Vec<PathBuf> = Vec::new();
 
-        for variable in ["SystemRoot", "windir"] {
-            if let Some(value) = std::env::var_os(variable) {
-                roots.push(PathBuf::from(value));
+        if let Ok(windows_directory) = aegis_common::win32::windows_directory() {
+            roots.push(windows_directory);
+        }
+        if let Ok(system_directory) = aegis_common::win32::system_directory() {
+            if !roots
+                .iter()
+                .any(|root| normalize(root) == normalize(&system_directory))
+            {
+                roots.push(system_directory);
             }
         }
-        if let Some(program_data) = std::env::var_os("ProgramData") {
-            roots.push(
-                PathBuf::from(&program_data)
-                    .join("Microsoft")
-                    .join("Windows Defender"),
-            );
+        if let Ok(program_data) = aegis_common::win32::program_data_directory() {
+            roots.push(program_data.join("Microsoft").join("Windows Defender"));
+        }
+        if let Ok(system_drive) = aegis_common::win32::system_drive_root() {
+            let defender = system_drive
+                .join("ProgramData")
+                .join("Microsoft")
+                .join("Windows Defender");
+            if !roots
+                .iter()
+                .any(|root| normalize(root) == normalize(&defender))
+            {
+                roots.push(defender);
+            }
         }
         // Protect the boot/recovery trees on *every* fixed volume, not only
         // the system drive: a second disk can hold an EFI system partition, a
         // recovery image or a shadow-copy store. Drive enumeration failures
         // are ignored; the Windows directory still covers the critical trees.
         let mut volumes = aegis_common::win32::fixed_drive_roots().unwrap_or_default();
-        if let Some(system_drive) = std::env::var_os("SystemDrive") {
-            let root = PathBuf::from(format!("{}\\", system_drive.to_string_lossy()));
-            let normalized = normalize(&root);
+        let system_drive = aegis_common::win32::system_drive_root().ok();
+        if let Some(root) = &system_drive {
+            let normalized = normalize(root);
             if !volumes.iter().any(|volume| normalize(volume) == normalized) {
-                volumes.push(root);
+                volumes.push(root.clone());
             }
         }
         for volume in &volumes {
@@ -195,7 +219,10 @@ impl ProtectedPaths {
         roots.extend(config.protected_paths_extra.iter().cloned());
 
         roots.retain(|root| !root.as_os_str().is_empty());
-        Self { roots }
+        Self {
+            roots,
+            system_drive,
+        }
     }
 
     /// Whether `path` is protected.
@@ -249,25 +276,22 @@ impl ProtectedPaths {
         }
 
         // Boot files and kernel memory files live at the root of the system drive.
-        if let Some(system_drive) = std::env::var_os("SystemDrive") {
-            let root = PathBuf::from(format!("{}\\", system_drive.to_string_lossy()));
-            if let Ok(relative) = path.strip_prefix(&root) {
-                if relative.components().count() == 1 {
-                    let name = relative
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    const BOOT_FILES: &[&str] = &[
-                        "bootmgr",
-                        "bootnxt",
-                        "pagefile.sys",
-                        "hiberfil.sys",
-                        "swapfile.sys",
-                        "ntuser.dat",
-                    ];
-                    if BOOT_FILES.contains(&name.as_str()) {
-                        return true;
-                    }
+        if let Some(system_drive) = &self.system_drive {
+            let root_components = normalized_components(system_drive);
+            if normalized.len() == root_components.len() + 1
+                && normalized[..root_components.len()] == root_components[..]
+            {
+                let name = normalized.last().map(String::as_str).unwrap_or_default();
+                const BOOT_FILES: &[&str] = &[
+                    "bootmgr",
+                    "bootnxt",
+                    "pagefile.sys",
+                    "hiberfil.sys",
+                    "swapfile.sys",
+                    "ntuser.dat",
+                ];
+                if BOOT_FILES.contains(&name) {
+                    return true;
                 }
             }
         }
@@ -427,13 +451,19 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn system_root() -> PathBuf {
+        aegis_common::win32::windows_directory().expect("the Windows directory must resolve")
+    }
+
+    #[cfg(windows)]
     #[test]
     fn system_paths_are_protected() {
         let config = Config::default();
         let protected = ProtectedPaths::for_config(&config);
-        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
         assert!(protected.is_protected(
-            &PathBuf::from(system_root)
+            &aegis_common::win32::windows_directory()
+                .expect("the Windows directory must resolve")
                 .join("System32")
                 .join("kernel32.dll")
         ));
@@ -464,10 +494,8 @@ mod tests {
     #[test]
     fn win32_aliases_of_system_paths_are_protected() {
         let protected = ProtectedPaths::for_config(&Config::default());
-        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
-        let target = PathBuf::from(&system_root)
-            .join("System32")
-            .join("kernel32.dll");
+        let system_root = system_root();
+        let target = system_root.join("System32").join("kernel32.dll");
         assert!(target.exists(), "{} should exist", target.display());
 
         let verbatim = PathBuf::from(format!(r"\\?\{}", target.display()));
@@ -550,5 +578,131 @@ mod tests {
             protected.is_protected(&junction.join("sample.exe")),
             "a junction to a protected root must be protected"
         );
+    }
+
+    #[cfg(windows)]
+    const B1_CHILD_ENV: &str = "AEGIS_B1_PROTECTED_CHILD";
+    #[cfg(windows)]
+    const B1_EXPECT_WINDOWS_ENV: &str = "AEGIS_B1_EXPECT_WINDOWS";
+    #[cfg(windows)]
+    const B1_EXPECT_SYSTEM_ENV: &str = "AEGIS_B1_EXPECT_SYSTEM";
+
+    /// Subprocess test (B1): with `SystemRoot`/`windir`/`ProgramData`/
+    /// `SystemDrive` removed, poisoned with a fake local tree, relative or UNC,
+    /// the protected-path set still protects the real Windows tree and ignores
+    /// the poisoned values.
+    #[cfg(windows)]
+    #[test]
+    fn protected_paths_ignore_a_scrubbed_or_poisoned_environment() {
+        if std::env::var_os(B1_CHILD_ENV).is_some() {
+            let expected_windows = PathBuf::from(
+                std::env::var_os(B1_EXPECT_WINDOWS_ENV).expect("expected windows directory"),
+            );
+            let expected_system = PathBuf::from(
+                std::env::var_os(B1_EXPECT_SYSTEM_ENV).expect("expected system directory"),
+            );
+            let actual_windows =
+                aegis_common::win32::windows_directory().expect("windows directory");
+            let actual_system = aegis_common::win32::system_directory().expect("system directory");
+            assert_eq!(
+                normalize(&actual_windows),
+                normalize(&expected_windows),
+                "GetWindowsDirectoryW must win over the environment"
+            );
+            assert_eq!(
+                normalize(&actual_system),
+                normalize(&expected_system),
+                "GetSystemDirectoryW must win over the environment"
+            );
+            assert!(
+                actual_windows.is_absolute() && actual_system.is_absolute(),
+                "system directories must be absolute"
+            );
+
+            let config = Config {
+                data_dir: PathBuf::from(r"C:\Aegis-B1-Test-Data"),
+                ..Config::default()
+            };
+            let protected = ProtectedPaths::for_config(&config);
+            assert!(
+                protected.is_protected(&actual_windows.join("System32").join("kernel32.dll")),
+                "the real Windows system tree must stay protected"
+            );
+            assert!(
+                protected.is_protected(&actual_system.join("kernel32.dll")),
+                "the OS-resolved system directory must be protected"
+            );
+            let defender = aegis_common::win32::program_data_directory()
+                .expect("ProgramData")
+                .join("Microsoft")
+                .join("Windows Defender")
+                .join("MpCmdRun.exe");
+            assert!(
+                protected.is_protected(&defender),
+                "Defender data must stay protected"
+            );
+            let poisoned = PathBuf::from(r"C:\Aegis-B1-Poisoned\Windows");
+            assert!(
+                !protected.is_protected(&poisoned.join("note.txt")),
+                "a poisoned SystemRoot must not become a protected root"
+            );
+            return;
+        }
+
+        let expected_windows = aegis_common::win32::windows_directory().expect("windows directory");
+        let expected_system = aegis_common::win32::system_directory().expect("system directory");
+        let executable = std::env::current_exe().expect("test executable");
+        let test_name = "tests::protected_paths_ignore_a_scrubbed_or_poisoned_environment";
+        let cases: Vec<Vec<(&str, Option<&str>)>> = vec![
+            vec![
+                ("SystemRoot", None),
+                ("windir", None),
+                ("ProgramData", None),
+                ("SystemDrive", None),
+            ],
+            vec![
+                ("SystemRoot", Some(r"C:\Aegis-B1-Poisoned\Windows")),
+                ("windir", Some(r"C:\Aegis-B1-Poisoned\Windows")),
+                ("ProgramData", Some(r"C:\Aegis-B1-Poisoned\ProgramData")),
+                ("SystemDrive", Some("Q:")),
+            ],
+            vec![
+                ("SystemRoot", Some("Windows")),
+                ("windir", Some("relative")),
+                ("ProgramData", Some("relative")),
+                ("SystemDrive", Some("C")),
+            ],
+            vec![
+                ("SystemRoot", Some(r"\\server\share\Windows")),
+                ("windir", Some(r"\\server\share\Windows")),
+                ("ProgramData", Some(r"\\server\share\ProgramData")),
+                ("SystemDrive", Some(r"\\server\share")),
+            ],
+        ];
+
+        for case in cases {
+            let mut command = std::process::Command::new(&executable);
+            command.args(["--exact", test_name, "--nocapture"]);
+            for (key, value) in &case {
+                match value {
+                    Some(value) => {
+                        command.env(key, value);
+                    }
+                    None => {
+                        command.env_remove(key);
+                    }
+                }
+            }
+            command.env(B1_CHILD_ENV, "1");
+            command.env(B1_EXPECT_WINDOWS_ENV, &expected_windows);
+            command.env(B1_EXPECT_SYSTEM_ENV, &expected_system);
+            let output = command.output().expect("run the child test process");
+            assert!(
+                output.status.success(),
+                "child failed for environment case {case:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

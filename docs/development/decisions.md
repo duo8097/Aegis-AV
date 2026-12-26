@@ -280,8 +280,10 @@ hash is part of the entry).
 ## ADR-021: `icacls` provisions private directories in M2
 
 Decision (2026-12-23): the CLI provisions the quarantine, key, audit and state
-directories by invoking `%SystemRoot%\System32\icacls.exe` with fixed arguments
-(no shell, cleared environment), then verifies owner and DACL independently with
+directories by invoking the OS-resolved `<System32>\icacls.exe` (from
+`GetSystemDirectoryW`, never from `%SystemRoot%` or any other environment
+variable) with fixed arguments, a cleared environment and the system directory
+as its working directory, then verifies owner and DACL independently with
 `win32::verify_private_path`.
 
 Why: setting an explicit DACL and owner from Rust would add more unsafe code to
@@ -307,6 +309,26 @@ and failing closed is cheap. Tests:
 `win32::tests::private_administrator_directory_is_accepted` and
 `win32::tests::administrator_account_ace_is_rejected_on_purpose` (both
 `#[ignore]`d because they need elevation; CI runs them).
+
+## ADR-023: System locations come from Win32 APIs, never environment variables
+
+Decision (2026-12-26): the Windows directory and System32 come from
+`GetWindowsDirectoryW` / `GetSystemDirectoryW`, the system drive root from the
+Windows directory, and `ProgramData` from the expanded `Common AppData` shell
+folder with a `<system drive>\ProgramData` fallback (`win32::windows_directory`,
+`system_directory`, `system_drive_root`, `program_data_directory`). The
+protected-path list, the default data directory and the `icacls` path consume
+those functions only.
+
+Why: the protected list and the elevated ACL tool must not trust inheritable
+environment variables. A scrubbed environment would otherwise silently drop
+`C:\Windows` protection, and a poisoned `SystemRoot` could select an
+attacker-planted `icacls.exe` for an elevated process. Tests:
+`win32::tests::system_directories_ignore_a_scrubbed_or_poisoned_environment`
+and
+`tests::protected_paths_ignore_a_scrubbed_or_poisoned_environment` spawn
+subprocesses with `SystemRoot`/`windir`/`ProgramData`/`SystemDrive` removed,
+poisoned, relative or UNC.
 
 ## Open questions (need owner approval)
 

@@ -2816,10 +2816,7 @@ mod tests {
     /// Plant an arbitrary ACE on a path for a test (never used by production).
     #[cfg(windows)]
     fn plant_icacls(path: &Path, args: &[&str]) -> Result<(), String> {
-        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
-        let icacls = PathBuf::from(system_root)
-            .join("System32")
-            .join("icacls.exe");
+        let icacls = aegis_common::win32::icacls_path().map_err(|error| error.to_string())?;
         let status = std::process::Command::new(icacls)
             .arg(path)
             .args(args)
