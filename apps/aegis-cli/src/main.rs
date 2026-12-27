@@ -31,9 +31,10 @@ use serde_json::json;
 /// Test-only escape hatch for the quarantine directory ACL check.
 ///
 /// Debug builds honor `AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR=1` to skip the
-/// private-directory verification. It exists because a test temp directory is
-/// owned by the test user and therefore can never pass the SYSTEM/
-/// Administrators check. Release builds ignore it entirely.
+/// private-directory verification and the privileged-source verification
+/// (configuration file, signature database, YARA rules). It exists because a
+/// test temp directory is owned by the test user and therefore can never pass
+/// the SYSTEM/Administrators check. Release builds ignore it entirely.
 const TEST_ALLOW_INSECURE_QUARANTINE_ENV: &str = "AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR";
 
 /// File name of the DPAPI-protected quarantine master key inside `key_dir`.
@@ -92,7 +93,10 @@ struct Cli {
     /// Path to the configuration file.
     ///
     /// When omitted, `aegis.json` in the current directory is used if it can
-    /// be read; otherwise the built-in defaults apply.
+    /// be read; otherwise the built-in defaults apply. Elevated runs and
+    /// scan/quarantine/audit commands never adopt the current directory's
+    /// file: they require an explicit path that passes the protected-location
+    /// verification, and fail closed otherwise.
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 
@@ -242,7 +246,14 @@ fn main() -> ExitCode {
         return CliExitCode::Success.into();
     }
 
-    let config = match load_config(cli.config.as_deref()) {
+    // Privileged runs (elevated, or any command that can quarantine) must
+    // take their configuration and detection data from protected locations,
+    // never from the current directory or a user-writable path; see
+    // `load_config` and `verify_detection_sources`. If elevation cannot be
+    // determined, the stricter path is taken.
+    let elevated = aegis_common::win32::is_elevated().unwrap_or(true);
+    let privileged = elevated || is_privileged_command(&cli.command);
+    let config = match load_config(cli.config.as_deref(), privileged) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}");
@@ -259,12 +270,27 @@ fn main() -> ExitCode {
         }
     };
 
-    run(cli.command, &config).into()
+    run(cli.command, &config, privileged).into()
 }
 
 /// Print the CLI version.
 fn print_version() {
     println!("aegis {}", env!("CARGO_PKG_VERSION"));
+}
+
+/// Whether `command` performs a privileged operation even without elevation.
+///
+/// A scan can quarantine files (`--quarantine`, or `quarantine_on_detect` from
+/// the configuration), and the signature database and YARA rules decide which
+/// files count as malicious, so scans, quarantine and audit commands must take
+/// their inputs from protected locations. `version` and `config check` only
+/// print information; they are privileged when the process itself is
+/// elevated, which [`main`] folds in.
+fn is_privileged_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Scan(_) | Command::Quarantine { .. } | Command::Audit { .. }
+    )
 }
 
 /// Initialize logging from `config`: console output plus an optional rotating file.
@@ -278,7 +304,7 @@ fn init_logging(config: &Config) -> Result<LoggingGuard, String> {
 ///
 /// `version` is handled here too so the dispatch stays exhaustive; `main`
 /// short-circuits it before configuration setup.
-fn run(command: Command, config: &Config) -> CliExitCode {
+fn run(command: Command, config: &Config, privileged: bool) -> CliExitCode {
     match command {
         Command::Version => {
             print_version();
@@ -287,7 +313,7 @@ fn run(command: Command, config: &Config) -> CliExitCode {
         Command::Config {
             command: ConfigCommand::Check,
         } => config_check(config),
-        Command::Scan(args) => scan(&args, config),
+        Command::Scan(args) => scan(&args, config, privileged),
         Command::Quarantine { command } => quarantine_command(&command, config),
         Command::Audit {
             command: AuditCommand::Verify,
@@ -468,8 +494,8 @@ struct ScanInputs<'a> {
 }
 
 /// Run `aegis scan`.
-fn scan(args: &ScanArgs, config: &Config) -> CliExitCode {
-    match run_scan(args, config) {
+fn scan(args: &ScanArgs, config: &Config, privileged: bool) -> CliExitCode {
+    match run_scan(args, config, privileged) {
         Ok(run) => {
             print!("{}", render_run(&run));
             if let Some(path) = &args.report {
@@ -488,7 +514,14 @@ fn scan(args: &ScanArgs, config: &Config) -> CliExitCode {
 }
 
 /// Execute a scan and return its full result.
-fn run_scan(args: &ScanArgs, config: &Config) -> Result<ScanRun, String> {
+fn run_scan(args: &ScanArgs, config: &Config, privileged: bool) -> Result<ScanRun, String> {
+    // Fail closed before any detector reads data: a user-writable signature
+    // database or rules directory would decide which files are malicious
+    // (and therefore quarantined).
+    if privileged {
+        verify_detection_sources(config)?;
+    }
+
     let (mode, roots) = resolve_scan_roots(args, config)?;
 
     let patterns = exclusion_patterns(args, config);
@@ -2195,12 +2228,44 @@ fn source_label(source: DetectionSource) -> &'static str {
 /// [`Config::default`], which is validated; every other error is propagated.
 /// With an explicit path the file is always loaded, so a missing file is an
 /// error even when it is named `aegis.json`.
-fn load_config(path: Option<&Path>) -> Result<Config, String> {
-    if let Some(path) = path {
-        return Config::load(path).map_err(|error| error.to_string());
+///
+/// A privileged run (elevated, or any scan/quarantine/audit command) never
+/// adopts the current directory's file and only reads configuration from a
+/// protected location; it fails closed with an explanation otherwise. See
+/// [`resolve_config`] for the testable form of these rules.
+fn load_config(path: Option<&Path>, privileged: bool) -> Result<Config, String> {
+    resolve_config(path, Path::new(Config::DEFAULT_FILE_NAME), privileged)
+}
+
+/// [`load_config`] with the default file path injected.
+///
+/// Keeping the current-directory path as a parameter lets the tests exercise
+/// the privileged auto-load rules without changing the process working
+/// directory, which is shared by every test in the binary.
+fn resolve_config(
+    explicit: Option<&Path>,
+    default_file: &Path,
+    privileged: bool,
+) -> Result<Config, String> {
+    if let Some(path) = explicit {
+        let config = Config::load(path).map_err(|error| error.to_string())?;
+        if privileged {
+            verify_trusted_source("configuration file", path)?;
+        }
+        return Ok(config);
     }
 
-    match Config::load(Config::DEFAULT_FILE_NAME) {
+    // An attacker-prepared directory can contain `aegis.json`; a privileged
+    // run must never adopt it silently, because the file decides where the
+    // quarantine store, the log and the detection data live.
+    if privileged && trusted_source_checks_enforced() && default_file.exists() {
+        return Err(format!(
+            "refusing to auto-load {} from the current directory for a privileged run (elevated, or scan/quarantine/audit); pass --config <PATH> with a file in a protected location (owned by SYSTEM or Administrators, without write access for other principals)",
+            default_file.display()
+        ));
+    }
+
+    match Config::load(default_file) {
         Ok(config) => Ok(config),
         Err(ConfigError::Read { source, .. }) if source.kind() == ErrorKind::NotFound => {
             let config = Config::default();
@@ -2208,6 +2273,94 @@ fn load_config(path: Option<&Path>) -> Result<Config, String> {
             Ok(config)
         }
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Whether privileged-source verification runs right now.
+///
+/// Debug builds honor [`TEST_ALLOW_INSECURE_QUARANTINE_ENV`] (loudly) so the
+/// test suite can point privileged commands at user-owned temp directories;
+/// release builds always enforce the checks.
+fn trusted_source_checks_enforced() -> bool {
+    if insecure_private_directory_allowed() {
+        // Loud on purpose: this disables a security control and must never be
+        // used outside the test suite.
+        eprintln!(
+            "WARNING: privileged source verification is DISABLED by {TEST_ALLOW_INSECURE_QUARANTINE_ENV} (debug build only). Never use this outside tests."
+        );
+        return false;
+    }
+    true
+}
+
+/// Verify that `path` is a location a privileged run may trust.
+///
+/// The path itself must be owned by SYSTEM or Administrators and grant no
+/// write access to anyone else (see `win32::verify_private_path`). A path
+/// that does not exist yet is checked through its nearest existing parent:
+/// a source that is not on disk must still live somewhere a standard user
+/// cannot create it, or it could be planted before its first use.
+///
+/// # Errors
+/// Returns a message naming `kind` and `path` when the location is not
+/// protected; the caller must fail closed instead of trusting the source.
+fn verify_trusted_source(kind: &str, path: &Path) -> Result<(), String> {
+    if !trusted_source_checks_enforced() {
+        return Ok(());
+    }
+
+    let mut probe = path;
+    loop {
+        match aegis_common::win32::verify_private_path(probe) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    break;
+                };
+                if parent == probe {
+                    break;
+                }
+                probe = parent;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "refusing to use {kind} {}: {error}; privileged runs only read it from a protected location (owned by SYSTEM or Administrators, without write access for other principals)",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "refusing to use {kind} {}: it does not exist and no parent directory is protected; create it in Aegis's protected data directory first",
+        path.display()
+    ))
+}
+
+/// Verify that a privileged scan's detection data lives in protected locations.
+///
+/// The signature database and the YARA rules decide which files are
+/// classified as malicious and therefore quarantined; a user-writable source
+/// would hand that decision to whoever can write the file. Called before the
+/// engine is built, so an untrusted source aborts the scan instead of
+/// quietly supplying rules. Both sources are checked so one run reports
+/// every untrusted location.
+///
+/// # Errors
+/// Returns an error naming each untrusted source; the scan fails closed.
+fn verify_detection_sources(config: &Config) -> Result<(), String> {
+    let mut problems = Vec::new();
+    if let Err(error) = verify_trusted_source("signature database", &config.signature_db_path()) {
+        problems.push(error);
+    }
+    if let Some(rules) = config.yara_rules_path() {
+        if let Err(error) = verify_trusted_source("YARA rules directory", &rules) {
+            problems.push(error);
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
     }
 }
 
@@ -2414,7 +2567,10 @@ mod tests {
     #[test]
     fn run_version_succeeds() {
         let cli = Cli::try_parse_from(["aegis", "version"]).expect("version should parse");
-        assert_eq!(run(cli.command, &Config::default()), CliExitCode::Success);
+        assert_eq!(
+            run(cli.command, &Config::default(), false),
+            CliExitCode::Success
+        );
     }
 
     fn report_file(status: ScanStatus, verdict: Verdict) -> FileReport {
@@ -2574,7 +2730,7 @@ mod tests {
             missing.into_os_string(),
         ])
         .expect("scan should parse");
-        assert_eq!(run(cli.command, &config), CliExitCode::Error);
+        assert_eq!(run(cli.command, &config, false), CliExitCode::Error);
     }
 
     #[test]
@@ -2617,7 +2773,10 @@ mod tests {
     fn run_config_check_succeeds_with_defaults() {
         let cli =
             Cli::try_parse_from(["aegis", "config", "check"]).expect("config check should parse");
-        assert_eq!(run(cli.command, &Config::default()), CliExitCode::Success);
+        assert_eq!(
+            run(cli.command, &Config::default(), false),
+            CliExitCode::Success
+        );
     }
 
     #[test]
@@ -2626,7 +2785,7 @@ mod tests {
         let path = dir.path().join("custom.json");
         std::fs::write(&path, r#"{"log_level": "debug"}"#).expect("write configuration");
 
-        let config = load_config(Some(&path)).expect("explicit configuration should load");
+        let config = load_config(Some(&path), false).expect("explicit configuration should load");
         assert_eq!(config.log_level, aegis_common::LogLevel::Debug);
     }
 
@@ -2635,8 +2794,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = dir.path().join("missing.json");
 
-        let error =
-            load_config(Some(&path)).expect_err("a missing explicit configuration is an error");
+        let error = load_config(Some(&path), false)
+            .expect_err("a missing explicit configuration is an error");
         assert!(error.contains("missing.json"), "unexpected error: {error}");
     }
 
@@ -2645,8 +2804,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = dir.path().join(Config::DEFAULT_FILE_NAME);
 
-        let error =
-            load_config(Some(&path)).expect_err("a missing explicit aegis.json is still an error");
+        let error = load_config(Some(&path), false)
+            .expect_err("a missing explicit aegis.json is still an error");
         assert!(error.contains("aegis.json"), "unexpected error: {error}");
     }
 
@@ -2656,8 +2815,125 @@ mod tests {
         let path = dir.path().join("broken.json");
         std::fs::write(&path, "{ not json").expect("write configuration");
 
-        let error = load_config(Some(&path)).expect_err("a malformed configuration is an error");
+        let error =
+            load_config(Some(&path), false).expect_err("a malformed configuration is an error");
         assert!(error.contains("broken.json"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn privileged_runs_refuse_to_adopt_a_configuration_from_the_current_directory() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let cwd_config = dir.path().join(Config::DEFAULT_FILE_NAME);
+        std::fs::write(&cwd_config, r#"{"log_level": "warn"}"#).expect("write configuration");
+
+        let error = resolve_config(None, &cwd_config, true)
+            .expect_err("a privileged run must not adopt the current directory's configuration");
+        assert!(
+            error.contains("refusing to auto-load"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("--config"),
+            "the error must say how to proceed: {error}"
+        );
+        assert!(
+            error.contains(Config::DEFAULT_FILE_NAME),
+            "the error must name the refused file: {error}"
+        );
+    }
+
+    #[test]
+    fn ordinary_runs_still_auto_load_a_configuration_from_the_current_directory() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let cwd_config = dir.path().join(Config::DEFAULT_FILE_NAME);
+        std::fs::write(&cwd_config, r#"{"log_level": "warn"}"#).expect("write configuration");
+
+        let config = resolve_config(None, &cwd_config, false)
+            .expect("an ordinary run adopts a readable aegis.json");
+        assert_eq!(config.log_level, aegis_common::LogLevel::Warn);
+    }
+
+    #[test]
+    fn privileged_runs_refuse_a_configuration_file_in_a_user_writable_location() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("custom.json");
+        std::fs::write(&path, r#"{"log_level": "debug"}"#).expect("write configuration");
+
+        let error = load_config(Some(&path), true)
+            .expect_err("a user-writable configuration must not feed a privileged run");
+        assert!(
+            error.contains("configuration file"),
+            "unexpected error: {error}"
+        );
+
+        // The same file stays usable for an ordinary run.
+        load_config(Some(&path), false).expect("an ordinary run may read its own configuration");
+    }
+
+    #[test]
+    fn privileged_runs_refuse_a_signature_database_in_a_user_writable_location() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            signature_db: Some(dir.path().join("signatures.db")),
+            ..Config::default()
+        };
+
+        let error = verify_detection_sources(&config)
+            .expect_err("a user-writable signature database must not feed a privileged scan");
+        assert!(
+            error.contains("signature database"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn privileged_runs_refuse_yara_rules_in_a_user_writable_location() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            yara_rules_dir: Some(dir.path().join("rules")),
+            ..Config::default()
+        };
+
+        let error = verify_detection_sources(&config)
+            .expect_err("user-writable YARA rules must not feed a privileged scan");
+        assert!(
+            error.contains("YARA rules directory"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn privileged_runs_refuse_missing_detection_sources_below_a_writable_parent() {
+        // Nothing exists yet below the temp directory: the nearest existing
+        // parent is user-writable, so a standard user could plant the source
+        // before the first use and the scan must fail closed.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            data_dir: dir.path().join("fresh-data"),
+            ..Config::default()
+        };
+
+        let error = verify_detection_sources(&config)
+            .expect_err("a source below a writable parent must not feed a privileged scan");
+        assert!(
+            error.contains("signature database"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
+    #[test]
+    fn privileged_runs_accept_detection_sources_in_a_protected_location() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let database = dir.path().join("signatures.db");
+        std::fs::write(&database, b"placeholder").expect("write the database file");
+        aegis_common::win32::apply_private_dacl(&database).expect("make the file private");
+
+        let config = Config {
+            signature_db: Some(database),
+            ..Config::default()
+        };
+        verify_detection_sources(&config).expect("a protected signature database is accepted");
     }
 
     #[test]

@@ -30,7 +30,12 @@ const USAGE: i32 = 2;
 const MALICIOUS: i32 = 4;
 
 fn aegis() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_aegis"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aegis"));
+    // Debug-only bypass of the privileged source checks: these tests run the
+    // binary against user-owned temp directories, which can never pass the
+    // SYSTEM/Administrators verification.
+    command.env(QUARANTINE_ACL_BYPASS, "1");
+    command
 }
 
 fn tempdir() -> tempfile::TempDir {

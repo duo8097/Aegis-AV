@@ -17,8 +17,15 @@ const USAGE: i32 = 2;
 const MALICIOUS: i32 = 4;
 const INCOMPLETE: i32 = 5;
 
+/// Debug-only bypass of the privileged source checks: these tests run the
+/// binary against user-owned temp directories, which can never pass the
+/// SYSTEM/Administrators verification. Release builds ignore the variable.
+const PRIVILEGED_SOURCE_BYPASS: &str = "AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR";
+
 fn aegis() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_aegis"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aegis"));
+    command.env(PRIVILEGED_SOURCE_BYPASS, "1");
+    command
 }
 
 fn tempdir() -> tempfile::TempDir {
