@@ -64,10 +64,11 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-        GetLogicalDrives, GetShortPathNameW, SetFileInformationByHandle,
+        GetLogicalDrives, GetShortPathNameW, MoveFileExW, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
@@ -467,9 +468,13 @@ mod platform {
     }
 
     /// Open `path` for quarantine: read + delete access, no reparse-point
-    /// following, no delete sharing by this handle.
+    /// following, and no write sharing by this handle.
     ///
     /// A locked or running file makes the open fail instead of being killed.
+    /// Write sharing is deliberately not granted: while the quarantine
+    /// capture holds this handle, another process must not be able to open
+    /// the file for writing and mutate the bytes between the digest check
+    /// and the deletion of the original.
     ///
     /// # Errors
     /// Returns the OS error (sharing violation, access denied, ...).
@@ -481,7 +486,7 @@ mod platform {
             CreateFileW(
                 name.as_ptr(),
                 GENERIC_READ | DELETE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ,
                 std::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
@@ -701,19 +706,241 @@ mod platform {
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
+    /// Validate a target for `icacls`-style ACL mutation.
+    ///
+    /// The check lives here, inside `win32`, because these entry points are
+    /// public: a caller must not be able to hand `icacls` a relative path, a
+    /// wildcard (`*`/`?` make `icacls` expand over unintended objects), an
+    /// alternate data stream (`file.txt:stream` writes beside the intended
+    /// file), or — when `allowed_root` is given — anything outside the
+    /// directory tree the caller is provisioned to manage.
+    fn validate_acl_target(path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
+        let path = simplify_verbatim(path);
+        let mut components = path.components();
+        match components.next() {
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(
+                    prefix.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                ) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ACL target {} must be an absolute path with a drive letter",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        // An absolute path has its root right after the prefix; anything else
+        // is drive-relative (`C:file`) and resolves against a per-drive cwd.
+        if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ACL target {} is drive-relative", path.display()),
+            ));
+        }
+        for component in components {
+            let text = component.as_os_str().to_string_lossy();
+            if text.contains('*') || text.contains('?') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ACL target {} contains a wildcard; refusing to expand it",
+                        path.display()
+                    ),
+                ));
+            }
+            if text.contains(':') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ACL target {} selects an alternate data stream",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        if let Some(root) = allowed_root {
+            if !path_is_within_root(&path, root)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ACL target {} is outside the allowed root {}",
+                        path.display(),
+                        root.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lexical, case-insensitive containment of `path` in `root`.
+    ///
+    /// Existing paths are canonicalized first (with a lexical fallback), so
+    /// short names and `.`/`..` segments cannot dodge the root check while a
+    /// not-yet-created path still has to be judged by its spelling.
+    fn path_is_within_root(path: &Path, root: &Path) -> io::Result<bool> {
+        let resolve = |value: &Path| -> PathBuf {
+            std::fs::canonicalize(value)
+                .or_else(|_| std::path::absolute(value))
+                .map(|value| simplify_verbatim(&value))
+                .unwrap_or_else(|_| simplify_verbatim(value))
+        };
+        let key = |value: &Path| -> Vec<String> {
+            value
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        };
+        let (path, root) = (key(&resolve(path)), key(&resolve(root)));
+        Ok(path.len() >= root.len() && path[..root.len()] == root[..])
+    }
+
+    /// The object a path named when it was pinned by an open handle.
+    ///
+    /// `icacls` (and the restore publish) resolve their path argument by
+    /// name, so a directory swapped for a junction between the check and the
+    /// use would make the operation land on the junction's target — and a
+    /// later string comparison would canonicalize *both* sides through the
+    /// junction and agree with itself. The handle is held and the identity
+    /// re-checked afterwards: a mismatch means the name now leads to a
+    /// different object than the one that was validated.
+    #[derive(Debug)]
+    pub struct PinnedPath {
+        /// The held handle keeps the pinned object referenced.
+        _file: File,
+        volume_serial: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    impl PinnedPath {
+        /// Pin whatever `path` names right now, without following a reparse
+        /// point.
+        ///
+        /// # Errors
+        /// Returns the OS error when the path cannot be opened.
+        pub fn open(path: &Path) -> io::Result<Self> {
+            let name = wide(path)?;
+            // SAFETY: `name` is NUL-terminated and lives for the call; no
+            // access rights are needed to read identity, backup semantics
+            // allow directories, and the reparse flag pins the link itself
+            // rather than its target.
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(last_error());
+            }
+            // SAFETY: `handle` is a valid owned handle, transferred to `File`.
+            let file = unsafe { File::from_raw_handle(handle) };
+            let info = handle_file_info(&file)?;
+            Ok(Self {
+                _file: file,
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index_high: info.nFileIndexHigh,
+                file_index_low: info.nFileIndexLow,
+            })
+        }
+
+        /// Re-resolve `path` by name and require it to still be the pinned
+        /// object.
+        ///
+        /// # Errors
+        /// Returns `PermissionDenied` when the path now leads elsewhere (or
+        /// nowhere), or the OS error if it cannot be inspected.
+        pub fn verify(&self, path: &Path) -> io::Result<()> {
+            let name = wide(path)?;
+            // SAFETY: as in `open`.
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} disappeared while it was being modified", path.display()),
+                ));
+            }
+            // SAFETY: `handle` is a valid owned handle, transferred to `File`.
+            let file = unsafe { File::from_raw_handle(handle) };
+            let info = handle_file_info(&file)?;
+            if info.dwVolumeSerialNumber != self.volume_serial
+                || info.nFileIndexHigh != self.file_index_high
+                || info.nFileIndexLow != self.file_index_low
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} was redirected to a different object while it was being modified",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Pin the object `path` names right now, without following a reparse
+    /// point.
+    ///
+    /// # Errors
+    /// Returns the OS error when the path cannot be opened.
+    pub fn pin_path(path: &Path) -> io::Result<PinnedPath> {
+        PinnedPath::open(path)
+    }
+
+    /// `GetFileInformationByHandle` for an open handle.
+    fn handle_file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is plain old data, so an
+        // all-zero value is a valid out-parameter for the call.
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: `file` owns a valid handle and `info` is correctly sized.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+        if ok == 0 {
+            Err(last_error())
+        } else {
+            Ok(info)
+        }
+    }
+
     /// Apply the private-directory DACL and owner with `icacls`.
     ///
     /// Runs the OS-resolved `<System32>\icacls.exe` (from
     /// `GetSystemDirectoryW`, never from the environment) directly with a
     /// cleared environment and the system directory as working directory, in
     /// this fixed order: reset (wipes explicit ACEs), remove inheritance,
-    /// grant only SYSTEM and Administrators, set the owner. A reparse point is
-    /// rejected immediately before every invocation.
+    /// grant only SYSTEM and Administrators, set the owner. The target is
+    /// validated against [`validate_acl_target`] first, the object is pinned
+    /// by a handle that stays open across every spawn, a reparse point is
+    /// rejected immediately before each invocation, and the pinned identity
+    /// is re-checked after it — a path swapped mid-sequence fails the call
+    /// instead of silently mutating the junction's target.
     ///
     /// # Errors
-    /// Returns the spawn error, or `PermissionDenied` when `icacls` fails
-    /// (usually because the process is not elevated).
-    pub fn apply_private_dacl(path: &Path) -> io::Result<()> {
+    /// Returns `InvalidInput` for an unsafe target, the spawn error, or
+    /// `PermissionDenied` when `icacls` fails (usually because the process is
+    /// not elevated) or the path was redirected mid-sequence.
+    pub fn apply_private_dacl(path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
+        validate_acl_target(path, allowed_root)?;
         let steps: &[&[&str]] = &[
             &["/reset", "/Q"],
             &["/inheritance:r"],
@@ -721,22 +948,33 @@ mod platform {
             &["/setowner", "*S-1-5-32-544"],
         ];
         for args in steps {
+            // Pin before the reparse check: if the path is swapped after the
+            // pin, either the check or the post-spawn verify sees it.
+            let pinned = PinnedPath::open(path)?;
             // Never run icacls on a path that is (or became) a reparse point.
             reject_redirected_path(path)?;
             run_icacls(path, args)?;
+            pinned.verify(path)?;
         }
         Ok(())
     }
 
     /// Reset a path's ACL so it inherits from its parent.
     ///
-    /// Rejects a reparse point immediately before running `icacls`.
+    /// Validates the target like [`apply_private_dacl`], pins the object
+    /// across the `icacls` spawn and rejects a reparse point immediately
+    /// before it.
     ///
     /// # Errors
-    /// Returns the spawn error or `PermissionDenied` if `icacls` fails.
-    pub fn reset_path_acl(path: &Path) -> io::Result<()> {
+    /// Returns `InvalidInput` for an unsafe target, the spawn error, or
+    /// `PermissionDenied` if `icacls` fails or the path was redirected
+    /// mid-sequence.
+    pub fn reset_path_acl(path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
+        validate_acl_target(path, allowed_root)?;
+        let pinned = PinnedPath::open(path)?;
         reject_redirected_path(path)?;
-        run_icacls(path, &["/reset", "/Q"])
+        run_icacls(path, &["/reset", "/Q"])?;
+        pinned.verify(path)
     }
 
     /// Run the OS-resolved `icacls` by absolute path with a cleared
@@ -775,6 +1013,52 @@ mod platform {
             ));
         }
         Ok(())
+    }
+
+    /// Number of hard links to the open file object at `file`.
+    ///
+    /// Unlike [`hard_link_count`], this reads the count through a handle the
+    /// caller already holds, so a path swapped in the meantime cannot answer
+    /// for a different object. Quarantine uses it to re-check, right before
+    /// the delete-by-handle, that no second link appeared while the file was
+    /// being captured.
+    ///
+    /// # Errors
+    /// Returns the OS error if the information cannot be queried.
+    pub fn handle_hard_link_count(file: &File) -> io::Result<u32> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is plain old data, so an
+        // all-zero value is a valid out-parameter for the call.
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: `file` owns a valid handle and `info` is correctly sized.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+        if ok == 0 {
+            Err(last_error())
+        } else {
+            Ok(info.nNumberOfLinks)
+        }
+    }
+
+    /// Rename `from` to `to` durably: the move must be written through to
+    /// disk before this returns.
+    ///
+    /// Quarantine publishes its encrypted object with this before the index
+    /// row is committed, so a power cut can never leave a committed row whose
+    /// object rename was lost.
+    ///
+    /// # Errors
+    /// Returns the OS error if the move fails (including when `to` exists on
+    /// platforms where the rename does not replace).
+    pub fn rename_write_through(from: &Path, to: &Path) -> io::Result<()> {
+        let from = wide(from)?;
+        let to = wide(to)?;
+        // SAFETY: both strings are NUL-terminated and live for the call; the
+        // flags are the documented MOVEFILE_WRITE_THROUGH.
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            Err(last_error())
+        } else {
+            Ok(())
+        }
     }
 
     /// Roots of all fixed local drives (e.g. `C:\`).
@@ -1270,6 +1554,69 @@ mod fallback {
         Err(unsupported())
     }
 
+    /// Handle hard-link counts are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn handle_hard_link_count(_file: &File) -> io::Result<u32> {
+        Err(unsupported())
+    }
+
+    /// Write-through renames are Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn rename_write_through(_from: &Path, _to: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// A pinned path on platforms without handle-based identity: the
+    /// canonical spelling captured at pin time.
+    #[derive(Debug)]
+    pub struct PinnedPath {
+        /// What the path resolved to when it was pinned.
+        canonical: PathBuf,
+    }
+
+    impl PinnedPath {
+        /// Pin whatever `path` resolves to right now.
+        ///
+        /// # Errors
+        /// Returns the OS error when the path cannot be resolved.
+        pub fn open(path: &Path) -> io::Result<Self> {
+            Ok(Self {
+                canonical: std::fs::canonicalize(path)?,
+            })
+        }
+
+        /// Require `path` to still resolve to the pinned object.
+        ///
+        /// # Errors
+        /// Returns `PermissionDenied` when the path now leads elsewhere.
+        pub fn verify(&self, path: &Path) -> io::Result<()> {
+            let current = std::fs::canonicalize(path)?;
+            if current == self.canonical {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} was redirected to a different object while it was being modified",
+                        path.display()
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// Pin the object `path` names right now.
+    ///
+    /// # Errors
+    /// Returns the OS error when the path cannot be resolved.
+    pub fn pin_path(path: &Path) -> io::Result<PinnedPath> {
+        PinnedPath::open(path)
+    }
+
     /// Short paths are Windows-only.
     ///
     /// # Errors
@@ -1361,7 +1708,7 @@ mod fallback {
     ///
     /// # Errors
     /// Always returns `Unsupported` on other platforms.
-    pub fn apply_private_dacl(_path: &Path) -> io::Result<()> {
+    pub fn apply_private_dacl(_path: &Path, _allowed_root: Option<&Path>) -> io::Result<()> {
         Err(unsupported())
     }
 
@@ -1369,7 +1716,7 @@ mod fallback {
     ///
     /// # Errors
     /// Never fails on other platforms.
-    pub fn reset_path_acl(_path: &Path) -> io::Result<()> {
+    pub fn reset_path_acl(_path: &Path, _allowed_root: Option<&Path>) -> io::Result<()> {
         Ok(())
     }
 
@@ -1421,18 +1768,20 @@ mod fallback {
 #[cfg(not(windows))]
 pub use fallback::{
     apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
-    final_path, fixed_drive_roots, hard_link_count, icacls_path, is_elevated, open_for_quarantine,
-    program_data_directory, registry_string, registry_subkeys, registry_values,
-    reject_redirected_path, reset_path_acl, short_path, simplify_verbatim, system_directory,
-    system_drive_root, verify_private_directory, verify_private_path, windows_directory,
+    final_path, fixed_drive_roots, handle_hard_link_count, hard_link_count, icacls_path,
+    is_elevated, open_for_quarantine, pin_path, program_data_directory, registry_string,
+    registry_subkeys, registry_values, reject_redirected_path, rename_write_through,
+    reset_path_acl, short_path, simplify_verbatim, system_directory, system_drive_root,
+    verify_private_directory, verify_private_path, windows_directory, PinnedPath,
 };
 #[cfg(windows)]
 pub use platform::{
     apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
-    final_path, fixed_drive_roots, hard_link_count, icacls_path, is_elevated, open_for_quarantine,
-    program_data_directory, registry_string, registry_subkeys, registry_values,
-    reject_redirected_path, reset_path_acl, short_path, simplify_verbatim, system_directory,
-    system_drive_root, verify_private_directory, verify_private_path, windows_directory,
+    final_path, fixed_drive_roots, handle_hard_link_count, hard_link_count, icacls_path,
+    is_elevated, open_for_quarantine, pin_path, program_data_directory, registry_string,
+    registry_subkeys, registry_values, reject_redirected_path, rename_write_through,
+    reset_path_acl, short_path, simplify_verbatim, system_directory, system_drive_root,
+    verify_private_directory, verify_private_path, windows_directory, PinnedPath,
 };
 
 #[cfg(all(test, windows))]
@@ -1442,7 +1791,9 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::platform::verify_dacl;
-    use super::{apply_private_dacl, verify_private_directory, verify_private_path};
+    use super::{
+        apply_private_dacl, pin_path, reset_path_acl, verify_private_directory, verify_private_path,
+    };
 
     #[test]
     fn user_owned_temp_directory_is_rejected() {
@@ -1602,11 +1953,112 @@ mod tests {
         }
     }
 
+    /// The target of an ACL mutation is validated before `icacls` is ever
+    /// spawned. Without the validation a standard user only ever sees
+    /// "Access is denied" from `icacls` — the real reason (outside the
+    /// provisioned tree, a wildcard icacls would expand over unintended
+    /// objects, an alternate data stream written beside the file) is hidden,
+    /// and an elevated run would simply perform the wrong mutation.
+    #[test]
+    fn acl_targets_are_validated_before_icacls_runs() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("data");
+        std::fs::create_dir_all(&root).expect("data dir");
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).expect("elsewhere dir");
+
+        let error = apply_private_dacl(&outside, Some(&root))
+            .expect_err("a target outside the allowed root must be refused");
+        assert!(
+            error.to_string().contains("outside the allowed root"),
+            "our own refusal must surface, got: {error}"
+        );
+
+        let error = apply_private_dacl(&root.join("*"), Some(&root))
+            .expect_err("a wildcard target must be refused");
+        assert!(
+            error.to_string().contains("wildcard"),
+            "our own refusal must surface, got: {error}"
+        );
+
+        let error = apply_private_dacl(&root.join("file.txt:stream"), Some(&root))
+            .expect_err("an alternate data stream target must be refused");
+        assert!(
+            error.to_string().contains("alternate data stream"),
+            "our own refusal must surface, got: {error}"
+        );
+
+        let error = apply_private_dacl(Path::new(r"relative\path"), None)
+            .expect_err("a relative target must be refused");
+        assert!(
+            error.to_string().contains("drive letter"),
+            "our own refusal must surface, got: {error}"
+        );
+
+        let error = reset_path_acl(&outside, Some(&root))
+            .expect_err("a reset outside the allowed root must be refused too");
+        assert!(
+            error.to_string().contains("outside the allowed root"),
+            "our own refusal must surface, got: {error}"
+        );
+
+        // Nothing was mutated: the directory still has its original DACL and
+        // no icacls process was ever asked to touch it.
+        assert!(outside.exists() && root.exists());
+    }
+
+    /// Create an NTFS directory junction; available to standard users.
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// The pinned handle, not the name, decides whether a path still leads to
+    /// the object that was validated: after the directory is swapped for a
+    /// junction, re-resolving the same spelling would happily answer with the
+    /// junction's target.
+    #[test]
+    fn pinning_detects_a_directory_swapped_for_a_junction() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("dir");
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::create_dir_all(&target).expect("target");
+
+        let pinned = pin_path(&dir).expect("pin the directory");
+        pinned.verify(&dir).expect("the same object verifies");
+
+        std::fs::rename(&dir, temp.path().join("dir.old")).expect("rename aside");
+        assert!(
+            create_junction(&dir, &target),
+            "junction creation is required"
+        );
+
+        let error = pinned.verify(&dir).expect_err("the swap must be detected");
+        assert!(
+            error
+                .to_string()
+                .contains("redirected to a different object"),
+            "unexpected error: {error}"
+        );
+
+        // A vanished path cannot be pinned either.
+        std::fs::remove_dir(&dir).expect("remove the junction");
+        pin_path(&dir).expect_err("a missing path cannot be pinned");
+    }
+
     #[test]
     #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
     fn read_only_ace_on_a_private_directory_is_rejected() {
         let dir = tempfile::tempdir().expect("temp dir");
-        apply_private_dacl(dir.path()).expect("apply the private DACL");
+        apply_private_dacl(dir.path(), None).expect("apply the private DACL");
         // Inherited `Users:(R)`-style read grants are exactly what a
         // standard user can plant on an Administrators-owned object.
         plant_ace(dir.path(), "*S-1-5-32-545:(R)");
@@ -1626,7 +2078,7 @@ mod tests {
 
         // The same provisioning helper the CLI uses, so test and production
         // cannot drift apart.
-        apply_private_dacl(dir.path()).expect("apply the private DACL");
+        apply_private_dacl(dir.path(), None).expect("apply the private DACL");
 
         verify_private_directory(dir.path()).expect("a private administrator DACL is accepted");
     }
@@ -1638,7 +2090,7 @@ mod tests {
         // built-in Administrator ACCOUNT (RID 500) is a user SID and is
         // rejected deliberately (ADR-022).
         let dir = tempfile::tempdir().expect("temp dir");
-        apply_private_dacl(dir.path()).expect("apply the private DACL");
+        apply_private_dacl(dir.path(), None).expect("apply the private DACL");
 
         let administrator = builtin_administrator_sid();
         plant_ace(dir.path(), &format!("*{administrator}:(F)"));

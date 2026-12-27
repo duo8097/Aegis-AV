@@ -9,7 +9,7 @@
 //! verified directory. No untrusted name is ever passed to a shell.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use aegis_common::Sha256Digest;
@@ -108,6 +108,19 @@ pub fn restore(
     let resolved = resolve_destination(&item.original_path, options.destination.as_deref())?;
     let destination = prepare_destination(&resolved, options.destination.is_some(), protected)?;
 
+    let destination_parent = destination.parent().ok_or_else(|| {
+        QuarantineError::InvalidPath(format!(
+            "restore destination has no parent directory: {}",
+            destination.display()
+        ))
+    })?;
+    // Freeze the destination directory's identity before anything is created
+    // in it. Every later location check compares against this handle, so a
+    // directory swapped for a junction cannot make the string comparisons
+    // agree with themselves: canonicalizing both sides after the swap would
+    // resolve through the junction and pass.
+    let pinned_parent = aegis_common::win32::pin_path(destination_parent)?;
+
     let (temp_path, mut file) = create_temp_file(&destination)?;
     // Removes the temporary file on every exit path; after publishing, the
     // destination already holds the complete content.
@@ -139,23 +152,25 @@ pub fn restore(
     drop(file);
 
     // The destination directory was canonicalized before the temporary file
-    // was created. Re-canonicalize it (through the temp file) now, after the
-    // write and before publishing: a junction swapped in meanwhile would have
-    // redirected the elevated restore outside the chosen directory. On a
-    // mismatch the guard below removes the temporary file.
-    let expected_directory = destination.parent().ok_or_else(|| {
-        QuarantineError::InvalidPath(format!(
-            "restore destination has no parent directory: {}",
-            destination.display()
-        ))
-    })?;
-    verify_temp_location(expected_directory, &temp_path)?;
+    // was created. Check it against the pinned handle — not against another
+    // string canonicalization, which would follow a junction swapped in
+    // meanwhile and pass whatever it now points at — and confirm the temp
+    // file is still inside it. On a mismatch the guard below removes the
+    // temporary file.
+    verify_temp_location(&pinned_parent, destination_parent, &temp_path)?;
+
+    // Re-check protection on the destination immediately before publishing,
+    // now that the directory identity is pinned as well.
+    if protected.is_protected(&destination) {
+        return Err(QuarantineError::ProtectedPath(destination));
+    }
 
     // `std::fs::rename` replaces an existing destination on Windows, so the
     // finished file is published under its final name without replacement:
     // a hard link fails atomically when the name already exists, and where
-    // links are unsupported a `create_new` copy keeps the same guarantee.
-    publish(&temp_path, &destination)?;
+    // links are unsupported a `create_new` copy keeps the same guarantee and
+    // re-hashes the bytes while copying them.
+    publish(&temp_path, &destination, &item.sha256)?;
     drop(guard);
 
     store.mark_restored(id)?;
@@ -364,8 +379,12 @@ fn create_temp_file(destination: &Path) -> Result<(PathBuf, File), QuarantineErr
 }
 
 /// Publish `temp` as `destination` without ever replacing it.
-fn publish(temp: &Path, destination: &Path) -> Result<(), QuarantineError> {
-    publish_with_link(temp, destination, true)
+fn publish(
+    temp: &Path,
+    destination: &Path,
+    expected: &Sha256Digest,
+) -> Result<(), QuarantineError> {
+    publish_with_link(temp, destination, true, expected)
 }
 
 /// Publish with a hard link when `try_link` is true, falling back to a
@@ -376,6 +395,7 @@ fn publish_with_link(
     temp: &Path,
     destination: &Path,
     try_link: bool,
+    expected: &Sha256Digest,
 ) -> Result<(), QuarantineError> {
     if try_link {
         match fs::hard_link(temp, destination) {
@@ -391,7 +411,7 @@ fn publish_with_link(
             Err(error) => return Err(QuarantineError::Io(error)),
         }
     }
-    copy_no_replace(temp, destination)
+    copy_no_replace(temp, destination, expected)
 }
 
 /// Whether a hard-link failure means the file system does not support links.
@@ -409,7 +429,15 @@ fn is_link_unsupported(error: &io::Error) -> bool {
 /// partial destination if anything fails.
 ///
 /// `create_new` keeps the no-overwrite guarantee atomic even without links.
-fn copy_no_replace(source: &Path, destination: &Path) -> Result<(), QuarantineError> {
+/// The bytes are hashed while they are copied and must equal `expected`, so
+/// a source swapped or rewritten between the integrity check and the copy
+/// can never be published: a mismatch removes the partial destination and
+/// fails the restore.
+fn copy_no_replace(
+    source: &Path,
+    destination: &Path,
+    expected: &Sha256Digest,
+) -> Result<(), QuarantineError> {
     let mut input = File::open(source)?;
     let mut output = match OpenOptions::new()
         .write(true)
@@ -425,21 +453,56 @@ fn copy_no_replace(source: &Path, destination: &Path) -> Result<(), QuarantineEr
         Err(error) => return Err(QuarantineError::Io(error)),
     };
 
-    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let copied = (|| -> io::Result<()> {
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&buffer[..read])?;
+            hasher.update(&buffer[..read]);
+        }
+        output.sync_all()
+    })();
     if let Err(error) = copied {
         drop(output);
         let _ = fs::remove_file(destination);
         return Err(QuarantineError::Io(error));
     }
+    let mut digest = [0u8; Sha256Digest::LENGTH];
+    digest.copy_from_slice(&hasher.finalize());
+    if Sha256Digest::from_bytes(digest) != *expected {
+        drop(output);
+        let _ = fs::remove_file(destination);
+        return Err(QuarantineError::Integrity(
+            "restored content did not match its recorded SHA-256 while it was copied".to_owned(),
+        ));
+    }
     Ok(())
 }
 
 /// Re-verify, after the temporary file has been written, that it and its
-/// parent directory still resolve inside the expected canonical directory.
+/// parent directory still resolve inside the expected directory.
 ///
-/// `canonicalize` follows junctions and reparse points, so a directory that
-/// was swapped for a junction after the initial check is detected here.
-fn verify_temp_location(expected: &Path, temp_path: &Path) -> Result<(), QuarantineError> {
+/// The parent is compared against the handle pinned before the write, not
+/// against a fresh string canonicalization: canonicalizing both sides after
+/// a junction swap would resolve through the new link and agree with itself,
+/// which is exactly the check the pin replaces. The string comparison stays
+/// as a second, independent check that the temp file is inside that object.
+fn verify_temp_location(
+    pinned_parent: &aegis_common::win32::PinnedPath,
+    expected: &Path,
+    temp_path: &Path,
+) -> Result<(), QuarantineError> {
+    pinned_parent.verify(expected).map_err(|error| {
+        QuarantineError::InvalidPath(format!(
+            "restore destination changed while writing: {} no longer names the directory the file was written into ({error})",
+            expected.display()
+        ))
+    })?;
+
     let parent = temp_path.parent().ok_or_else(|| {
         QuarantineError::InvalidPath(format!(
             "temporary restore file has no parent directory: {}",
@@ -807,9 +870,10 @@ mod tests {
         let source = temp.path().join("source.tmp");
         let destination = temp.path().join("destination.bin");
         fs::write(&source, b"publish payload").expect("source");
+        let expected = sha256_of(b"publish payload");
 
         // `try_link = false` forces the copy path used on FAT32/exFAT/USB.
-        publish_with_link(&source, &destination, false).expect("copy fallback");
+        publish_with_link(&source, &destination, false, &expected).expect("copy fallback");
         assert_eq!(
             fs::read(&destination).expect("destination"),
             b"publish payload"
@@ -819,12 +883,37 @@ mod tests {
             "the caller's guard removes the temporary file"
         );
 
-        let error =
-            publish_with_link(&source, &destination, false).expect_err("must not overwrite");
+        let error = publish_with_link(&source, &destination, false, &expected)
+            .expect_err("must not overwrite");
         assert!(matches!(error, QuarantineError::DestinationExists(_)));
         assert_eq!(
             fs::read(&destination).expect("destination"),
             b"publish payload"
+        );
+    }
+
+    /// The no-replace copy fallback must hash the bytes it copies: a source
+    /// swapped or rewritten between the integrity check and the publish can
+    /// never reach the destination under the item's recorded digest.
+    #[test]
+    fn copy_fallback_refuses_swapped_bytes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source.tmp");
+        let destination = temp.path().join("destination.bin");
+        let expected = sha256_of(b"the bytes that were verified");
+
+        // The source no longer holds what was verified.
+        fs::write(&source, b"different bytes entirely").expect("source");
+
+        let error = copy_no_replace(&source, &destination, &expected)
+            .expect_err("a swapped source must not be published");
+        assert!(
+            matches!(error, QuarantineError::Integrity(_)),
+            "expected an integrity refusal, got {error:?}"
+        );
+        assert!(
+            !destination.exists(),
+            "the partial destination must be removed"
         );
     }
 
@@ -852,11 +941,77 @@ mod tests {
         let file = elsewhere.join(".aegis-restore.tmp");
         fs::write(&file, b"payload").expect("temp file");
 
+        let pinned_expected = aegis_common::win32::pin_path(&expected).expect("pin expected");
+        let pinned_elsewhere = aegis_common::win32::pin_path(&elsewhere).expect("pin elsewhere");
+
         assert!(
-            verify_temp_location(&expected, &file).is_err(),
+            verify_temp_location(&pinned_expected, &expected, &file).is_err(),
             "a temporary file outside the expected directory must be refused"
         );
-        assert!(verify_temp_location(&elsewhere, &file).is_ok());
+        assert!(verify_temp_location(&pinned_elsewhere, &elsewhere, &file).is_ok());
+    }
+
+    /// Create an NTFS directory junction; available to standard users, unlike
+    /// symbolic links. Returns false when the platform cannot create one.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// The directory a restore writes into is swapped for a junction after
+    /// the temporary file was created. The old string check canonicalized
+    /// *both* sides after the swap — through the junction — so it agreed with
+    /// itself and passed; the pinned handle sees that the name now leads to a
+    /// different object.
+    #[cfg(windows)]
+    #[test]
+    fn junction_swap_defeats_canonicalize_but_not_the_pinned_parent() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let original = temp.path().join("destination-dir");
+        let target = temp.path().join("elsewhere");
+        fs::create_dir_all(&original).expect("destination dir");
+        fs::create_dir_all(&target).expect("junction target");
+        let name = ".aegis-restore-deadbeef00000001-00000001.tmp";
+        let temp_file = original.join(name);
+        fs::write(&temp_file, b"restored bytes").expect("temp file");
+
+        // Freeze the identity of the real directory, as `restore` does before
+        // it creates the temporary file.
+        let pinned = aegis_common::win32::pin_path(&original).expect("pin the directory");
+
+        // Swap: the original name now leads to `target`, which contains a
+        // byte-identical file so that every string-based check passes.
+        fs::rename(&original, temp.path().join("destination-dir.old")).expect("rename aside");
+        assert!(
+            create_junction(&original, &target),
+            "junction creation is required for this test"
+        );
+        fs::write(target.join(name), b"restored bytes").expect("planted twin");
+
+        // Proof that the string check is defeated: both sides canonicalize
+        // through the junction to the same prefix and therefore agree.
+        let canonical_expected = fs::canonicalize(&original).expect("canonicalize the name");
+        let canonical_temp =
+            fs::canonicalize(&temp_file).expect("canonicalize through the junction");
+        assert!(
+            canonical_temp.starts_with(&canonical_expected),
+            "the canonicalize-based check would pass after the swap"
+        );
+
+        let error = verify_temp_location(&pinned, &original, &temp_file)
+            .expect_err("the pinned parent must detect the swap");
+        assert!(
+            error.to_string().contains("changed while writing"),
+            "expected the location refusal, got {error}"
+        );
     }
 
     proptest! {

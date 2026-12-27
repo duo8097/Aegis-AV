@@ -70,6 +70,23 @@ pub struct EngineOutcome {
     pub errors: Vec<String>,
 }
 
+impl EngineOutcome {
+    /// Whether a digest-only re-check ([`DetectionEngine::scan_digest`])
+    /// failed structurally instead of merely skipping the content detectors.
+    ///
+    /// The expected skips ("file exceeds max_analysis_size") are not
+    /// failures: they are the reason `scan_digest` exists. A detector error,
+    /// a panic, match-limit truncation or an engine with no digest-capable
+    /// detectors means the hash re-check did not actually happen, so a caller
+    /// must not treat the outcome as "checked, nothing found".
+    #[must_use]
+    pub fn digest_recheck_failed(&self) -> bool {
+        self.errors
+            .iter()
+            .any(|error| !error.contains("max_analysis_size"))
+    }
+}
+
 /// Runs registered detectors and combines their findings.
 #[derive(Default)]
 pub struct DetectionEngine {
@@ -413,6 +430,44 @@ mod tests {
             .errors
             .iter()
             .any(|error| error.contains("max_analysis_size")));
+    }
+
+    #[test]
+    fn digest_recheck_failure_separates_skips_from_real_errors() {
+        let digest = |detectors| {
+            engine(detectors).scan_digest(Path::new("big.bin"), Sha256Digest::from_bytes([0u8; 32]))
+        };
+
+        // The expected content-detector skips are not failures: a healthy
+        // digest re-check looks exactly like this.
+        let healthy = digest(vec![MockDetector::digest_only("hash", Vec::new())]);
+        assert!(
+            !healthy.digest_recheck_failed(),
+            "skips are not failures: {:?}",
+            healthy.errors
+        );
+
+        // A detector error, a panic and an engine without digest-capable
+        // detectors all mean the re-check did not happen and must not be
+        // mistaken for "checked, nothing found".
+        let digest_failing = MockDetector {
+            failure: Some("database is locked".to_owned()),
+            requires_data: false,
+            ..MockDetector::returning("hash", Vec::new())
+        };
+        let failing = digest(vec![digest_failing]);
+        assert!(failing.digest_recheck_failed(), "{:?}", failing.errors);
+
+        let digest_panicking = MockDetector {
+            panics: true,
+            requires_data: false,
+            ..MockDetector::returning("hash", Vec::new())
+        };
+        let panicking = digest(vec![digest_panicking]);
+        assert!(panicking.digest_recheck_failed(), "{:?}", panicking.errors);
+
+        let empty = digest(Vec::new());
+        assert!(empty.digest_recheck_failed(), "{:?}", empty.errors);
     }
 
     #[test]

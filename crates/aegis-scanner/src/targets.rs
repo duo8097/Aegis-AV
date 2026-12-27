@@ -328,6 +328,14 @@ fn normalize_candidate(candidate: &str) -> Option<PathBuf> {
     if path.to_string_lossy().contains('\0') {
         return None;
     }
+    // Registry values are attacker-controlled: a UNC path (`\\server\share`)
+    // would make the elevated scanner stat it — leaking its NTLMv2 credentials
+    // to the server — and `\\?\`/`\\.\` spell the same remote or device
+    // namespaces under another prefix. None of them may become a scan target.
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return None;
+    }
     if !is_absolute_candidate(&path) {
         return None;
     }
@@ -681,6 +689,27 @@ mod tests {
     fn parse_registry_command_rejects_nul() {
         assert!(parse_registry_command("C:\\evil.exe\0 -x").is_empty());
         assert!(parse_registry_command("\"C:\\evil.exe\0\" -x").is_empty());
+    }
+
+    #[test]
+    fn parse_registry_command_rejects_unc_and_device_paths() {
+        // A standard-user Run key can point the elevated scanner at a remote
+        // share: stat-ing it leaks the administrator's NTLMv2 credentials to
+        // the attacker's server, and dead servers add an SMB timeout per
+        // prefix candidate. Device namespaces are rejected with them.
+        for command in [
+            r"\\evil\share\p.exe",
+            r"\\127.0.0.1\c$\p.exe -k",
+            r"//evil/share/p.exe",
+            r"\\?\C:\Windows\System32\p.exe",
+            r"\\.\PhysicalDrive0",
+            r"\\localhost\c$\Windows\System32\rundll32.exe",
+        ] {
+            assert!(
+                parse_registry_command(command).is_empty(),
+                "{command} must not become a scan target"
+            );
+        }
     }
 
     #[test]

@@ -292,11 +292,62 @@ impl QuarantineStore {
         let connection = state_connection!(state_db);
         connection.execute_batch(SCHEMA).map_err(map_sqlite)?;
 
-        Ok(Self {
+        let store = Self {
             root: root.to_path_buf(),
             state_db: state_db.to_path_buf(),
             master_key,
-        })
+        };
+        store.reconcile_orphan_objects()?;
+        Ok(store)
+    }
+
+    /// Remove objects a crashed capture left behind.
+    ///
+    /// A capture publishes the object durably *before* it writes the index
+    /// row, so a crash in between can leave an `<id>.bin` without a row (and
+    /// an interrupted capture always leaves `<id>.tmp`). Neither can ever be
+    /// listed, restored or purged, so both are deleted at open instead of
+    /// accumulating as ciphertext nobody can act on. A row whose object is
+    /// missing is deliberately left alone: dropping the metadata would erase
+    /// the record of a real detection, so the item stays listed and fails
+    /// honestly the moment it is used.
+    fn reconcile_orphan_objects(&self) -> Result<(), QuarantineError> {
+        let entries = match fs::read_dir(self.objects_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let connection = state_connection!(&self.state_db);
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let orphan = if name.ends_with(".tmp") {
+                // Never indexed: inert ciphertext from an interrupted capture.
+                true
+            } else if let Some(id) = name.strip_suffix(".bin") {
+                let rows: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM quarantine_items WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite)?;
+                rows == 0
+            } else {
+                false
+            };
+            if orphan {
+                // Best effort: an undeletable orphan is inert ciphertext and
+                // is reported by the next capture's directory checks.
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
     }
 
     /// Load the DPAPI-protected master key at `key_path`, creating it if
@@ -374,15 +425,19 @@ impl QuarantineStore {
     ///
     /// The file is opened by handle without following reparse points, its
     /// exact bytes are re-hashed and must match the detection digest, the
-    /// object is encrypted, fsynced and decrypt-verified, metadata is indexed,
-    /// and only then is the original marked for deletion through the handle.
-    /// Every failure before that point leaves the original in place and
-    /// removes the temporary object. Locks are never broken and processes are
-    /// never killed.
+    /// object is encrypted, fsynced and decrypt-verified, then published
+    /// durably under its final name, then indexed — and only then is the
+    /// original marked for deletion through the handle, after the pinned
+    /// identity, hard-link count and last-write time are re-checked. A crash
+    /// at any point either leaves no trace or leaves an object a later open
+    /// reconciles away; a refused re-check rolls the row and object back and
+    /// keeps the original. Locks are never broken and processes are never
+    /// killed.
     ///
     /// # Errors
-    /// Returns [`QuarantineError`] if the file changed since detection, is
-    /// locked/running, cannot be read or written, or is a protected path.
+    /// Returns [`QuarantineError`] if the file changed since detection, has
+    /// more than one hard link, is locked/running, cannot be read or written,
+    /// or is a protected path.
     pub fn quarantine(
         &mut self,
         candidate: &QuarantineCandidate,
@@ -448,6 +503,36 @@ impl QuarantineStore {
         }
         let total_size = metadata.len();
 
+        // Pin the object being quarantined, all through the open handle so a
+        // path swapped in the meantime cannot answer for another object: the
+        // identity, the hard-link count (a second name would survive the
+        // delete) and the last-write time (an in-place write after the digest
+        // check would change it) are re-checked right before the delete.
+        let pinned_fingerprint =
+            aegis_common::win32::file_fingerprint(&source).map_err(|error| {
+                QuarantineError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("cannot identify {}: {error}", original_path.display()),
+                ))
+            })?;
+        let pinned_links =
+            aegis_common::win32::handle_hard_link_count(&source).map_err(|error| {
+                QuarantineError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot count the hard links of {}: {error}",
+                        original_path.display()
+                    ),
+                ))
+            })?;
+        if pinned_links > 1 {
+            return Err(QuarantineError::NotEligible(format!(
+                "{} has {pinned_links} hard links; quarantining it would leave another name for the detected bytes",
+                original_path.display()
+            )));
+        }
+        let pinned_modified = metadata.modified().map_err(QuarantineError::Io)?;
+
         let id = random_id();
         let key = item_key(&self.master_key, &id)?;
         let cipher = Aes256Gcm::new_from_slice(&*key)
@@ -505,29 +590,40 @@ impl QuarantineStore {
             detection_summary: summarize_detections(candidate.detections()),
         };
 
-        // Index and publish the object before the irreversible delete. The
-        // delete is only marked on the handle here and happens when the
-        // handle closes, so any failure above can still keep the original.
-        if let Err(error) = self.insert_item(&item, &detections_json, &original_text) {
+        // Publish durably first, then index, then delete. A crash must never
+        // leave a committed row whose object rename was lost: with the order
+        // below, every failure rolls back what was already done instead of
+        // leaving a row without an object.
+        if let Err(error) = aegis_common::win32::rename_write_through(&temp_path, &object_path) {
             remove_if_exists(&temp_path);
-            return Err(error);
-        }
-        if let Err(error) = fs::rename(&temp_path, &object_path) {
-            remove_if_exists(&temp_path);
-            let _ = self.delete_row(&id);
             return Err(error.into());
         }
         // The object's bytes and directory entry must be durable before the
         // original is deleted: a power loss now would otherwise lose the only
-        // copy. `write_encrypted_object` already fsynced the data; reopening
-        // the published object and fsyncing again also covers the rename.
-        // Directory-entry durability of the rename itself stays best-effort
-        // without MOVEFILE_WRITE_THROUGH.
+        // copy. `write_encrypted_object` already fsynced the data; fsyncing
+        // the published object again also covers the rename.
         if let Err(error) = sync_file(&object_path) {
+            remove_if_exists(&object_path);
+            return Err(error);
+        }
+        if let Err(error) = self.insert_item(&item, &detections_json, &original_text) {
+            remove_if_exists(&object_path);
+            return Err(error);
+        }
+
+        // Last check before the irreversible step: the bytes may have been
+        // rewritten in place (or another hard link added) between the digest
+        // check and here. Such a capture is rolled back completely — row and
+        // object removed, original kept — instead of deleting a file whose
+        // content no longer matches what was detected.
+        if let Err(error) =
+            verify_source_unchanged(&source, &pinned_fingerprint, pinned_links, pinned_modified)
+        {
             let _ = self.delete_row(&id);
             remove_if_exists(&object_path);
             return Err(error);
         }
+
         if let Err(error) = aegis_common::win32::delete_file_by_handle(&source) {
             let _ = self.delete_row(&id);
             remove_if_exists(&object_path);
@@ -1090,6 +1186,41 @@ fn remove_if_exists(path: &Path) {
     }
 }
 
+/// Re-check the open source handle against the identity captured when it was
+/// opened, immediately before the delete-by-handle.
+///
+/// Everything is read through the handle, so a path swapped in the meantime
+/// cannot answer. A mismatch (another object, another hard link, or bytes
+/// rewritten after the digest check) aborts the capture: the caller rolls the
+/// row and the object back and keeps the original.
+fn verify_source_unchanged(
+    source: &File,
+    fingerprint: &aegis_common::win32::FileFingerprint,
+    links: u32,
+    modified: std::time::SystemTime,
+) -> Result<(), QuarantineError> {
+    let current = aegis_common::win32::file_fingerprint(source).map_err(QuarantineError::Io)?;
+    if current != *fingerprint {
+        return Err(QuarantineError::NotEligible(
+            "the file was replaced while it was being quarantined; it was kept".to_owned(),
+        ));
+    }
+    let current_links =
+        aegis_common::win32::handle_hard_link_count(source).map_err(QuarantineError::Io)?;
+    if current_links != links {
+        return Err(QuarantineError::NotEligible(format!(
+            "the hard link count of the file changed while it was being quarantined ({links} -> {current_links}); it was kept"
+        )));
+    }
+    let current_modified = source.metadata()?.modified().map_err(QuarantineError::Io)?;
+    if current_modified != modified {
+        return Err(QuarantineError::NotEligible(
+            "the file was rewritten after it was hashed, so it was kept".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Open `path` and fsync it.
 ///
 /// Write access is requested because `FlushFileBuffers` (what `sync_all` uses
@@ -1453,6 +1584,198 @@ mod tests {
 
         drop(held);
         assert!(file.exists(), "the locked file must be untouched");
+    }
+
+    /// While the capture holds the file, no other handle may open it for
+    /// writing: a writer admitted by the old `FILE_SHARE_WRITE` mode could
+    /// rewrite the bytes between the digest check and the delete-by-handle.
+    #[cfg(windows)]
+    #[test]
+    fn quarantine_handle_refuses_concurrent_writers() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let file = temp.path().join("sample.bin");
+        fs::write(&file, b"captured bytes").expect("sample");
+
+        let held = aegis_common::win32::open_for_quarantine(&file).expect("capture handle");
+        let error = OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect_err("no writer may open the file while the capture holds it");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(32),
+            "expected ERROR_SHARING_VIOLATION (32), got {error:?}"
+        );
+
+        drop(held);
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("writing works again once the capture is done");
+    }
+
+    /// The last-minute re-check must catch bytes rewritten in place after the
+    /// digest check. An ordinary writer cannot coexist with the capture's
+    /// share mode (`quarantine_handle_refuses_concurrent_writers` covers
+    /// that), so this guard exists for the write vectors that bypass handle
+    /// share modes — a memory-mapped view opened earlier. Those are
+    /// simulated here with a writer that holds a permissive handle next to
+    /// the inspected one, since the capture's own share mode would refuse a
+    /// writer outright.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_rewritten_after_hashing_is_refused_before_the_delete() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let file = temp.path().join("sample.bin");
+        fs::write(&file, b"original bytes").expect("sample");
+
+        let mut writer = OpenOptions::new().write(true).open(&file).expect("writer");
+        let source = std::fs::File::open(&file).expect("inspected handle");
+        let fingerprint = aegis_common::win32::file_fingerprint(&source).expect("fingerprint");
+        let links = aegis_common::win32::handle_hard_link_count(&source).expect("links");
+        let modified = source
+            .metadata()
+            .expect("metadata")
+            .modified()
+            .expect("modified time");
+
+        verify_source_unchanged(&source, &fingerprint, links, modified)
+            .expect("nothing has changed yet");
+
+        // Make sure the rewrite lands in a different timestamp tick.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        writer
+            .write_all(b" and then it was rewritten")
+            .expect("in-place rewrite");
+        writer.sync_all().expect("flush");
+        drop(writer);
+
+        // The pinned fingerprint carries the last-write and change times, so
+        // an in-place write is caught by the identity comparison first.
+        let error = verify_source_unchanged(&source, &fingerprint, links, modified)
+            .expect_err("an in-place rewrite must be detected");
+        assert!(
+            matches!(error, QuarantineError::NotEligible(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("while it was being quarantined"),
+            "{error}"
+        );
+        assert!(file.exists(), "the original is kept, never deleted");
+
+        // The dedicated last-write-time comparison must also refuse a change
+        // the identity comparison cannot see: re-pin the identity as it is
+        // now and keep the write time from before the rewrite.
+        let current = aegis_common::win32::file_fingerprint(&source).expect("fingerprint now");
+        let error = verify_source_unchanged(&source, &current, links, modified)
+            .expect_err("a changed write time must be detected");
+        assert!(error.to_string().contains("rewritten"), "{error}");
+        assert!(file.exists(), "the original is kept, never deleted");
+    }
+
+    /// A second name for the same object would survive the delete-by-handle,
+    /// so a hard-linked file is refused instead of quarantined.
+    #[test]
+    fn a_hard_linked_file_is_not_quarantined() {
+        let mut fixture = fixture([0x88; 32]);
+        let content = b"two names for one object";
+        let file = write_sample(&fixture, "linked.bin", content);
+        let other = fixture.dir.path().join("other-name.bin");
+        assert_within(fixture.dir.path(), &other);
+        fs::hard_link(&file, &other).expect("second hard link");
+
+        let error = fixture
+            .store
+            .quarantine(&candidate(&file, content), &fixture.protected)
+            .expect_err("a file with two names must be refused");
+        assert!(error.to_string().contains("hard links"), "{error}");
+        assert!(
+            file.exists() && other.exists(),
+            "both names must be kept untouched"
+        );
+        assert!(
+            fs::read_dir(
+                fixture
+                    .dir
+                    .path()
+                    .join("quarantine")
+                    .join(OBJECTS_DIRECTORY)
+            )
+            .expect("objects dir")
+            .next()
+            .is_none(),
+            "no object may be written for a refused capture"
+        );
+    }
+
+    /// A crash between the durable publish and the index write leaves an
+    /// object no row references: it can never be listed, restored or purged,
+    /// so it is removed at open instead of accumulating forever.
+    #[test]
+    fn open_removes_orphan_objects_from_a_crashed_capture() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("quarantine");
+        let state_db = temp.path().join("state.db");
+        let key = [0xbb; 32];
+        QuarantineStore::open(&root, &state_db, key).expect("open");
+        let objects = root.join(OBJECTS_DIRECTORY);
+
+        let orphan_tmp = objects.join("0123456789abcdef.tmp");
+        fs::write(&orphan_tmp, b"inert ciphertext").expect("orphan temp");
+        let orphan_bin = objects.join(format!("{}.bin", "a".repeat(32)));
+        fs::write(&orphan_bin, b"object without a row").expect("orphan object");
+        // Anything that is not one of ours is left alone.
+        let unrelated = objects.join("notes.txt");
+        fs::write(&unrelated, b"not ours").expect("unrelated file");
+
+        QuarantineStore::open(&root, &state_db, key).expect("reopen");
+
+        assert!(
+            !orphan_tmp.exists(),
+            "an interrupted capture's temporary object must be removed"
+        );
+        assert!(
+            !orphan_bin.exists(),
+            "an object without a row must be removed"
+        );
+        assert!(unrelated.exists(), "files that are not ours are kept");
+    }
+
+    /// The inverse case is deliberate: a row whose object is missing stays
+    /// listed. Deleting the metadata would erase the record of a real
+    /// detection; the item fails honestly the moment it is used.
+    #[test]
+    fn a_row_without_its_object_stays_visible_after_open() {
+        let mut fixture = fixture([0xaa; 32]);
+        let content = b"the object disappears behind our back".to_vec();
+        let file = write_sample(&fixture, "gone.bin", &content);
+        let id = fixture
+            .store
+            .quarantine(&candidate(&file, &content), &fixture.protected)
+            .expect("quarantine");
+        fs::remove_file(object_path(&fixture, &id)).expect("remove the object");
+
+        let reopened = QuarantineStore::open(
+            &fixture.dir.path().join("quarantine"),
+            &fixture.dir.path().join("state.db"),
+            [0xaa; 32],
+        )
+        .expect("reopen");
+
+        let items = reopened.list().expect("list");
+        assert!(
+            items.iter().any(|item| item.id == id),
+            "the record of the detection must stay listed"
+        );
+        let mut sink = Vec::new();
+        let error = reopened
+            .decrypt_to(&id, &mut sink)
+            .expect_err("the item must fail honestly, not silently vanish");
+        assert!(
+            matches!(error, QuarantineError::Integrity(_)),
+            "expected an integrity failure, got {error:?}"
+        );
     }
 
     #[test]

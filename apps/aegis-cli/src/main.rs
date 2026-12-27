@@ -1089,7 +1089,22 @@ fn scan_file_entry(
             // The signature database changed: re-run digest detectors on the
             // cached digest without rereading the file.
             let outcome = inputs.engine.scan_digest(path, entry.sha256);
-            if outcome.verdict == Verdict::Malicious {
+            if outcome.digest_recheck_failed() {
+                // The hash re-check failed structurally (detector error,
+                // panic, truncation, no digest-capable detectors): a failure
+                // must not look like "checked, nothing found". The stale
+                // entry is invalidated and the file is fully rescanned below
+                // instead of being re-stamped with the new database version.
+                if let Some(scan_cache) = cache.as_mut() {
+                    if let Err(error) = scan_cache.invalidate(path) {
+                        run.warnings.push(format!(
+                            "scan cache invalidation failed for {}: {}",
+                            path.display(),
+                            sanitize(&error.to_string())
+                        ));
+                    }
+                }
+            } else if outcome.verdict == Verdict::Malicious {
                 let report = FileReport {
                     path: path.to_path_buf(),
                     sha256: Some(entry.sha256),
@@ -1102,8 +1117,7 @@ fn scan_file_entry(
                 store_cache(cache, &report, fingerprint.as_ref(), inputs, run);
                 run.entries.push(ScannedEntry::from_report(report));
                 return;
-            }
-            if entry.verdict == Verdict::Malicious {
+            } else if entry.verdict == Verdict::Malicious {
                 // The old verdict may have come from a removed hash signature;
                 // rescan instead of trusting a stale malicious verdict.
                 if let Some(scan_cache) = cache.as_mut() {
@@ -1236,6 +1250,21 @@ fn store_cache(
 fn fingerprint_of(path: &Path) -> Option<FileFingerprint> {
     let file = std::fs::File::open(path).ok()?;
     aegis_common::win32::file_fingerprint(&file).ok()
+}
+
+/// The destination as it resolves on disk, for the confirmation prompt.
+///
+/// The prompt must show where the file will really land: a junction inside
+/// the chosen directory would otherwise be printed as if the file returned
+/// to the directory the user named.
+fn canonical_display_path(path: &Path) -> PathBuf {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(canonical) => canonical.join(name),
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 /// Unix timestamp, or 0 when the clock is before the epoch.
@@ -1450,7 +1479,10 @@ fn quarantine_restore(
         .get(id)
         .map_err(|error| format!("failed to read quarantine item {id}: {error}"))?;
 
-    // Show what is being restored and where, not just the opaque id.
+    // Show what is being restored and where, not just the opaque id. The
+    // destination is shown as it resolves on disk: the chosen directory may
+    // contain a junction, and confirming the spelling the user typed would
+    // confirm something different from what actually happens.
     let destination = match to {
         Some(directory) => match item.original_path.file_name() {
             Some(name) => directory.join(name),
@@ -1458,12 +1490,13 @@ fn quarantine_restore(
         },
         None => item.original_path.clone(),
     };
+    let shown_destination = canonical_display_path(&destination);
     if !yes {
         let prompt = format!(
             "Restore quarantine item {id}?\n  original path: {}\n  detections: {}\n  destination: {}\n[y/N] ",
             sanitize(&item.original_path.display().to_string()),
             sanitize(&item.detection_summary),
-            sanitize(&destination.display().to_string()),
+            sanitize(&shown_destination.display().to_string()),
         );
         if !confirm(&prompt)? {
             return Err("restore aborted: no confirmation".to_owned());
@@ -1627,10 +1660,11 @@ fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
 /// Debug builds honor [`TEST_ALLOW_INSECURE_QUARANTINE_ENV`] for the test
 /// suite, which runs in user-owned temp directories; release builds ignore it.
 fn ensure_private_directory(path: &Path, data_dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(path).map_err(|error| private_dir_error(&error, path))?;
-
-    // Never mutate (especially never `/reset`) a path outside Aegis's own data
-    // directory, even in tests or when a caller passes a user-supplied path.
+    // Refuse before creating anything: a caller-supplied path outside the data
+    // directory must not get a single directory created under it, and a
+    // redirected path must be rejected before `create_dir_all` follows it and
+    // provisions a tree through a junction (never mutate — especially never
+    // `/reset` — outside Aegis's own data directory).
     if !path_is_within(path, data_dir) {
         return Err(format!(
             "refusing to provision {}: it is outside Aegis's data directory {}",
@@ -1638,6 +1672,9 @@ fn ensure_private_directory(path: &Path, data_dir: &Path) -> Result<(), String> 
             data_dir.display()
         ));
     }
+    reject_redirected_path(path)?;
+
+    std::fs::create_dir_all(path).map_err(|error| private_dir_error(&error, path))?;
 
     if insecure_private_directory_allowed() {
         // Loud on purpose: this disables a security control and must never be
@@ -1650,7 +1687,7 @@ fn ensure_private_directory(path: &Path, data_dir: &Path) -> Result<(), String> 
 
     reject_redirected_path(path)?;
 
-    restrict_directory_acl(path)?;
+    restrict_directory_acl(path, data_dir)?;
 
     match aegis_common::win32::verify_private_path(path) {
         Ok(()) => {}
@@ -1881,7 +1918,7 @@ fn repair_plausible_child(root: &Path, canonical_root: &Path, path: &Path) -> Re
         }
     }
 
-    reset_path_acl(path).map_err(|error| {
+    reset_path_acl(path, canonical_root).map_err(|error| {
         format!(
             "refusing to use {}: failed to reset the ACL of {}: {error}; inspect and remove it",
             root.display(),
@@ -1899,14 +1936,14 @@ fn repair_plausible_child(root: &Path, canonical_root: &Path, path: &Path) -> Re
 
 /// Reset an entry's ACL to inherit from its parent.
 #[cfg(windows)]
-fn reset_path_acl(path: &Path) -> Result<(), String> {
-    aegis_common::win32::reset_path_acl(path)
+fn reset_path_acl(path: &Path, allowed_root: &Path) -> Result<(), String> {
+    aegis_common::win32::reset_path_acl(path, Some(allowed_root))
         .map_err(|error| format!("failed to reset the ACL of {}: {error}", path.display()))
 }
 
 /// ACL reset is a no-op on platforms without `icacls`.
 #[cfg(not(windows))]
-fn reset_path_acl(_path: &Path) -> Result<(), String> {
+fn reset_path_acl(_path: &Path, _allowed_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -1914,10 +1951,10 @@ fn reset_path_acl(_path: &Path) -> Result<(), String> {
 ///
 /// The icacls sequence lives in [`aegis_common::win32::apply_private_dacl`] so
 /// tests and production cannot drift apart.
-fn restrict_directory_acl(path: &Path) -> Result<(), String> {
+fn restrict_directory_acl(path: &Path, allowed_root: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        aegis_common::win32::apply_private_dacl(path).map_err(|error| {
+        aegis_common::win32::apply_private_dacl(path, Some(allowed_root)).map_err(|error| {
             format!(
                 "Aegis requires administrator privileges to restrict the ACL of {}: {error}",
                 path.display()
@@ -1926,7 +1963,7 @@ fn restrict_directory_acl(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, allowed_root);
         Ok(())
     }
 }
@@ -2969,7 +3006,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary directory");
         let database = dir.path().join("signatures.db");
         std::fs::write(&database, b"placeholder").expect("write the database file");
-        aegis_common::win32::apply_private_dacl(&database).expect("make the file private");
+        aegis_common::win32::apply_private_dacl(&database, None).expect("make the file private");
 
         let config = Config {
             signature_db: Some(database),
@@ -3050,6 +3087,98 @@ mod tests {
         assert_eq!(
             refreshed_verdict(Verdict::Clean, Verdict::Malicious, 1),
             Verdict::Malicious
+        );
+    }
+
+    /// A digest re-check that fails structurally must not answer from the
+    /// cache: the stale clean entry is invalidated and the file is rescanned,
+    /// so a signature database update can never be laundered into "checked,
+    /// clean" by a detector that did not actually run.
+    #[cfg(windows)]
+    #[test]
+    fn failed_digest_recheck_never_refreshes_a_clean_entry() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let file = dir.path().join("sample.bin");
+        std::fs::write(&file, b"ordinary bytes").expect("sample file");
+
+        let fingerprint = fingerprint_of(&file).expect("file fingerprint");
+        let cache_path = dir.path().join("state.db");
+        let mut cache = Some(ScanCache::open(&cache_path, 30).expect("scan cache"));
+        let stale = CachedEntry {
+            sha256: aegis_common::Sha256Digest::from_bytes([7u8; 32]),
+            verdict: Verdict::Clean,
+            detections: Vec::new(),
+            signature_db_version: "old-signatures".to_owned(),
+            content_inputs_hash: "same-engine-inputs".to_owned(),
+            scanned_at: unix_now(),
+        };
+        cache
+            .as_mut()
+            .expect("cache")
+            .store_with_fingerprint(&file, &fingerprint, &stale)
+            .expect("plant the stale clean entry");
+
+        // The hash re-check fails at scan time (database locked or replaced
+        // mid-scan, malformed row): the digest detector errors on every input.
+        struct FailingDigestDetector;
+        impl aegis_detection::Detector for FailingDigestDetector {
+            fn name(&self) -> &'static str {
+                "failing-hash"
+            }
+            fn requires_data(&self) -> bool {
+                false
+            }
+            fn detect(
+                &self,
+                _input: &aegis_detection::ScanInput<'_>,
+            ) -> Result<Vec<aegis_common::Detection>, aegis_detection::DetectionError> {
+                Err(aegis_detection::DetectionError::Detector(
+                    "simulated signature database failure".to_owned(),
+                ))
+            }
+        }
+        let mut engine = aegis_detection::DetectionEngine::new();
+        engine.register(Box::new(FailingDigestDetector));
+        let exclusions = ExclusionSet::compile(&[]).expect("no exclusions");
+        let config = Config::default();
+        let inputs = ScanInputs {
+            config: &config,
+            exclusions: &exclusions,
+            engine: &engine,
+            signature_version: "new-signatures".to_owned(),
+            content_inputs_hash: "same-engine-inputs".to_owned(),
+        };
+        let mut run = ScanRun::default();
+
+        scan_file_entry(&file, &inputs, &mut cache, &mut run);
+
+        // The failure must surface as a real scan result, not a cache hit.
+        assert_eq!(run.entries.len(), 1, "exactly one entry");
+        let entry = &run.entries[0];
+        assert_ne!(
+            entry.outcome,
+            EntryOutcome::Cached,
+            "a failed digest re-check must not be answered from the cache"
+        );
+        let report = entry.report.as_ref().expect("a report");
+        assert!(
+            !(report.status == ScanStatus::Complete && report.verdict == Verdict::Clean),
+            "a failed re-check must never produce a complete clean report: {report:?}"
+        );
+        assert!(
+            !report.errors.is_empty(),
+            "the detector failure must be visible: {report:?}"
+        );
+
+        // The stale entry must not survive under the new database version.
+        let surviving = cache
+            .as_ref()
+            .expect("cache")
+            .lookup(&file, &fingerprint)
+            .expect("cache lookup");
+        assert!(
+            surviving.is_none(),
+            "the stale clean entry must be invalidated, found {surviving:?}"
         );
     }
 
@@ -3330,6 +3459,66 @@ mod tests {
         );
     }
 
+    /// The refusal must happen *before* the directory is created: the old
+    /// order created the whole tree first and only then refused, so a
+    /// caller-supplied path outside the data directory still got a directory
+    /// planted under it.
+    #[test]
+    fn refused_provisioning_creates_nothing() {
+        let data = tempfile::tempdir().expect("data directory");
+        let outside = tempfile::tempdir().expect("outside directory");
+        let target = outside.path().join("planted").join("quarantine");
+
+        let error = ensure_private_directory(&target, data.path())
+            .expect_err("a path outside the data directory must be refused");
+        assert!(
+            error.contains("outside Aegis's data directory"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !target.exists(),
+            "nothing may be created through a refused path, but {} exists",
+            target.display()
+        );
+        assert!(
+            !target.parent().expect("parent").exists(),
+            "not even the parent may be created: {}",
+            target.parent().expect("parent").display()
+        );
+    }
+
+    /// A junction planted as an ancestor must be rejected before
+    /// `create_dir_all` follows it: otherwise provisioning creates the
+    /// directory tree *through* the junction, in a location the attacker
+    /// chose, before any check runs.
+    #[test]
+    #[cfg(windows)]
+    fn provisioning_never_creates_through_a_junction() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).expect("data directory");
+        let victim = temp.path().join("victim");
+        std::fs::create_dir_all(&victim).expect("victim directory");
+        let link = data.join("quarantine");
+        assert!(
+            create_junction(&link, &victim),
+            "junction creation is required for this test"
+        );
+        let target = link.join("objects");
+
+        let error = ensure_private_directory(&target, &data)
+            .expect_err("a redirected path must be refused");
+        assert!(
+            error.contains("refusing to use"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !victim.join("objects").exists(),
+            "provisioning must not create {} through the junction",
+            victim.join("objects").display()
+        );
+    }
+
     /// Every provisioning entry point must reach the data directory root
     /// first: a user-owned root could rename or swap the very children the
     /// command is about to trust. The junction makes the root itself
@@ -3423,7 +3612,8 @@ mod tests {
         );
 
         // The same file, once it carries a private owner and DACL, is used.
-        aegis_common::win32::apply_private_dacl(&database).expect("private DACL for the database");
+        aegis_common::win32::apply_private_dacl(&database, None)
+            .expect("private DACL for the database");
         assert!(
             open_scan_cache(&config).is_some(),
             "a private cache database must be used"
