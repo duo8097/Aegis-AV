@@ -670,9 +670,26 @@ fn exclusion_patterns(args: &ScanArgs, config: &Config) -> Vec<String> {
 /// Open the scan cache, warning instead of failing when it is unavailable.
 ///
 /// The cache is an optimization: an unreadable or locked state database must
-/// never turn a scan into a failure or a false clean.
+/// never turn a scan into a failure or a false clean. It is also only as
+/// trustworthy as its location: both the data directory root and the
+/// database file itself must be private, because a user-planted
+/// `aegis-state.db` could carry a forged "clean" row for a file the new
+/// signature database would now catch. Nothing here mutates the tree — a
+/// read-only scan never repairs ACLs, it only declines to use the cache.
 fn open_scan_cache(config: &Config) -> Option<ScanCache> {
     let path = config.state_db_path();
+    if !insecure_private_directory_allowed() {
+        // The root holds every private child; a user-owned root could
+        // rename or swap them between the per-directory checks below and
+        // the database open.
+        if let Err(error) = aegis_common::win32::verify_private_directory(&config.data_dir) {
+            eprintln!(
+                "warning: scan cache disabled: the data directory {} is not private ({error}); run an elevated quarantine command to provision it",
+                config.data_dir.display()
+            );
+            return None;
+        }
+    }
     if let Some(parent) = path.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
             eprintln!(
@@ -689,6 +706,17 @@ fn open_scan_cache(config: &Config) -> Option<ScanCache> {
                 );
                 return None;
             }
+        }
+    }
+    if !insecure_private_directory_allowed() && path.exists() {
+        // The file decides what later scans may believe; it must be as
+        // private as the directory holding it.
+        if let Err(error) = aegis_common::win32::verify_private_path(&path) {
+            eprintln!(
+                "warning: scan cache disabled: the database {} is not private ({error}); run an elevated quarantine command to provision it",
+                path.display()
+            );
+            return None;
         }
     }
     match ScanCache::open(&path, config.cache_ttl_days) {
@@ -1535,6 +1563,10 @@ fn open_store(config: &Config) -> Result<QuarantineStore, String> {
 
 /// Open the audit log with the DPAPI-protected key from `key_dir`.
 fn open_audit(config: &Config) -> Result<AuditLog, String> {
+    // Provision the root first: it owns the DACL every child below it
+    // inherits, and a user-owned root could replace `keys` or `audit`
+    // between the checks.
+    ensure_private_directory(&config.data_dir, &config.data_dir)?;
     ensure_private_directory(&config.key_dir(), &config.data_dir)?;
     ensure_private_directory(&config.audit_dir(), &config.data_dir)?;
     let key = AuditLog::load_or_create_key(&audit_key_path(config))
@@ -1558,6 +1590,10 @@ fn audit_key_path(config: &Config) -> PathBuf {
 /// The probe file is only written after the ACL is verified, so an insecure
 /// directory never receives data.
 fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
+    // The data directory root holds every private child: it is provisioned
+    // first, so a user-owned root cannot swap the directories this command
+    // is about to trust.
+    ensure_private_directory(&config.data_dir, &config.data_dir)?;
     let dir = config.quarantine_dir();
     ensure_private_directory(&dir, &config.data_dir)?;
 
@@ -1935,7 +1971,13 @@ fn audit_verify(config: &Config) -> CliExitCode {
 
 /// Verify the whole audit chain.
 fn run_audit_verify(config: &Config) -> Result<(), String> {
+    // Provision the root first (it holds both private children below), then
+    // the audit directory itself: a user-owned `audit` directory could carry
+    // a forged chain that `AuditLog::verify` would happily validate with a
+    // key the caller already trusts.
+    ensure_private_directory(&config.data_dir, &config.data_dir)?;
     ensure_private_directory(&config.key_dir(), &config.data_dir)?;
+    ensure_private_directory(&config.audit_dir(), &config.data_dir)?;
     let key = AuditLog::load_or_create_key(&audit_key_path(config))
         .map_err(|error| format!("failed to load the audit key: {error}"))?;
     let verification = AuditLog::verify(&config.audit_dir(), &key)
@@ -3284,6 +3326,133 @@ mod tests {
             .expect_err("a path outside the data directory must be refused");
         assert!(
             error.contains("outside Aegis's data directory"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Every provisioning entry point must reach the data directory root
+    /// first: a user-owned root could rename or swap the very children the
+    /// command is about to trust. The junction makes the root itself
+    /// refuseable without administrator rights — the refusal names whichever
+    /// path was checked first, so the root must come before any child.
+    #[cfg(windows)]
+    fn data_root_is_checked_first(entry: impl Fn(&Config) -> Result<(), String>) -> String {
+        let target = tempfile::tempdir().expect("target directory");
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let data = temp.path().join("data");
+        assert!(
+            create_junction(&data, target.path()),
+            "junction creation is required for this test"
+        );
+        let config = Config {
+            data_dir: data.clone(),
+            ..Config::default()
+        };
+
+        let error = entry(&config).expect_err("a redirected data directory root must be refused");
+        assert!(
+            error.contains(&format!("refusing to use {}:", data.display())),
+            "the data directory root must be checked before any child: {error}"
+        );
+        error
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quarantine_provisioning_starts_at_the_data_directory_root() {
+        let error = data_root_is_checked_first(prepare_quarantine_directory);
+        assert!(
+            !error.contains("quarantine"),
+            "the refusal must name the root, not the quarantine child: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audit_opening_starts_at_the_data_directory_root() {
+        let error = data_root_is_checked_first(|config| open_audit(config).map(|_| ()));
+        assert!(
+            !error.contains("keys") && !error.contains("audit"),
+            "the refusal must name the root, not a child directory: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audit_verify_starts_at_the_data_directory_root() {
+        let error = data_root_is_checked_first(run_audit_verify);
+        assert!(
+            !error.contains("keys") && !error.contains("audit"),
+            "the refusal must name the root, not a child directory: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires administrator rights; CI runs ignored tests"]
+    fn scan_cache_refuses_a_user_owned_database() {
+        assert!(
+            !insecure_private_directory_allowed(),
+            "this test must run without the insecure-directory bypass"
+        );
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        };
+        ensure_private_directory(&config.data_dir, &config.data_dir)
+            .expect("provision the data directory root");
+        let state = config
+            .state_db_path()
+            .parent()
+            .expect("the state database has a parent")
+            .to_path_buf();
+        ensure_private_directory(&state, &config.data_dir).expect("provision the state directory");
+
+        // A well-formed database planted inside the private state
+        // directory: its forged "clean" rows would whitelist files the
+        // signature database has since learned to catch.
+        let database = config.state_db_path();
+        std::fs::write(&database, b"").expect("plant the database");
+        // Owned by the Users group rather than whichever account runs the
+        // test, so the rejection does not depend on the runner's identity.
+        plant_icacls(&database, &["/setowner", "*S-1-5-32-545"]).expect("plant the owner");
+        assert!(
+            open_scan_cache(&config).is_none(),
+            "a user-owned cache database must not be trusted"
+        );
+
+        // The same file, once it carries a private owner and DACL, is used.
+        aegis_common::win32::apply_private_dacl(&database).expect("private DACL for the database");
+        assert!(
+            open_scan_cache(&config).is_some(),
+            "a private cache database must be used"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires administrator rights; CI runs ignored tests"]
+    fn audit_verify_refuses_a_user_owned_audit_directory() {
+        assert!(
+            !insecure_private_directory_allowed(),
+            "this test must run without the insecure-directory bypass"
+        );
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        };
+        ensure_private_directory(&config.data_dir, &config.data_dir)
+            .expect("provision the data directory root");
+        // Created *after* provisioning: it inherits the private DACL but
+        // keeps the creating user as owner, like a standard user's plant.
+        std::fs::create_dir_all(config.audit_dir()).expect("create the audit directory");
+
+        let error =
+            run_audit_verify(&config).expect_err("a user-owned audit directory must be refused");
+        assert!(
+            error.contains("still not private"),
             "unexpected error: {error}"
         );
     }

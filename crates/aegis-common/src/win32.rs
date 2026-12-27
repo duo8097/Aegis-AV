@@ -57,9 +57,9 @@ mod platform {
     };
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, GetAce, GetTokenInformation, TokenElevation,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+        TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
@@ -76,7 +76,10 @@ mod platform {
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
-    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SYSTEM_ALARM_ACE_TYPE,
+        SYSTEM_AUDIT_ACE_TYPE,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
@@ -85,13 +88,7 @@ mod platform {
     // Access rights not exposed as constants by the bindings we import.
     const GENERIC_READ: u32 = 0x8000_0000;
     const DELETE: u32 = 0x0001_0000;
-    const FILE_WRITE_DATA: u32 = 0x0002;
-    const FILE_APPEND_DATA: u32 = 0x0004;
-    const WRITE_DAC: u32 = 0x0004_0000;
-    const WRITE_OWNER: u32 = 0x0008_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    const DELETE_ACCESS: u32 = 0x0001_0000;
+
     /// Registry value-name buffer capacity, in UTF-16 units.
     const NAME_CAPACITY: usize = 16 * 1024;
     /// Registry value-data buffer capacity, in bytes.
@@ -981,7 +978,7 @@ mod platform {
     }
 
     /// Verify that a directory is owned by SYSTEM/Administrators and that its
-    /// DACL grants write access to neither.
+    /// DACL names no other principal.
     ///
     /// # Errors
     /// Returns `PermissionDenied` when the owner or DACL is not restrictive,
@@ -991,10 +988,13 @@ mod platform {
     }
 
     /// Verify that a file or directory is owned by SYSTEM/Administrators and
-    /// that its DACL grants write access to neither.
+    /// that its DACL names no other principal.
     ///
     /// `GetNamedSecurityInfoW` works for both files and directories, so the
-    /// same owner/DACL rules apply to every entry of a private tree.
+    /// same owner/DACL rules apply to every entry of a private tree. The DACL
+    /// itself is checked with allowlist semantics by [`verify_dacl`]: only
+    /// SYSTEM and the Administrators group may appear in it, in any ACE type
+    /// and with any access mask (ADR-022).
     ///
     /// # Errors
     /// Returns `PermissionDenied` when the owner or DACL is not restrictive,
@@ -1031,59 +1031,7 @@ mod platform {
                 ));
             }
 
-            if dacl.is_null() {
-                // A null DACL grants everyone full access.
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "path has no DACL",
-                ));
-            }
-
-            // SAFETY: `dacl` points into the valid descriptor for the lifetime
-            // of `descriptor`; ACE indexes are below AceCount.
-            let ace_count = unsafe { (*dacl).AceCount };
-            for index in 0..u32::from(ace_count) {
-                let mut ace: *mut c_void = std::ptr::null_mut();
-                // SAFETY: valid DACL and in-range index; `ace` is an out-param.
-                let ok = unsafe { GetAce(dacl, index, &raw mut ace) };
-                if ok == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "failed to read a DACL entry",
-                    ));
-                }
-                if ace.is_null() {
-                    continue;
-                }
-                // SAFETY: every ACE starts with an ACE_HEADER.
-                let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
-                if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
-                    continue;
-                }
-                // SAFETY: an ACCESS_ALLOWED_ACE has the header plus Mask and
-                // SidStart; the structure is inside the DACL allocation.
-                let allowed = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
-                let sid: PSID = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
-                let write_mask = allowed.Mask
-                    & (FILE_WRITE_DATA
-                        | FILE_APPEND_DATA
-                        | DELETE_ACCESS
-                        | WRITE_DAC
-                        | WRITE_OWNER
-                        | GENERIC_WRITE
-                        | GENERIC_ALL);
-                if write_mask != 0 && !is_trusted_sid(sid) {
-                    let principal =
-                        sid_to_string(sid).unwrap_or_else(|| "an unknown principal".to_owned());
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "path DACL entry {index} grants write access (mask {write_mask:#010x}) to {principal}"
-                        ),
-                    ));
-                }
-            }
-            Ok(())
+            verify_dacl(dacl)
         })();
 
         // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is
@@ -1092,6 +1040,117 @@ mod platform {
             LocalFree(descriptor.cast());
         }
         result
+    }
+
+    /// What an ACE in a DACL means for the private-path check.
+    enum AceEffect {
+        /// The ACE names access mask `mask` and trustee `sid`.
+        Named { mask: u32, sid: PSID },
+        /// The ACE type is not one this checker can read (object, compound,
+        /// callback, resource-attribute, future types); fail closed.
+        Unknown,
+    }
+
+    /// Classify an ACE and read its access mask and trustee.
+    ///
+    /// # Safety
+    /// `ace` must point at a complete ACE whose type is `ace_type` inside a
+    /// valid DACL (guaranteed by `GetAce` over `AceCount`, or by a test-built
+    /// buffer). Each read stays inside the documented layout of that type.
+    unsafe fn ace_effect(ace: *const c_void, ace_type: u8) -> AceEffect {
+        // SAFETY: the caller contract above; the offsets are the documented
+        // `ntdef.h` layouts: a 4-byte `ACE_HEADER`, then the access mask,
+        // then the trustee SID — for the allow, deny, audit and alarm types
+        // alike.
+        unsafe {
+            match u32::from(ace_type) {
+                ACCESS_ALLOWED_ACE_TYPE
+                | ACCESS_DENIED_ACE_TYPE
+                | SYSTEM_AUDIT_ACE_TYPE
+                | SYSTEM_ALARM_ACE_TYPE => AceEffect::Named {
+                    mask: *ace.cast::<u8>().add(4).cast::<u32>(),
+                    sid: ace.cast::<u8>().add(8).cast_mut().cast::<c_void>(),
+                },
+                // Object, compound and callback allow ACEs move the SID
+                // behind optional GUIDs, and the resource-attribute and
+                // scoped-policy types are not access grants at all. None of
+                // them is skipped unexamined: refuse to trust the entry.
+                _ => AceEffect::Unknown,
+            }
+        }
+    }
+
+    /// Check a DACL against the allowlist of [`verify_private_path`].
+    ///
+    /// Every ACE must name only SYSTEM or the Administrators group, whatever
+    /// its type and whatever its mask: read-only grants (`Everyone:(R)`,
+    /// `Users:(RX)`), write/delete grants, deny and audit entries alike. A
+    /// private path must be describable without exceptions, so a planted
+    /// deny ACE is as much an anomaly as a planted grant. An unrecognized
+    /// ACE type, an empty DACL (a state this checker cannot vouch for) and a
+    /// null DACL (everyone full access) are rejected as well.
+    ///
+    /// `dacl` is null or a valid ACL: the descriptor from
+    /// `GetNamedSecurityInfoW`, or a buffer built by the tests.
+    pub(super) fn verify_dacl(dacl: *const ACL) -> io::Result<()> {
+        if dacl.is_null() {
+            // A null DACL grants everyone full access.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path has no DACL",
+            ));
+        }
+        // SAFETY: `dacl` is a valid ACL; `AceCount` and the ACE array live
+        // inside its allocation.
+        let ace_count = unsafe { (*dacl).AceCount };
+        if ace_count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path has an empty DACL",
+            ));
+        }
+
+        for index in 0..u32::from(ace_count) {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid DACL and in-range index; `ace` is an out-param.
+            let ok = unsafe { GetAce(dacl, index, &raw mut ace) };
+            if ok == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to read a DACL entry",
+                ));
+            }
+            if ace.is_null() {
+                continue;
+            }
+            // SAFETY: every ACE starts with an ACE_HEADER.
+            let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+            // SAFETY: `ace` is the complete ACE `header.AceType` describes.
+            match unsafe { ace_effect(ace, header.AceType) } {
+                AceEffect::Unknown => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "path DACL entry {index} has unsupported ACE type {}; refusing to trust it",
+                            header.AceType
+                        ),
+                    ));
+                }
+                AceEffect::Named { mask, sid } => {
+                    if !is_trusted_sid(sid) {
+                        let principal =
+                            sid_to_string(sid).unwrap_or_else(|| "an unknown principal".to_owned());
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "path DACL entry {index} (mask {mask:#010x}) names {principal}; only SYSTEM and Administrators may appear in a private DACL"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Human-readable form of a SID (`S-1-5-32-544`), if the OS can produce it.
@@ -1382,6 +1441,7 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
+    use super::platform::verify_dacl;
     use super::{apply_private_dacl, verify_private_directory, verify_private_path};
 
     #[test]
@@ -1406,6 +1466,157 @@ mod tests {
         let error =
             verify_private_path(&file).expect_err("a plain user temp file must be rejected");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    /// Bytes of the well-known SID `well_known`, as the OS defines it.
+    fn well_known_sid(well_known: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<u8> {
+        use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE};
+
+        let mut buffer = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: `buffer` has SECURITY_MAX_SID_SIZE bytes and `size` is its
+        // real length; the out-parameters are valid.
+        let ok = unsafe {
+            CreateWellKnownSid(
+                well_known,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &raw mut size,
+            )
+        };
+        assert_eq!(ok, 1, "CreateWellKnownSid must succeed");
+        buffer[..size as usize].to_vec()
+    }
+
+    /// A well-formed in-memory DACL holding one ACE of `ace_type`.
+    ///
+    /// The buffer is `u64`-backed so the ACL header and the ACE stay aligned
+    /// the way the OS allocates them; the layout is the documented `ntdef.h`
+    /// one: `ACL` (8 bytes), then `ACE_HEADER` (4), access mask (4), SID.
+    fn dacl_with_ace(ace_type: u32, mask: u32, sid: &[u8]) -> Vec<u64> {
+        let ace_size = 8usize + sid.len();
+        let total = 8usize + ace_size;
+        let mut words = vec![0u64; total.div_ceil(8)];
+        // SAFETY: `words` is `u64`-aligned and holds `total` bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), total) };
+        bytes[0] = 2; // ACL_REVISION
+        bytes[2..4].copy_from_slice(&(total as u16).to_le_bytes());
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes()); // AceCount
+        bytes[8] = u8::try_from(ace_type).expect("ACE type fits in a byte");
+        bytes[10..12].copy_from_slice(&(ace_size as u16).to_le_bytes());
+        bytes[12..16].copy_from_slice(&mask.to_le_bytes());
+        bytes[16..16 + sid.len()].copy_from_slice(sid);
+        words
+    }
+
+    /// A well-formed in-memory DACL without any ACE.
+    fn empty_dacl() -> Vec<u64> {
+        let mut words = [0u64; 1];
+        // SAFETY: the single word is aligned and holds the 8-byte ACL header.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 8) };
+        bytes[0] = 2; // ACL_REVISION
+        bytes[2..4].copy_from_slice(&8u16.to_le_bytes());
+        words.to_vec()
+    }
+
+    #[test]
+    fn read_only_ace_to_users_is_rejected() {
+        use windows_sys::Win32::Security::WinBuiltinUsersSid;
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        // `FILE_GENERIC_READ`, what `icacls … /grant Users:(R)` writes: it
+        // carries read-control, so the old write-only mask let it through.
+        let dacl = dacl_with_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            0x0012_0089,
+            &well_known_sid(WinBuiltinUsersSid),
+        );
+
+        let error = verify_dacl(dacl.as_ptr().cast())
+            .expect_err("a read-only grant to Users must be rejected");
+        assert!(
+            error.to_string().contains("S-1-5-32-545"),
+            "the error must name the offending SID: {error}"
+        );
+    }
+
+    #[test]
+    fn deny_ace_to_users_is_rejected() {
+        use windows_sys::Win32::Security::WinBuiltinUsersSid;
+        use windows_sys::Win32::System::SystemServices::ACCESS_DENIED_ACE_TYPE;
+
+        // Allowlist semantics: a private DACL must name SYSTEM or
+        // Administrators and nobody else — deny entries included, so an
+        // analyst can read the ACL without exceptions.
+        let dacl = dacl_with_ace(
+            ACCESS_DENIED_ACE_TYPE,
+            0x001F_01FF,
+            &well_known_sid(WinBuiltinUsersSid),
+        );
+
+        verify_dacl(dacl.as_ptr().cast())
+            .expect_err("a deny ACE for a non-trusted principal must be rejected");
+    }
+
+    #[test]
+    fn object_ace_to_users_is_rejected() {
+        use windows_sys::Win32::Security::WinBuiltinUsersSid;
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+
+        // Object/callback/compound ACEs were skipped unexamined; the
+        // check now fails closed on any type it cannot read.
+        let dacl = dacl_with_ace(
+            ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+            0x001F_01FF,
+            &well_known_sid(WinBuiltinUsersSid),
+        );
+
+        let error = verify_dacl(dacl.as_ptr().cast())
+            .expect_err("an object ACE must not be trusted without examination");
+        assert!(
+            error.to_string().contains("unsupported ACE type"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn empty_dacl_is_rejected() {
+        verify_dacl(empty_dacl().as_ptr().cast())
+            .expect_err("an empty DACL must not pass as private");
+    }
+
+    #[test]
+    fn system_and_administrators_aces_are_accepted() {
+        use windows_sys::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        for well_known in [WinLocalSystemSid, WinBuiltinAdministratorsSid] {
+            let dacl = dacl_with_ace(
+                ACCESS_ALLOWED_ACE_TYPE,
+                0x001F_01FF,
+                &well_known_sid(well_known),
+            );
+            verify_dacl(dacl.as_ptr().cast())
+                .expect("SYSTEM and Administrators grants stay private");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
+    fn read_only_ace_on_a_private_directory_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        apply_private_dacl(dir.path()).expect("apply the private DACL");
+        // Inherited `Users:(R)`-style read grants are exactly what a
+        // standard user can plant on an Administrators-owned object.
+        plant_ace(dir.path(), "*S-1-5-32-545:(R)");
+
+        let error = verify_private_path(dir.path())
+            .expect_err("a read-only grant to Users must fail the private check");
+        assert!(
+            error.to_string().contains("S-1-5-32-545"),
+            "the error must name the offending SID: {error}"
+        );
     }
 
     #[test]

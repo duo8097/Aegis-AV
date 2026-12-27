@@ -173,10 +173,21 @@ impl ProtectedPaths {
             return true;
         }
 
-        // Device namespaces are never trusted as file paths. This is checked
-        // on the raw text because normalization strips verbatim prefixes.
+        // Device and volume namespaces are never trusted as file paths.
+        // They cannot be folded lexically against the drive-letter roots —
+        // `\??\Volume{GUID}\Windows` and `\Device\HarddiskVolume1\Windows`
+        // name the real Windows directory under a spelling that never
+        // prefix-matches `c:\windows` — so any such path is treated as
+        // protected (fail closed), exactly like `\\.\`. This is checked on
+        // the raw text because normalization only rewrites verbatim disk,
+        // UNC and administrative-share forms.
         let raw = path.to_string_lossy().to_ascii_lowercase();
-        if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\globalroot") {
+        if raw.starts_with(r"\\.\")
+            || raw.starts_with(r"\\?\globalroot")
+            || raw.starts_with(r"\\?\volume{")
+            || raw.starts_with(r"\??\volume{")
+            || raw.starts_with(r"\device\")
+        {
             return true;
         }
 
@@ -226,18 +237,18 @@ impl ProtectedPaths {
 
 /// Normalize a path into lowercase components.
 ///
-/// Strips Win32 verbatim prefixes, makes the path absolute, resolves `.`/`..`
-/// lexically (never above the root), and lowercases each component. Comparing
-/// component lists is exact: `C:\Windows2` never matches `C:\Windows`.
+/// Rewrites local aliases first (verbatim and device-namespace prefixes,
+/// administrative shares — see [`localize_alias`]), makes the path absolute,
+/// resolves `.`/`..` lexically (never above the root), and lowercases each
+/// component. Comparing component lists is exact: `C:\Windows2` never
+/// matches `C:\Windows`.
 fn normalized_components(path: &Path) -> Vec<String> {
-    let stripped = strip_verbatim_prefix(path);
+    let stripped = localize_alias(path);
     let absolute = std::path::absolute(&stripped).unwrap_or(stripped);
     let mut components: Vec<String> = Vec::new();
     for component in absolute.components() {
         match component {
-            Component::Prefix(prefix) => {
-                components.push(prefix.as_os_str().to_string_lossy().to_ascii_lowercase())
-            }
+            Component::Prefix(prefix) => components.push(normalized_prefix(prefix)),
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
                 if components.len() > 1 {
@@ -248,6 +259,51 @@ fn normalized_components(path: &Path) -> Vec<String> {
         }
     }
     components
+}
+
+/// Lowercased comparison form of a path prefix.
+///
+/// Administrative shares name the root of a volume: `\\server\C$\Windows`
+/// is the same directory as `C:\Windows`, so the share part is folded to
+/// the drive letter (`c:`) and prefix-matches the drive-letter roots. This
+/// is what catches the loopback spellings — `\\localhost\C$\...`,
+/// `\\127.0.0.1\C$\...`, `\\[::1]\C$\...`, the machine's own name — which
+/// otherwise never compare equal to `C:\...`. Every other prefix keeps its
+/// `server\share` or `\\?\...` spelling, lowercased.
+fn normalized_prefix(prefix: std::path::PrefixComponent<'_>) -> String {
+    use std::path::Prefix;
+
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            format!("{}:", char::from(letter).to_ascii_lowercase())
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let share = share.to_string_lossy().to_ascii_lowercase();
+            if let Some(letter) = admin_share_volume(&share) {
+                return letter;
+            }
+            format!(
+                r"\\{}\{}",
+                server.to_string_lossy().to_ascii_lowercase(),
+                share
+            )
+        }
+        // `\\?\Volume{...}`, `\\?\globalroot\...` and `\\.\...` keep their
+        // spelling: they are recognized (or rejected) on the raw text.
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => {
+            prefix.as_os_str().to_string_lossy().to_ascii_lowercase()
+        }
+    }
+}
+
+/// `c$` — the administrative share of volume `c:` — as `c:`.
+fn admin_share_volume(share: &str) -> Option<String> {
+    let bytes = share.as_bytes();
+    if bytes.len() == 2 && bytes[1] == b'$' && bytes[0].is_ascii_alphabetic() {
+        Some(format!("{}:", char::from(bytes[0])))
+    } else {
+        None
+    }
 }
 
 /// Component-wise prefix check; never a string-prefix match.
@@ -282,25 +338,77 @@ fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Remove a Win32 verbatim prefix: `\\?\C:\...` becomes `C:\...` and
-/// `\\?\UNC\server\share\...` becomes `\\server\share\...`.
+/// Rewrite local aliases of a path to their plain DOS spelling.
 ///
-/// Both forms name the same files as the plain forms, so the protection check
-/// must not treat them as different paths. Other `\\?\` namespaces (such as
-/// `\\?\globalroot`) are left untouched: un-prefixing them would yield a
-/// relative path, and device namespaces are rejected separately.
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
+/// - `\\?\C:\...` → `C:\...` and `\\?\UNC\server\share\...` →
+///   `\\server\share\...`, in any letter case (the old check only matched
+///   the exact `\\?\UNC\` spelling).
+/// - `\??\C:\...` → `C:\...` and `\??\UNC\server\share\...` →
+///   `\\server\share\...`: the NT device namespace spells the same paths.
+/// - `\\server\C$\...` → `C:\...`: an administrative share names the root
+///   of that volume on the target machine, and for the loopback/local
+///   spellings (`localhost`, `127.0.0.1`, `[::1]`, this machine's name)
+///   that is *this* machine's volume. The fold is applied for any server
+///   name so a protected path can never be reached through a
+///   differently-spelled share: a remote admin share is over-protected
+///   rather than the local one under-protected.
+///
+/// Other `\\?\` namespaces (`\\?\globalroot`, `\\?\Volume{...}`) and the
+/// device paths (`\Device\HarddiskVolume1`, `\??\Volume{...}`) are left
+/// untouched here: they cannot be folded lexically and are rejected
+/// separately in `is_protected_lexically`.
+fn localize_alias(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
         // Only drive-letter verbatim paths (`\\?\C:\...`) are un-prefixed.
         if rest.as_bytes().get(1) == Some(&b':') {
-            return PathBuf::from(rest);
+            rest.to_owned()
+        } else {
+            text.clone()
         }
+    } else if let Some(rest) = text.strip_prefix(r"\??\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            rest.to_owned()
+        } else if let Some(unc) = rest.strip_prefix(r"unc\") {
+            format!(r"\\{unc}")
+        } else {
+            text.clone()
+        }
+    } else {
+        text.clone()
+    };
+
+    if let Some(rewritten) = admin_share_to_drive(&stripped) {
+        return PathBuf::from(rewritten);
     }
-    path.to_path_buf()
+    if stripped == text {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+/// `\\server\c$\rest` → `c:\rest` for an administrative share.
+///
+/// Returns `None` for every other path (including ordinary UNC shares such
+/// as `\\nas\share\...`).
+fn admin_share_to_drive(text: &str) -> Option<String> {
+    let rest = text.strip_prefix(r"\\")?;
+    let (server, tail) = rest.split_once('\\')?;
+    if server.is_empty() {
+        return None;
+    }
+    let (share, remainder) = match tail.split_once('\\') {
+        Some((share, remainder)) => (share, Some(remainder)),
+        None => (tail, None),
+    };
+    admin_share_volume(share).map(|drive| match remainder {
+        Some(rest) => format!("{drive}\\{rest}"),
+        None => format!("{drive}\\"),
+    })
 }
 
 #[cfg(test)]
@@ -415,6 +523,88 @@ mod tests {
             normalize(Path::new(r"\\?\globalroot\Device\HarddiskVolume1")),
             r"\\?\globalroot\device\harddiskvolume1"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn administrative_shares_normalize_to_drive_roots() {
+        // An admin share names the root of the volume, in any loopback or
+        // remote spelling, so it must compare exactly like the drive letter.
+        assert_eq!(
+            normalize(Path::new(r"\\localhost\C$\Windows")),
+            r"c:\windows"
+        );
+        assert_eq!(normalize(Path::new(r"\\127.0.0.1\D$\Dir")), r"d:\dir");
+        assert_eq!(
+            normalize(Path::new(r"\\?\UNC\localhost\C$\Windows")),
+            r"c:\windows"
+        );
+        assert_eq!(
+            normalize(Path::new(r"\\?\unc\localhost\C$\Windows")),
+            r"c:\windows"
+        );
+        assert_eq!(
+            normalize(Path::new(r"\??\C:\Windows\System32")),
+            r"c:\windows\system32"
+        );
+        // Ordinary shares are not drive roots and keep their UNC form.
+        assert_eq!(normalize(Path::new(r"\\nas\share\dir")), r"\\nas\share\dir");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn admin_share_aliases_of_system_paths_are_protected() {
+        let protected = ProtectedPaths::for_config(&Config::default());
+        let system =
+            aegis_common::win32::windows_directory().expect("the Windows directory must resolve");
+        let text = system.to_string_lossy();
+        let (drive, tail) = text.split_once('\\').expect("a drive-letter Windows path");
+        let share = format!("{}$", drive.trim_end_matches(':').to_ascii_lowercase());
+        let file = format!(r"{tail}\System32\kernel32.dll");
+
+        // Loopback, IPv6-loopback and foreign server spellings all fold to
+        // the drive letter: a protected path must never be reachable under
+        // a differently-spelled root (over-protection, not under-protection).
+        for server in ["localhost", "127.0.0.1", "[::1]", "some-other-host"] {
+            let alias = format!(r"\\{server}\{share}\{file}");
+            assert!(
+                protected.is_protected(Path::new(&alias)),
+                "{alias} must be protected"
+            );
+        }
+
+        let verbatim = format!(r"\\?\UNC\localhost\{share}\{file}");
+        assert!(
+            protected.is_protected(Path::new(&verbatim)),
+            "{verbatim} must be protected"
+        );
+        let verbatim_lower = format!(r"\\?\unc\localhost\{share}\{file}");
+        assert!(
+            protected.is_protected(Path::new(&verbatim_lower)),
+            "{verbatim_lower} must be protected"
+        );
+        let rooted = format!(r"\??\{drive}\{file}");
+        assert!(
+            protected.is_protected(Path::new(&rooted)),
+            "{rooted} must be protected"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_and_device_namespace_paths_are_protected() {
+        let protected = ProtectedPaths::for_config(&Config::default());
+        for alias in [
+            r"\\?\Volume{0ec93520-8e0a-4d1e-9a8b-1234567890ab}\EFI\Boot\bootx64.efi",
+            r"\??\Volume{0ec93520-8e0a-4d1e-9a8b-1234567890ab}\EFI\Boot\bootx64.efi",
+            r"\Device\HarddiskVolume1\Windows\System32\kernel32.dll",
+            r"\\.\C$\Windows\System32\kernel32.dll",
+        ] {
+            assert!(
+                protected.is_protected(Path::new(alias)),
+                "{alias} must be protected"
+            );
+        }
     }
 
     #[cfg(windows)]
