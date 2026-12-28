@@ -3439,8 +3439,12 @@ mod tests {
         aegis_common::win32::verify_private_path(&child)
             .expect_err("the planted child starts insecure");
 
-        ensure_private_directory(&root, temp.path())
-            .expect("provisioning repairs the planted child");
+        // Framed as the data-directory root (one argument change with the
+        // original `temp.path()` root): provisioning a child under an
+        // unprovisioned parent is now refused by the window-safety
+        // precondition, and that refusal is covered by
+        // `provisioning_fails_closed_when_the_parent_is_not_private`.
+        ensure_private_directory(&root, &root).expect("provisioning repairs the planted child");
 
         aegis_common::win32::verify_private_path(&child)
             .expect("the child inherits the private parent DACL");
@@ -3663,8 +3667,52 @@ mod tests {
         plant_icacls(&root, &["/grant", "*S-1-1-0:(F)"]).expect("grant explicit");
         aegis_common::win32::verify_private_path(&root).expect_err("starts insecure");
 
-        ensure_private_directory(&root, temp.path()).expect("provisioning must end private");
+        // Framed as the data-directory root (one argument change with the
+        // original `temp.path()` root): the permissive parent premise now
+        // belongs to
+        // `provisioning_fails_closed_when_the_parent_is_not_private`, while
+        // clearing both the inherited and the explicit permissive ACEs stays
+        // asserted here.
+        ensure_private_directory(&root, &root).expect("provisioning must end private");
 
         aegis_common::win32::verify_private_path(&root).expect("private after provisioning");
+    }
+
+    /// The window-safety precondition of `apply_private_dacl` is enforced,
+    /// not just documented: a child may only be provisioned below an
+    /// already-private parent, so the ACEs it inherits between `icacls`
+    /// steps can never be wider than the final state. A permissive parent
+    /// makes provisioning fail closed — the sequence never runs and the
+    /// child is never private. No elevation is needed: the refusal happens
+    /// before any `icacls` invocation.
+    #[cfg(windows)]
+    #[test]
+    fn provisioning_fails_closed_when_the_parent_is_not_private() {
+        assert!(
+            !insecure_private_directory_allowed(),
+            "this test must run without the insecure-directory bypass"
+        );
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).expect("data directory");
+        // The parent is writable by everyone: exactly the state the
+        // precondition refuses to provision any child under.
+        plant_icacls(&data, &["/grant", "*S-1-1-0:(OI)(CI)F"])
+            .expect("grant Everyone on the parent");
+
+        let child = data.join("audit");
+        let error = ensure_private_directory(&child, &data)
+            .expect_err("a child of a permissive parent must be refused");
+        assert!(
+            error.contains("is not private")
+                && error.contains("the parent must be provisioned first"),
+            "unexpected error: {error}"
+        );
+
+        // Fail closed: the `icacls` sequence never ran, so the child was
+        // never made private and can never be trusted — it still carries
+        // the parent's permissive inherited ACE and its creating owner.
+        aegis_common::win32::verify_private_path(&child)
+            .expect_err("the refused child must not be private");
     }
 }

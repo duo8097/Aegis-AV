@@ -973,16 +973,15 @@ mod platform {
     /// behind, so an intermediate state can be more permissive than the
     /// final one. Two invariants keep that from becoming an exposure:
     ///
-    /// * In production the sequence runs against a path whose parent is
-    ///   already provisioned (the data-directory root is provisioned before
-    ///   any child), so the inherited ACEs that linger mid-sequence are
-    ///   exactly SYSTEM and Administrators — never wider than the final
-    ///   state. Tests provision under the user-writable temp directory and
-    ///   therefore see a wider inherited window, but that window existed in
-    ///   the old step order too (between reset and inheritance removal);
-    ///   the reorder changes only how long it lasts, never which principals
-    ///   hold it, and no step ever grants to a principal the final state
-    ///   would not.
+    /// * The sequence only runs below an already-private parent — enforced,
+    ///   not assumed: when an allowed root is given and the path is not
+    ///   that root, the parent must pass [`verify_private_path`] before any
+    ///   `icacls` step or the call refuses, so the inherited ACEs that
+    ///   linger mid-sequence are exactly SYSTEM and Administrators, never
+    ///   wider than the final state. The root itself (`allowed_root ==
+    ///   path`, or no allowed root) bootstraps before any child; its
+    ///   mid-sequence window inherits from the directory above it while the
+    ///   directory is still empty and untrusted (second bullet).
     /// * Nothing is written into, read from, or trusted of the directory
     ///   until this function and `verify_private_path` have both returned
     ///   `Ok`: callers provision the root before any child, and every known
@@ -992,10 +991,37 @@ mod platform {
     ///
     /// # Errors
     /// Returns `InvalidInput` for an unsafe target, the spawn error, or
-    /// `PermissionDenied` when `icacls` fails (usually because the process is
-    /// not elevated) or the path was redirected mid-sequence.
+    /// `PermissionDenied` when the parent is not private yet (the path was
+    /// not provisioned at all), when `icacls` fails (usually because the
+    /// process is not elevated), or when the path was redirected
+    /// mid-sequence.
     pub fn apply_private_dacl(path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
         validate_acl_target(path, allowed_root)?;
+        // Window-safety precondition: below an allowed root every path must
+        // have an already-private parent, otherwise the ACEs it inherits
+        // between steps could be wider than the final state. The root
+        // itself bootstraps (it is provisioned before any child).
+        if let Some(root) = allowed_root {
+            let target = simplify_verbatim(path);
+            if target != simplify_verbatim(root) {
+                let parent = target.parent().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("ACL target {} has no parent to verify", target.display()),
+                    )
+                })?;
+                verify_private_path(parent).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to restrict {}: its parent {} is not private ({error}); the parent must be provisioned first",
+                            target.display(),
+                            parent.display()
+                        ),
+                    )
+                })?;
+            }
+        }
         let steps: &[&[&str]] = &[
             &["/reset", "/Q"],
             &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
