@@ -48,7 +48,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aegis_common::{Detection, DetectionSource, Sha256Digest};
 use aes_gcm::aead::{Aead, Payload};
@@ -311,6 +311,15 @@ impl QuarantineStore {
     /// missing is deliberately left alone: dropping the metadata would erase
     /// the record of a real detection, so the item stays listed and fails
     /// honestly the moment it is used.
+    ///
+    /// Deletion is gated on [`ORPHAN_GRACE_PERIOD`]: a file that has been
+    /// written too recently may belong to a capture that is running *right
+    /// now* in another process — its `<id>.tmp` during the write, its
+    /// `<id>.bin` in the publish window between the durable rename and the
+    /// index insert — and must not be read as crash leftovers. Such a file
+    /// survives this open and is removed by the first open after the grace
+    /// period. A file whose age cannot be determined is kept as well: an
+    /// inert leftover is harmless, a deleted live object is not.
     fn reconcile_orphan_objects(&self) -> Result<(), QuarantineError> {
         let entries = match fs::read_dir(self.objects_dir()) {
             Ok(entries) => entries,
@@ -341,7 +350,13 @@ impl QuarantineStore {
             } else {
                 false
             };
-            if orphan {
+            let mature = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|mtime| mtime.elapsed().ok())
+                .is_some_and(|age| age >= ORPHAN_GRACE_PERIOD);
+            if orphan && mature {
                 // Best effort: an undeletable orphan is inert ciphertext and
                 // is reported by the next capture's directory checks.
                 let _ = fs::remove_file(entry.path());
@@ -1071,6 +1086,11 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Orphans whose last write is older than this are deleted at open;
+/// fresher ones are left alone because a live capture in another process
+/// may still own them (see `reconcile_orphan_objects`).
+const ORPHAN_GRACE_PERIOD: Duration = Duration::from_secs(15 * 60);
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1709,6 +1729,18 @@ mod tests {
         );
     }
 
+    /// Simulate a file whose last write is `when` — the state a crashed
+    /// capture's leftovers are in by the time anything opens the store
+    /// again.
+    fn backdate(path: &Path, when: SystemTime) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for backdating");
+        file.set_times(std::fs::FileTimes::new().set_modified(when))
+            .expect("set the write time");
+    }
+
     /// A crash between the durable publish and the index write leaves an
     /// object no row references: it can never be listed, restored or purged,
     /// so it is removed at open instead of accumulating forever.
@@ -1729,6 +1761,12 @@ mod tests {
         let unrelated = objects.join("notes.txt");
         fs::write(&unrelated, b"not ours").expect("unrelated file");
 
+        // Crash leftovers are, by definition, not being written anymore:
+        // age them past the grace period that protects live captures.
+        let crashed_long_ago = SystemTime::now() - ORPHAN_GRACE_PERIOD - Duration::from_secs(60);
+        backdate(&orphan_tmp, crashed_long_ago);
+        backdate(&orphan_bin, crashed_long_ago);
+
         QuarantineStore::open(&root, &state_db, key).expect("reopen");
 
         assert!(
@@ -1740,6 +1778,59 @@ mod tests {
             "an object without a row must be removed"
         );
         assert!(unrelated.exists(), "files that are not ours are kept");
+    }
+
+    /// The publish window is real: `capture` renames the object into place
+    /// durably *before* it inserts the index row, so an `open` running in
+    /// that window sees an `<id>.bin` with no row — and an open during
+    /// another capture sees its live `<id>.tmp`. Neither is a crashed
+    /// capture's leftover, and deleting them would destroy the only copy of
+    /// the evidence once the capture removes the original. Freshness, not
+    /// the missing row alone, decides; once the grace period passes with no
+    /// write, the files are removed like any other orphan.
+    #[test]
+    fn open_keeps_fresh_objects_of_a_concurrent_capture() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("quarantine");
+        let state_db = temp.path().join("state.db");
+        let key = [0xcc; 32];
+        QuarantineStore::open(&root, &state_db, key).expect("open");
+        let objects = root.join(OBJECTS_DIRECTORY);
+
+        // Published (renamed into place) but not yet indexed.
+        let publishing = objects.join(format!("{}.bin", "d".repeat(32)));
+        fs::write(&publishing, b"renamed, row not inserted yet").expect("publishing object");
+        // Still being written by a capture in flight.
+        let capturing = objects.join("fedcba9876543210.tmp");
+        fs::write(&capturing, b"an active capture owns this").expect("live temp");
+
+        QuarantineStore::open(&root, &state_db, key).expect("open during the window");
+
+        assert!(
+            publishing.exists(),
+            "an object inside the publish window must survive a concurrent open"
+        );
+        assert!(
+            capturing.exists(),
+            "an in-flight capture's temp must survive a concurrent open"
+        );
+
+        // With no write for longer than a capture could plausibly need they
+        // are crash leftovers like any other, and the next open clears them.
+        let stale = SystemTime::now() - ORPHAN_GRACE_PERIOD - Duration::from_secs(60);
+        backdate(&publishing, stale);
+        backdate(&capturing, stale);
+
+        QuarantineStore::open(&root, &state_db, key).expect("open after the grace period");
+
+        assert!(
+            !publishing.exists(),
+            "a stale object without a row must be removed"
+        );
+        assert!(
+            !capturing.exists(),
+            "a stale temp without a capture must be removed"
+        );
     }
 
     /// The inverse case is deliberate: a row whose object is missing stays
