@@ -48,7 +48,8 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::Cryptography::{
@@ -858,8 +859,12 @@ mod platform {
         /// object.
         ///
         /// # Errors
-        /// Returns `PermissionDenied` when the path now leads elsewhere (or
-        /// nowhere), or the OS error if it cannot be inspected.
+        /// Returns `NotFound` when the path no longer names anything (the
+        /// pinned object vanished), `PermissionDenied` when the path exists
+        /// but cannot be re-opened right now — an empty or foreign DACL, for
+        /// example — or when it now names a different object. The failure
+        /// text always carries the real OS error so the cases stay
+        /// distinguishable.
         pub fn verify(&self, path: &Path) -> io::Result<()> {
             let name = wide(path)?;
             // SAFETY: as in `open`.
@@ -875,10 +880,32 @@ mod platform {
                 )
             };
             if handle == INVALID_HANDLE_VALUE {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} disappeared while it was being modified", path.display()),
-                ));
+                let os_error = io::Error::last_os_error();
+                return Err(match os_error.raw_os_error() {
+                    // The path names nothing: the pinned object was removed.
+                    Some(code)
+                        if code == ERROR_FILE_NOT_FOUND as i32
+                            || code == ERROR_PATH_NOT_FOUND as i32 =>
+                    {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "{} disappeared while it was being modified ({os_error})",
+                                path.display()
+                            ),
+                        )
+                    }
+                    // The path still exists but the caller may not open it
+                    // right now (for example a DACL that grants the caller
+                    // nothing): say that instead of claiming a disappearance.
+                    _ => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} still exists but could not be re-opened to re-check the pin ({os_error})",
+                            path.display()
+                        ),
+                    ),
+                });
             }
             // SAFETY: `handle` is a valid owned handle, transferred to `File`.
             let file = unsafe { File::from_raw_handle(handle) };
@@ -927,13 +954,41 @@ mod platform {
     /// Runs the OS-resolved `<System32>\icacls.exe` (from
     /// `GetSystemDirectoryW`, never from the environment) directly with a
     /// cleared environment and the system directory as working directory, in
-    /// this fixed order: reset (wipes explicit ACEs), remove inheritance,
-    /// grant only SYSTEM and Administrators, set the owner. The target is
+    /// this fixed order: reset (wipes explicit ACEs), grant only SYSTEM and
+    /// Administrators, set the owner, remove inheritance last. Inheritance
+    /// removal must come last: every step re-opens the path by name to
+    /// re-check the pin, and between removing inheritance and granting the
+    /// DACL is momentarily empty — an empty DACL denies even a zero-access
+    /// open, so the sequence could never complete its own re-check. The
+    /// final DACL is identical whichever order is used. The target is
     /// validated against [`validate_acl_target`] first, the object is pinned
     /// by a handle that stays open across every spawn, a reparse point is
     /// rejected immediately before each invocation, and the pinned identity
     /// is re-checked after it — a path swapped mid-sequence fails the call
     /// instead of silently mutating the junction's target.
+    ///
+    /// # Window safety
+    ///
+    /// Between steps the path carries whatever ACEs the current step leaves
+    /// behind, so an intermediate state can be more permissive than the
+    /// final one. Two invariants keep that from becoming an exposure:
+    ///
+    /// * In production the sequence runs against a path whose parent is
+    ///   already provisioned (the data-directory root is provisioned before
+    ///   any child), so the inherited ACEs that linger mid-sequence are
+    ///   exactly SYSTEM and Administrators — never wider than the final
+    ///   state. Tests provision under the user-writable temp directory and
+    ///   therefore see a wider inherited window, but that window existed in
+    ///   the old step order too (between reset and inheritance removal);
+    ///   the reorder changes only how long it lasts, never which principals
+    ///   hold it, and no step ever grants to a principal the final state
+    ///   would not.
+    /// * Nothing is written into, read from, or trusted of the directory
+    ///   until this function and `verify_private_path` have both returned
+    ///   `Ok`: callers provision the root before any child, and every known
+    ///   child is re-provisioned (its `/reset` strips planted ACEs) or
+    ///   verified before use, so content planted during any window is never
+    ///   trusted.
     ///
     /// # Errors
     /// Returns `InvalidInput` for an unsafe target, the spawn error, or
@@ -943,9 +998,9 @@ mod platform {
         validate_acl_target(path, allowed_root)?;
         let steps: &[&[&str]] = &[
             &["/reset", "/Q"],
-            &["/inheritance:r"],
             &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
             &["/setowner", "*S-1-5-32-544"],
+            &["/inheritance:r"],
         ];
         for args in steps {
             // Pin before the reparse check: if the path is swapped after the
@@ -1438,7 +1493,7 @@ mod platform {
     }
 
     /// Human-readable form of a SID (`S-1-5-32-544`), if the OS can produce it.
-    fn sid_to_string(sid: PSID) -> Option<String> {
+    pub(super) fn sid_to_string(sid: PSID) -> Option<String> {
         use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 
         let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
@@ -1790,9 +1845,10 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    use super::platform::verify_dacl;
+    use super::platform::{sid_to_string, verify_dacl};
     use super::{
-        apply_private_dacl, pin_path, reset_path_acl, verify_private_directory, verify_private_path,
+        apply_private_dacl, icacls_path, pin_path, reject_redirected_path, reset_path_acl,
+        verify_private_directory, verify_private_path,
     };
 
     #[test]
@@ -2101,6 +2157,230 @@ mod tests {
             error.to_string().contains(&administrator),
             "the error must name the offending SID, got: {error}"
         );
+    }
+
+    /// Assert the exact final state of a provisioned path: the owner is the
+    /// Administrators group (`S-1-5-32-544`) and the DACL holds exactly one
+    /// allow ACE for SYSTEM (`S-1-5-18`) and one for Administrators, both
+    /// explicit — no inherited entries, no other principals.
+    fn assert_final_private_state(path: &Path) {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            GetAce, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID,
+        };
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        let name: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+        // SAFETY: `name` is NUL-terminated; out-parameters are valid. On
+        // success `descriptor` owns the returned security descriptor.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner,
+                std::ptr::null_mut(),
+                &raw mut dacl,
+                std::ptr::null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        assert_eq!(status, 0, "GetNamedSecurityInfoW failed with {status}");
+
+        // Collect everything before freeing the descriptor so the asserts
+        // run after the allocation is released.
+        let owner = sid_to_string(owner);
+        let mut entries: Vec<(u8, u8, Option<String>)> = Vec::new();
+        if !dacl.is_null() {
+            let ace_count = unsafe { (*dacl).AceCount };
+            for index in 0..u32::from(ace_count) {
+                let mut ace: *mut c_void = std::ptr::null_mut();
+                // SAFETY: valid DACL and in-range index; `ace` is an out-param.
+                let ok = unsafe { GetAce(dacl, index, &raw mut ace) };
+                assert_ne!(ok, 0, "GetAce({index}) failed");
+                // SAFETY: every ACE starts with an ACE_HEADER.
+                let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+                // The SID sits directly behind the 4-byte header and the
+                // 4-byte mask for the allow type (the only type we accept
+                // here); read it only for that type.
+                let sid = if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
+                    sid_to_string(unsafe { ace.cast::<u8>().add(8).cast::<c_void>() })
+                } else {
+                    None
+                };
+                entries.push((header.AceType, header.AceFlags, sid));
+            }
+        }
+        // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is
+        // freed exactly once, after all pointers into it are no longer used.
+        unsafe {
+            LocalFree(descriptor.cast());
+        }
+
+        assert_eq!(
+            owner.as_deref(),
+            Some("S-1-5-32-544"),
+            "the owner must be the Administrators group, got {owner:?}"
+        );
+        assert!(!entries.is_empty(), "the DACL must not be empty");
+        assert_eq!(
+            entries.len(),
+            2,
+            "exactly two ACEs expected, got {entries:?}"
+        );
+        let mut system = 0u32;
+        let mut administrators = 0u32;
+        for (ace_type, ace_flags, sid) in entries {
+            assert_eq!(
+                u32::from(ace_type),
+                ACCESS_ALLOWED_ACE_TYPE,
+                "only allow ACEs are expected in the final DACL"
+            );
+            // INHERITED_ACE = 0x10: the entry must be explicit.
+            assert_eq!(
+                ace_flags & 0x10,
+                0,
+                "the ACE must be explicit, not inherited (AceFlags {ace_flags:#04x})"
+            );
+            match sid.as_deref() {
+                Some("S-1-5-18") => system += 1,
+                Some("S-1-5-32-544") => administrators += 1,
+                other => panic!("unexpected principal {other:?} in the final DACL"),
+            }
+        }
+        assert_eq!(
+            (system, administrators),
+            (1, 1),
+            "exactly one SYSTEM and one Administrators ACE"
+        );
+    }
+
+    #[test]
+    fn verify_reports_a_vanished_path_and_a_denied_reopen_distinctly() {
+        // Case 1: the pinned object is deleted -> `NotFound`, the
+        // "disappeared" wording, and the real OS error in the text.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"probe").expect("write the probe file");
+        let pinned = pin_path(&victim).expect("pin the probe file");
+        std::fs::remove_file(&victim).expect("remove the probe file");
+        let error = pinned
+            .verify(&victim)
+            .expect_err("a vanished path must fail the re-check");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        let text = error.to_string();
+        assert!(
+            text.contains("disappeared while it was being modified"),
+            "{text}"
+        );
+        assert!(
+            text.contains("os error 2"),
+            "the real OS error must be reported: {text}"
+        );
+
+        // Case 2: the path still exists but its DACL grants the caller
+        // nothing -> `PermissionDenied` naming the access failure, not a
+        // disappearance. The pin is taken while the directory is still
+        // openable, then inheritance is removed so the re-open is denied.
+        let denied = tempfile::tempdir().expect("second temp dir");
+        let pinned = pin_path(denied.path()).expect("pin the directory");
+        let status = Command::new(icacls_path().expect("icacls path"))
+            .arg(denied.path())
+            .args(["/inheritance:r", "/Q"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("icacls must be available");
+        assert!(
+            status.success(),
+            "removing inheritance must work on an owned directory"
+        );
+        let error = pinned
+            .verify(denied.path())
+            .expect_err("a denied re-open must fail the re-check");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("could not be re-opened"), "{text}");
+        assert!(text.contains("Access is denied"), "{text}");
+        assert!(
+            !text.contains("disappeared"),
+            "a denied re-open is not a disappearance: {text}"
+        );
+
+        // Grant Everyone so the (still empty) directory can be cleaned up:
+        // with an empty DACL not even the owner can delete it, and icacls
+        // can open it precisely to grant (owner-implied WRITE_DAC).
+        let status = Command::new(icacls_path().expect("icacls path"))
+            .arg(denied.path())
+            .args(["/grant:r", "*S-1-1-0:(OI)(CI)F", "/Q"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("icacls must be available");
+        assert!(status.success(), "the DACL must be restorable for cleanup");
+    }
+
+    #[test]
+    #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
+    fn final_dacl_is_exactly_system_and_administrators_and_every_step_stays_reopenable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path();
+
+        // Every step of apply_private_dacl's sequence, re-checking the pin
+        // by name after each one: each intermediate state must leave the
+        // directory re-openable for the pin check — the invariant that broke
+        // when inheritance removal ran before the grant and left an empty
+        // DACL behind.
+        let steps: &[&[&str]] = &[
+            &["/reset", "/Q"],
+            &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+            &["/setowner", "*S-1-5-32-544"],
+            &["/inheritance:r"],
+        ];
+        for (index, args) in steps.iter().enumerate() {
+            let pinned = pin_path(path).expect("pin before the step");
+            reject_redirected_path(path).expect("no reparse point before the step");
+            let status = Command::new(icacls_path().expect("icacls path"))
+                .arg(path)
+                .args(*args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("icacls must be available");
+            assert!(
+                status.success(),
+                "step {index} ({args:?}) must succeed when elevated"
+            );
+            pinned.verify(path).unwrap_or_else(|error| {
+                panic!(
+                    "step {index} ({args:?}) must leave the directory re-openable for the pin check: {error}"
+                )
+            });
+        }
+        assert_final_private_state(path);
+        verify_private_path(path).expect("the production check accepts the final state");
+
+        // The real entry point must produce the same exact final state.
+        let real = tempfile::tempdir().expect("second temp dir");
+        apply_private_dacl(real.path(), None).expect("apply the private DACL");
+        assert_final_private_state(real.path());
+        verify_private_path(real.path()).expect("the production check accepts the final state");
     }
 
     /// SID of the built-in Administrator account (`...-500`).

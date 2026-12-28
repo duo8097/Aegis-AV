@@ -1650,8 +1650,9 @@ fn prepare_quarantine_directory(config: &Config) -> Result<(), String> {
 /// `path` must be inside `data_dir`; `/reset` and every other ACL mutation are
 /// refused elsewhere. The directory is created if needed, a redirected
 /// (junction/reparse) path is rejected, its owner and DACL are restricted to
-/// SYSTEM/Administrators with `icacls` (reset, inheritance removed, then
-/// granted), and the result is verified with `win32::verify_private_path`.
+/// SYSTEM/Administrators with `icacls` (reset, grant, set owner, remove
+/// inheritance last so the path stays re-openable for the pin re-check), and
+/// the result is verified with `win32::verify_private_path`.
 /// Existing children are then inspected too: a standard user can pre-create
 /// `Aegis\{keys,state,audit,quarantine}` and plant files with explicit ACEs
 /// before the first elevated run. Restricting the DACL requires administrator
