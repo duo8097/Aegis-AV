@@ -68,8 +68,8 @@ mod platform {
         GetLogicalDrives, GetShortPathNameW, MoveFileExW, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
-        OPEN_EXISTING,
+        FILE_ID_INFO, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
@@ -825,6 +825,44 @@ mod platform {
         /// # Errors
         /// Returns the OS error when the path cannot be opened.
         pub fn open(path: &Path) -> io::Result<Self> {
+            Self::open_with_share(
+                path,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            )
+        }
+
+        /// Pin `path` for a mutation that a child process applies by name,
+        /// and make the pin *prevent* the swap that would redirect it.
+        ///
+        /// Two knobs do that, and both are needed:
+        ///
+        /// * No `FILE_SHARE_DELETE`. Windows refuses a later delete-desired
+        ///   open while such a handle is held, and a rename or replace of
+        ///   the path is exactly that — so the name still leads to the
+        ///   pinned object when the `icacls` child resolves it.
+        /// * `FILE_READ_DATA` granted (directory listing on a directory).
+        ///   The delete-share accounting only counts handles that hold
+        ///   data access: a zero-access or control-only handle
+        ///   (`READ_CONTROL`, `FILE_READ_ATTRIBUTES`) does not stop a later
+        ///   delete-desired open at all, so without this bit the first knob
+        ///   would silently do nothing.
+        ///
+        /// The failure direction is closed too: a handle that already holds
+        /// delete access makes *this* open fail with a sharing violation, so
+        /// the pin is never taken next to a pre-positioned mover.
+        ///
+        /// # Errors
+        /// Returns the OS error when the path cannot be opened, including a
+        /// sharing violation when a conflicting handle is already open.
+        pub fn open_for_mutation(path: &Path) -> io::Result<Self> {
+            Self::open_with_share(path, FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        }
+
+        /// Shared pin constructor: `desired` decides which later opens are
+        /// refused (via the delete-share accounting) and `share` decides
+        /// which of *our* later opens are possible.
+        fn open_with_share(path: &Path, desired: u32, share: u32) -> io::Result<Self> {
             let name = wide(path)?;
             // SAFETY: `name` is NUL-terminated and lives for the call; no
             // access rights are needed to read identity, backup semantics
@@ -833,8 +871,8 @@ mod platform {
             let handle = unsafe {
                 CreateFileW(
                     name.as_ptr(),
-                    0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    desired,
+                    share,
                     std::ptr::null(),
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -961,11 +999,22 @@ mod platform {
     /// DACL is momentarily empty — an empty DACL denies even a zero-access
     /// open, so the sequence could never complete its own re-check. The
     /// final DACL is identical whichever order is used. The target is
-    /// validated against [`validate_acl_target`] first, the object is pinned
-    /// by a handle that stays open across every spawn, a reparse point is
-    /// rejected immediately before each invocation, and the pinned identity
-    /// is re-checked after it — a path swapped mid-sequence fails the call
-    /// instead of silently mutating the junction's target.
+    /// validated against [`validate_acl_target`] first, and every step pins
+    /// the object with [`PinnedPath::open_for_mutation`]: because that pin
+    /// is opened without `FILE_SHARE_DELETE` (and with `FILE_READ_DATA`
+    /// granted, which is what makes Windows' delete-share accounting count
+    /// it), Windows refuses the delete access a rename needs while the
+    /// step runs, so the path cannot be moved aside and replaced by a
+    /// junction underneath the spawn — the swap is prevented, not merely
+    /// detected afterwards. A path that is
+    /// already a reparse point when the pin is taken is rejected
+    /// immediately before each invocation, and the pinned identity is
+    /// re-checked after it as a backstop. One residual is accepted here
+    /// rather than hidden: a reparse point written *in place* onto the
+    /// pinned directory inside the spawn window needs write access to that
+    /// very directory and is only caught after the fact by the caller's
+    /// final [`reject_redirected_path`]; closing it completely would need
+    /// the handle-based ACL application ADR-021 avoids.
     ///
     /// # Window safety
     ///
@@ -994,7 +1043,9 @@ mod platform {
     /// `PermissionDenied` when the parent is not private yet (the path was
     /// not provisioned at all), when `icacls` fails (usually because the
     /// process is not elevated), or when the path was redirected
-    /// mid-sequence.
+    /// mid-sequence; `NotFound` when the pinned object disappears between
+    /// steps; and the raw OS error when a pin cannot be taken (a
+    /// conflicting handle, for example).
     pub fn apply_private_dacl(path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
         validate_acl_target(path, allowed_root)?;
         // Window-safety precondition: below an allowed root every path must
@@ -1029,9 +1080,11 @@ mod platform {
             &["/inheritance:r"],
         ];
         for args in steps {
-            // Pin before the reparse check: if the path is swapped after the
-            // pin, either the check or the post-spawn verify sees it.
-            let pinned = PinnedPath::open(path)?;
+            // Pin before the reparse check: the pin blocks a rename of the
+            // path for the whole spawn (no `FILE_SHARE_DELETE`), and if the
+            // path was already swapped before the pin, either the check or
+            // the post-spawn verify sees it.
+            let pinned = PinnedPath::open_for_mutation(path)?;
             // Never run icacls on a path that is (or became) a reparse point.
             reject_redirected_path(path)?;
             run_icacls(path, args)?;
@@ -1043,16 +1096,19 @@ mod platform {
     /// Reset a path's ACL so it inherits from its parent.
     ///
     /// Validates the target like [`apply_private_dacl`], pins the object
-    /// across the `icacls` spawn and rejects a reparse point immediately
+    /// across the `icacls` spawn with [`PinnedPath::open_for_mutation`] —
+    /// the pin without `FILE_SHARE_DELETE` blocks a rename of the path for
+    /// the duration of the spawn — and rejects a reparse point immediately
     /// before it.
     ///
     /// # Errors
     /// Returns `InvalidInput` for an unsafe target, the spawn error, or
     /// `PermissionDenied` if `icacls` fails or the path was redirected
-    /// mid-sequence.
+    /// mid-sequence; `NotFound` when the pinned object disappears; and the
+    /// raw OS error when the pin cannot be taken.
     pub fn reset_path_acl(path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
         validate_acl_target(path, allowed_root)?;
-        let pinned = PinnedPath::open(path)?;
+        let pinned = PinnedPath::open_for_mutation(path)?;
         reject_redirected_path(path)?;
         run_icacls(path, &["/reset", "/Q"])?;
         pinned.verify(path)
@@ -1874,7 +1930,7 @@ mod tests {
     use super::platform::{sid_to_string, verify_dacl};
     use super::{
         apply_private_dacl, icacls_path, pin_path, reject_redirected_path, reset_path_acl,
-        verify_private_directory, verify_private_path,
+        verify_private_directory, verify_private_path, PinnedPath,
     };
 
     #[test]
@@ -2134,6 +2190,54 @@ mod tests {
         // A vanished path cannot be pinned either.
         std::fs::remove_dir(&dir).expect("remove the junction");
         pin_path(&dir).expect_err("a missing path cannot be pinned");
+    }
+
+    /// The pin that guards an `icacls` step must make the swap *fail*
+    /// rather than be detected afterwards: while it is held the path
+    /// cannot be renamed aside — Windows needs delete access for that and
+    /// the mutation pin omits `FILE_SHARE_DELETE` — yet the child process
+    /// can still open the directory for the ACL write. Releasing the pin
+    /// makes the rename work again, proving the pin is what refused it.
+    #[test]
+    fn the_mutation_pin_blocks_a_swap_but_still_lets_the_child_open() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("dir");
+        std::fs::create_dir_all(&dir).expect("dir");
+
+        let pinned = PinnedPath::open_for_mutation(&dir).expect("pin for mutation");
+
+        // The exact primitive of the attack: move the real directory
+        // aside so a junction can take its place.
+        let error = std::fs::rename(&dir, temp.path().join("dir.old"))
+            .expect_err("the path must not be movable while the pin is held");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(32),
+            "a sharing violation must block the rename: {error}"
+        );
+
+        // What the icacls child does while the pin is held: open the
+        // directory (READ_CONTROL | WRITE_DAC for the edit) and apply a
+        // step. The pin's own desired access is zero and its share allows
+        // reads and writes, so the child's open is unaffected.
+        let status = Command::new(icacls_path().expect("icacls path"))
+            .arg(&dir)
+            .args(["/grant:r", "*S-1-5-18:(OI)(CI)F", "/Q"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("icacls must be available");
+        assert!(
+            status.success(),
+            "the child must open the path while the pin blocks renames"
+        );
+        pinned.verify(&dir).expect("the pinned object verified");
+
+        // With the pin gone the same rename succeeds: the pin, not the
+        // directory itself, is what refused it.
+        drop(pinned);
+        std::fs::rename(&dir, temp.path().join("dir.old"))
+            .expect("the rename must work once the pin is released");
     }
 
     #[test]
