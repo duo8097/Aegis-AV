@@ -2304,6 +2304,10 @@ mod tests {
         };
         use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
+        // winnt.h: `FILE_ALL_ACCESS = STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x1FF`
+        // — the mask `icacls` writes for an `F` (full control) grant.
+        const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
         let name: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -2332,7 +2336,7 @@ mod tests {
         // Collect everything before freeing the descriptor so the asserts
         // run after the allocation is released.
         let owner = sid_to_string(owner);
-        let mut entries: Vec<(u8, u8, Option<String>)> = Vec::new();
+        let mut entries: Vec<(u8, u8, u32, Option<String>)> = Vec::new();
         if !dacl.is_null() {
             let ace_count = unsafe { (*dacl).AceCount };
             for index in 0..u32::from(ace_count) {
@@ -2340,6 +2344,10 @@ mod tests {
                 // SAFETY: valid DACL and in-range index; `ace` is an out-param.
                 let ok = unsafe { GetAce(dacl, index, &raw mut ace) };
                 assert_ne!(ok, 0, "GetAce({index}) failed");
+                // SAFETY: every ACE starts with an ACE_HEADER followed by
+                // its 4-byte mask; the pointer is in-range in the DACL.
+                let mask =
+                    unsafe { std::ptr::read_unaligned(ace.cast::<u8>().add(4).cast::<u32>()) };
                 // SAFETY: every ACE starts with an ACE_HEADER.
                 let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
                 // The SID sits directly behind the 4-byte header and the
@@ -2350,7 +2358,7 @@ mod tests {
                 } else {
                     None
                 };
-                entries.push((header.AceType, header.AceFlags, sid));
+                entries.push((header.AceType, header.AceFlags, mask, sid));
             }
         }
         // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is
@@ -2372,11 +2380,18 @@ mod tests {
         );
         let mut system = 0u32;
         let mut administrators = 0u32;
-        for (ace_type, ace_flags, sid) in entries {
+        for (ace_type, ace_flags, mask, sid) in entries {
             assert_eq!(
                 u32::from(ace_type),
                 ACCESS_ALLOWED_ACE_TYPE,
                 "only allow ACEs are expected in the final DACL"
+            );
+            // The grant is the full `F` mask (round-2 R2-3): a narrowed or
+            // widened mask would silently change what the final state
+            // allows.
+            assert_eq!(
+                mask, FILE_ALL_ACCESS,
+                "the ACE must grant FILE_ALL_ACCESS (F), got {mask:#010x}"
             );
             // INHERITED_ACE = 0x10: the entry must be explicit.
             assert_eq!(
@@ -2447,7 +2462,11 @@ mod tests {
         );
         let text = error.to_string();
         assert!(text.contains("could not be re-opened"), "{text}");
-        assert!(text.contains("Access is denied"), "{text}");
+        // The embedded OS error code, not the localized message: "Access
+        // is denied" only reads that way on an English system (round-2
+        // R2-2). The "(os error N)" suffix is Rust's own formatting and
+        // locale-independent.
+        assert!(text.contains("os error 5"), "{text}");
         assert!(
             !text.contains("disappeared"),
             "a denied re-open is not a disappearance: {text}"

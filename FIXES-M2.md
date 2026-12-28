@@ -1,10 +1,13 @@
 # REVIEW-M2 fixes (branch `m2`)
 
-Status: complete. All five groups are committed on `m2` (pushed through
-`bde6fef`); every regression test below was verified to fail against the
-pre-fix code or a neutered fix, as described per group. The *CI follow-up*
-section records the Windows `--ignored` failure on run `52252367752`, its
-root cause and the reorder fix for it.
+Status: complete through round 2. All five groups are committed on `m2`
+(pushed through `bde6fef`); every regression test below was verified to
+fail against the pre-fix code or a neutered fix, as described per group.
+The *CI follow-up* section records the Windows `--ignored` failure on run
+`52252367752`, its root cause and the reorder fix for it. The *Round-2
+follow-up* section records the second review's findings and their fixes
+(`ed538ad`, `1e335ee`, `2966adc` + doc/nit commits) — committed locally
+and **not yet pushed**, pending review of these new commits.
 
 ## Findings → commits → regression tests
 
@@ -70,8 +73,10 @@ root cause and the reorder fix for it.
   `win32::tests::administrator_account_ace_is_rejected_on_purpose`,
   `win32::tests::private_administrator_directory_is_accepted`,
   `win32::tests::read_only_ace_on_a_private_directory_is_rejected`.
-  These require an elevated shell and are excluded from CI by `#[ignore]`;
-  they were not attempted with elevation per instructions.
+  These require an elevated shell and are excluded from the default test
+  step by `#[ignore]` (the CI workflow runs them explicitly in its own
+  `--ignored` step); they were not attempted with elevation per
+  instructions.
 - Tests touch only test-created directories under the system temp dir; no
   real `%PROGRAMDATA%\Aegis`, registry, Defender or malware is involved.
 - The build-optimization changes (`.cargo/config.toml`, `Cargo.toml`
@@ -107,12 +112,15 @@ of exactly the two explicit ACEs SYSTEM and Administrators), but while
 the sequence runs the directory always carries an allow ACE for the
 caller, so every post-step pin re-check can re-open it. The *Window
 safety* doc comment on `apply_private_dacl` records the invariant:
-intermediate states never grant more than the final state in
-production — the data-directory root is provisioned before any child,
-so the inherited ACEs lingering mid-sequence are SYSTEM and
-Administrators only — and nothing is written into, read from, or
-trusted of the directory until `apply_private_dacl` and
-`verify_private_path` have both returned `Ok`.
+intermediate states never grant more than the final state — below an
+allowed root the parent must pass `verify_private_path` before any step
+runs (enforced in code since `ed538ad`), so the ACEs lingering
+mid-sequence are exactly SYSTEM and Administrators; the root itself
+bootstraps first and its mid-sequence window inherits from the
+directory above it while the directory is still empty and untrusted —
+and nothing is written into, read from, or trusted of the directory
+until `apply_private_dacl` and `verify_private_path` have both
+returned `Ok`.
 
 **Also part of this follow-up**:
 
@@ -124,7 +132,9 @@ trusted of the directory until `apply_private_dacl` and
   denial a disappearance.
 - New non-ignored test `verify_reports_a_vanished_path_and_a_denied_reopen_distinctly`
   proves both branches: delete → `NotFound` + "os error 2"; empty-DACL
-  re-open → `PermissionDenied` + "Access is denied", and never the
+  re-open → `PermissionDenied` + "os error 5" (the embedded,
+  locale-independent OS error code; round-2 R2-2 replaced the
+  English-only "Access is denied" assertion), and never the
   "disappeared" wording.
 - New admin-only test
   `final_dacl_is_exactly_system_and_administrators_and_every_step_stays_reopenable`
@@ -134,6 +144,67 @@ trusted of the directory until `apply_private_dacl` and
   explicit allow ACEs (`S-1-5-18` and `S-1-5-32-544`), no inherited
   entries — for both the manual sequence and the real
   `apply_private_dacl` entry point.
+
+## Round-2 follow-up: review findings → commits → regression tests
+
+The second-opinion review approved the CI-fix commits (`b582366` +
+`9b34f8e`) with notes but kept `m2` at REQUEST CHANGES: round-1's HIGH
+(by-name `icacls` spawn, detect-after-use) and MEDIUM (orphan
+reconciliation race) were untouched, and it added findings R2-1…R2-5.
+All are addressed below; nothing has been pushed pending a follow-up
+review pass of these commits.
+
+| Finding | Commit | Regression tests |
+|---------|--------|------------------|
+| Window-safety invariant enforced in code; R2-1 doc scope | `ed538ad` | `provisioning_fails_closed_when_the_parent_is_not_private` (new); `provisioning_repairs_a_permissive_existing_child`, `provisioning_clears_explicit_and_inherited_aces` (setup only: now framed with the data dir as root — one argument each, all assertions kept) |
+| MEDIUM: orphan reconciliation vs the publish window | `1e335ee` | `open_keeps_fresh_objects_of_a_concurrent_capture` (new); `open_removes_orphan_objects_from_a_crashed_capture` (fixtures aged past the grace period, assertions unchanged) |
+| HIGH: `icacls` target TOCTOU — swap prevented, not just detected | `2966adc` | `the_mutation_pin_blocks_a_swap_but_still_lets_the_child_open` (new) |
+| R2-2 (locale-dependent assert), R2-3 (ACE mask), R2-4 (`# Errors`/`NotFound`), R2-5 ("excluded from CI" contradiction) | this doc commit + `2966adc` (R2-4) | strengthened `verify_reports_a_vanished_path_and_a_denied_reopen_distinctly` (asserts `os error 5`, not the English message) and `assert_final_private_state` (asserts `FILE_ALL_ACCESS` `0x1F01FF` on both ACEs) |
+
+Details:
+
+- **`ed538ad`** — `apply_private_dacl` now *refuses*, before any
+  `icacls` step, when an allowed root is given, the path is not that
+  root, and the parent fails `verify_private_path`: the error names the
+  parent and says it must be provisioned first. Invariant 1 of the
+  window-safety doc is scoped to match (children enforced in code; the
+  root bootstraps, its window inherited from the directory above while
+  the directory is still empty and untrusted — R2-1). The two amended
+  tests pass `&root` (one argument each) so they still exercise child
+  provisioning; their old permissive-parent premise moved to the new
+  fail-closed test, which also proves `icacls` never ran (the planted
+  child is still not private afterwards) and therefore needs no
+  elevation.
+- **`1e335ee`** — reconciliation deletes only files whose last write is
+  older than 15 minutes (`ORPHAN_GRACE_PERIOD`): a concurrent `open`
+  can no longer mistake a live capture's `.tmp`, or its publish-window
+  `.bin` (renamed durably before `insert_item`), for crash leftovers —
+  the interleaving that could delete the only copy of the evidence
+  before the capture removed the original. A file whose age cannot be
+  read is kept (an inert leftover is harmless; a deleted live object is
+  not). Crash orphans are still removed by the first open after the
+  grace period.
+- **`2966adc`** — `PinnedPath::open_for_mutation` pins the target with
+  `FILE_READ_DATA` and *without* `FILE_SHARE_DELETE`; while the pin is
+  held Windows refuses the delete-desired open that a rename or replace
+  of the path needs, so the root cannot be moved aside underneath the
+  `icacls` child (round-1's exact attack), and a handle that already
+  holds delete access makes the pin itself fail — fail closed, never
+  pinned next to a mover. Both halves are load-bearing: without
+  `FILE_SHARE_DELETE` nothing is refused, and without `FILE_READ_DATA`
+  the delete-share accounting ignores the handle entirely — a
+  zero-access or control-only pin blocks no renames at all (established
+  empirically before writing the fix). `apply_private_dacl` and
+  `reset_path_acl` take the new pin; `PinnedPath::open` (capture,
+  restore) is unchanged. The window-safety doc now claims *prevention*
+  with the mechanism spelled out and names the one accepted residual: a
+  reparse point written in place onto the pinned directory inside the
+  spawn window needs write access to that directory and is caught after
+  the fact by the caller's final `reject_redirected_path`; closing it
+  completely would need the handle-based application ADR-021 avoids.
+  This supersedes the earlier "fails the call instead of silently
+  mutating the junction's target" wording (and `f987a10`'s "cannot
+  redirect" claim), which described detect-after-use, not prevention.
 
 ## Verification runs
 
@@ -167,3 +238,21 @@ All outputs below are from this machine (Windows, stable 1.100.1,
   when elevated"); steps `/reset` and `/grant:r` complete with their
   pin re-checks passing (log: `ignored-new-test.log`). Expected: the
   test is admin-only and runs on the elevated CI runner.
+
+### After the round-2 follow-up (enforcement + grace period + mutation pin + nits)
+
+- `cargo fmt --all --check` → **exit 0** (no diff).
+- `cargo clippy --workspace --all-targets -- -D warnings` → **exit 0**.
+- `cargo test --workspace` → **exit 0**: **403 passed, 0 failed**
+  (401 after the enforcement commit, plus the two new tests
+  `open_keeps_fresh_objects_of_a_concurrent_capture` and
+  `the_mutation_pin_blocks_a_swap_but_still_lets_the_child_open`).
+- `cargo test -p aegis-common --lib -- --ignored
+  private_administrator_directory_is_accepted` **without elevation** →
+  fails only at the elevated `/setowner` step ("This security ID may
+  not be assigned as the owner"); `/reset` and `/grant:r` complete
+  under the new mutation pin with every pin re-check passing — the
+  production pin → reject → spawn → verify path works against the real
+  `icacls` for everything an unelevated process can do. The
+  elevated-only steps and the admin suite get their first full run in
+  CI's `--ignored` step, as before.
