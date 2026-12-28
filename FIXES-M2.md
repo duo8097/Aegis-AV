@@ -1,8 +1,10 @@
 # REVIEW-M2 fixes (branch `m2`)
 
-Status: complete. All five groups are committed locally on `m2` (not pushed);
-every regression test below was verified to fail against the pre-fix code or a
-neutered fix, as described per group.
+Status: complete. All five groups are committed on `m2` (pushed through
+`bde6fef`); every regression test below was verified to fail against the
+pre-fix code or a neutered fix, as described per group. The *CI follow-up*
+section records the Windows `--ignored` failure on run `52252367752`, its
+root cause and the reorder fix for it.
 
 ## Findings → commits → regression tests
 
@@ -72,10 +74,66 @@ neutered fix, as described per group.
   they were not attempted with elevation per instructions.
 - Tests touch only test-created directories under the system temp dir; no
   real `%PROGRAMDATA%\Aegis`, registry, Defender or malware is involved.
-- The working tree also contains **uncommitted build-optimization changes**
-  (`.cargo/config.toml`, `Cargo.toml` profiles, sccache step in
-  `.github/workflows/ci.yml`) from a separate task. They are deliberately
-  **not** part of any fix commit.
+- The build-optimization changes (`.cargo/config.toml`, `Cargo.toml`
+  profiles, sccache step in `.github/workflows/ci.yml`) live on a
+  separate local branch `build-opt`. They are deliberately **not** part
+  of any fix commit and are not pushed.
+
+## CI follow-up: Windows `--ignored` step failure (run `52252367752`)
+
+The push of `5aa151d..bde6fef` passed MSRV (Rust 1.95) and fuzz-smoke
+(Ubuntu) but failed the Windows job at **Run ignored filesystem tests**:
+the same 8 admin-only tests listed above failed on the elevated runner
+while every other ignored test passed.
+
+**Root cause** (M5's per-step sequence): `apply_private_dacl` pins the
+path, rejects a reparse point, runs one `icacls` step and re-opens the
+path by name to re-check the pin — after *every* step. The committed
+order was `/reset → /inheritance:r → /grant:r → /setowner`. Between
+`/inheritance:r` and `/grant:r` the directory's DACL is momentarily
+**empty**, and a zero-access `CreateFileW` still performs a DACL check:
+an empty DACL denies *everyone*, so the post-step re-check failed with
+`os error 5` and `PinnedPath::verify` reported "disappeared while it
+was being modified" — even on the elevated runner. A local matrix
+experiment (fresh → after `/reset` → after `/inheritance:r` → after
+`/grant:r`) confirmed it: the 0-access re-open succeeds only while an
+allow ACE for the caller exists and fails with error 5 on the empty
+DACL.
+
+**Fix** (no check weakened): the steps are reordered to
+`/reset → /grant:r → /setowner → /inheritance:r` — inheritance removal
+runs **last**. The final state is identical (owner `S-1-5-32-544`, DACL
+of exactly the two explicit ACEs SYSTEM and Administrators), but while
+the sequence runs the directory always carries an allow ACE for the
+caller, so every post-step pin re-check can re-open it. The *Window
+safety* doc comment on `apply_private_dacl` records the invariant:
+intermediate states never grant more than the final state in
+production — the data-directory root is provisioned before any child,
+so the inherited ACEs lingering mid-sequence are SYSTEM and
+Administrators only — and nothing is written into, read from, or
+trusted of the directory until `apply_private_dacl` and
+`verify_private_path` have both returned `Ok`.
+
+**Also part of this follow-up**:
+
+- `PinnedPath::verify` now distinguishes a vanished path (`NotFound`:
+  "disappeared while it was being modified (os error N)") from a path
+  that exists but cannot be re-opened (`PermissionDenied`: "still
+  exists but could not be re-opened to re-check the pin (os error N)"),
+  always carrying the real OS error instead of labelling an access
+  denial a disappearance.
+- New non-ignored test `verify_reports_a_vanished_path_and_a_denied_reopen_distinctly`
+  proves both branches: delete → `NotFound` + "os error 2"; empty-DACL
+  re-open → `PermissionDenied` + "Access is denied", and never the
+  "disappeared" wording.
+- New admin-only test
+  `final_dacl_is_exactly_system_and_administrators_and_every_step_stays_reopenable`
+  runs the four steps with a pin re-check after *each one* (every
+  intermediate state must stay re-openable for the pin check) and then
+  asserts the exact final state — owner `S-1-5-32-544`, exactly two
+  explicit allow ACEs (`S-1-5-18` and `S-1-5-32-544`), no inherited
+  entries — for both the manual sequence and the real
+  `apply_private_dacl` entry point.
 
 ## Verification runs
 
@@ -94,3 +152,18 @@ All outputs below are from this machine (Windows, stable 1.100.1,
 - `cargo build --workspace` → **exit 0**, `Finished dev profile ... in 4m 01s`.
 - `cargo build --release --workspace` → **exit 0**,
   `Finished release profile [optimized] target(s) in 17m 15s`.
+
+### After the CI follow-up fix (reorder + verify error split + two new tests)
+
+- `cargo fmt --all --check` → **exit 0** (no diff).
+- `cargo clippy --workspace --all-targets -- -D warnings` → **exit 0**
+  (`Finished dev profile ... in 39.93s`).
+- `cargo test --workspace` → **exit 0**: 30 suites, **400 passed, 0
+  failed** (log: `fix-test3.log`); the new
+  `verify_reports_a_vanished_path_and_a_denied_reopen_distinctly` passes
+  both branches.
+- `cargo test -p aegis-common --lib -- --ignored final_dacl_is_exactly…`
+  without elevation → fails only at step 2 (`/setowner`: "must succeed
+  when elevated"); steps `/reset` and `/grant:r` complete with their
+  pin re-checks passing (log: `ignored-new-test.log`). Expected: the
+  test is admin-only and runs on the elevated CI runner.
