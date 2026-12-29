@@ -1,13 +1,18 @@
 # REVIEW-M2 fixes (branch `m2`)
 
-Status: complete through round 2. All five groups are committed on `m2`
+Status: complete through round 3. All five groups are committed on `m2`
 (pushed through `bde6fef`); every regression test below was verified to
 fail against the pre-fix code or a neutered fix, as described per group.
 The *CI follow-up* section records the Windows `--ignored` failure on run
 `52252367752`, its root cause and the reorder fix for it. The *Round-2
 follow-up* section records the second review's findings and their fixes
-(`ed538ad`, `1e335ee`, `2966adc` + doc/nit commits) — committed locally
-and **not yet pushed**, pending review of these new commits.
+(`ed538ad`, `1e335ee`, `2966adc` + doc/nit commits) — reviewed in round
+3 (PUSH verdict, 0 Blocker / 0 Major) and **pushed as
+`bde6fef..63f0f1c`**. CI run `52321245915` on that push passed MSRV and
+fuzz-smoke but failed one non-ignored Windows test whose ACL setup
+turned out to depend on the runner's ambient temp layout; the *CI run
+52321245915 follow-up* section records the root cause and its fix
+(local, unpushed pending approval).
 
 ## Findings → commits → regression tests
 
@@ -131,11 +136,16 @@ returned `Ok`.
   always carrying the real OS error instead of labelling an access
   denial a disappearance.
 - New non-ignored test `verify_reports_a_vanished_path_and_a_denied_reopen_distinctly`
-  proves both branches: delete → `NotFound` + "os error 2"; empty-DACL
+  proves both branches: delete → `NotFound` + "os error 2"; denied
   re-open → `PermissionDenied` + "os error 5" (the embedded,
   locale-independent OS error code; round-2 R2-2 replaced the
   English-only "Access is denied" assertion), and never the
-  "disappeared" wording.
+  "disappeared" wording. The denied state is built with an explicit
+  deny ACE for `Everyone` after `/inheritance:r` (canonical
+  deny-before-allow, so it holds regardless of the ambient temp ACL —
+  see the CI run `52321245915` follow-up), and an independent
+  `FILE_READ_ATTRIBUTES` probe asserts the caller is denied before
+  `verify` is trusted to observe the same.
 - New admin-only test
   `final_dacl_is_exactly_system_and_administrators_and_every_step_stays_reopenable`
   runs the four steps with a pin re-check after *each one* (every
@@ -205,6 +215,52 @@ Details:
   This supersedes the earlier "fails the call instead of silently
   mutating the junction's target" wording (and `f987a10`'s "cannot
   redirect" claim), which described detect-after-use, not prevention.
+
+## CI run 52321245915 follow-up (push of `bde6fef..63f0f1c`)
+
+Job-by-job:
+
+| Job | Result |
+|-----|--------|
+| MSRV (Rust 1.95) | ✅ success |
+| Fuzz smoke (Ubuntu, nightly) | ✅ success |
+| Build and test (Windows, MSVC) | ❌ failure — one test in `Run tests`; the `--ignored` step never ran (the step before it failed), so the 8 admin-only tests still await their first CI run |
+
+The single failure was
+`win32::tests::verify_reports_a_vanished_path_and_a_denied_reopen_distinctly`
+(`win32.rs:2457`, the `expect_err` of case 2): on the runner the
+"denied" re-open **succeeded**, so `verify` returned `Ok(())` and the
+panic printed the success value (`: ()`). This test passes locally.
+
+Root cause: case 2 relied on `/inheritance:r` alone to leave a DACL
+that denies the caller. That holds when the fresh directory carries
+only inherited ACEs (this machine), but on the runner the directory
+can keep **explicit allow ACEs from the ambient temp layout** after
+inheritance removal — the same runner had already proven (run
+`52252367752`) that a *truly* empty DACL does deny a desired-0
+re-open, so the difference is leftover allows, not a check bypass.
+The test therefore asserted an environment-dependent state.
+
+Fix (in the commit carrying this section):
+
+- After `/inheritance:r`, apply an explicit deny ACE for `Everyone`
+  (`/deny *S-1-1-0:F`). Canonical ACE order evaluates explicit denies
+  before *any* allow, so the denial holds whatever the ambient layout
+  leaves behind (and even if propagation adds allows afterwards).
+- An independent probe (`FILE_READ_ATTRIBUTES`, backup semantics)
+  asserts the caller is denied with `os error 5` **before** `verify`
+  is called — if an environment ever defeats the ACL edit again, the
+  failure lands on this probe with a self-explanatory message instead
+  of inside `verify`.
+- Cleanup drops the deny first (`/remove:d *S-1-1-0` then
+  `/grant:r *S-1-1-0:(OI)(CI)F`), relying on the owner's implicit
+  `WRITE_DAC` (the same mechanism the original cleanup already used
+  against an empty DACL).
+
+Local validation: `cargo fmt --all --check` exit 0;
+`cargo clippy --workspace --all-targets -- -D warnings` exit 0;
+`cargo test --workspace` exit 0 — **403 passed, 0 failed**; the
+reworked test passes locally.
 
 ## Verification runs
 

@@ -2438,7 +2438,14 @@ mod tests {
         // Case 2: the path still exists but its DACL grants the caller
         // nothing -> `PermissionDenied` naming the access failure, not a
         // disappearance. The pin is taken while the directory is still
-        // openable, then inheritance is removed so the re-open is denied.
+        // openable; then inheritance is removed (mirroring the
+        // production window) and an explicit deny ACE for Everyone
+        // guarantees the denial. Inheritance removal alone was not
+        // enough on the CI runner: a fresh directory there can keep
+        // explicit allow ACEs from the ambient temp layout after
+        // `/inheritance:r`, and an explicit deny ACE always wins over
+        // any allow ACE (canonical order), whatever the layout leaves
+        // behind.
         let denied = tempfile::tempdir().expect("second temp dir");
         let pinned = pin_path(denied.path()).expect("pin the directory");
         let status = Command::new(icacls_path().expect("icacls path"))
@@ -2451,6 +2458,40 @@ mod tests {
         assert!(
             status.success(),
             "removing inheritance must work on an owned directory"
+        );
+        let status = Command::new(icacls_path().expect("icacls path"))
+            .arg(denied.path())
+            .args(["/deny", "*S-1-1-0:F", "/Q"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("icacls must be available");
+        assert!(
+            status.success(),
+            "denying Everyone must work on an owned directory"
+        );
+        // Independent proof that the DACL now denies *this* caller: a
+        // nonzero access request (FILE_READ_ATTRIBUTES, with backup
+        // semantics for a directory) must be refused with the
+        // access-denied code before we trust `verify` to observe the
+        // same thing. If this probe ever succeeds, the environment
+        // defeated the ACL edit and the failure belongs here, not in
+        // `verify`.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        let probe = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(denied.path());
+        let probe_error = probe.expect_err("the deny ACE must block a re-open by the caller");
+        assert_eq!(
+            probe_error.raw_os_error(),
+            Some(5),
+            "the re-open must fail with access denied: {probe_error}"
         );
         let error = pinned
             .verify(denied.path())
@@ -2472,12 +2513,19 @@ mod tests {
             "a denied re-open is not a disappearance: {text}"
         );
 
-        // Grant Everyone so the (still empty) directory can be cleaned up:
-        // with an empty DACL not even the owner can delete it, and icacls
-        // can open it precisely to grant (owner-implied WRITE_DAC).
+        // Drop the deny ACE and grant Everyone so the directory can be
+        // cleaned up: the owner can always open for WRITE_DAC (that is
+        // how the grant worked even against an empty DACL before), and
+        // once Everyone is allowed the temp dir removal succeeds.
         let status = Command::new(icacls_path().expect("icacls path"))
             .arg(denied.path())
-            .args(["/grant:r", "*S-1-1-0:(OI)(CI)F", "/Q"])
+            .args([
+                "/remove:d",
+                "*S-1-1-0",
+                "/grant:r",
+                "*S-1-1-0:(OI)(CI)F",
+                "/Q",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
