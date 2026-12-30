@@ -3581,6 +3581,31 @@ mod tests {
         );
     }
 
+    /// The test-only bypass must be unreachable in a release build.
+    ///
+    /// This test is compiled only by `cargo test --release`
+    /// (`#[cfg(not(debug_assertions))]`): with the variable set to its
+    /// active value, a release build must still report the bypass inactive
+    /// and keep the privileged-source gate enforced, so a shipped binary
+    /// can never skip the private-directory verification or the trusted
+    /// source checks. The debug half of the contract is pinned by the
+    /// integration tests (`tests/cli.rs`, `tests/m2.rs`), which set the
+    /// same variable and depend on it being honored.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn insecure_bypass_is_unreachable_in_release_builds() {
+        std::env::set_var(TEST_ALLOW_INSECURE_QUARANTINE_ENV, "1");
+        assert!(
+            !insecure_private_directory_allowed(),
+            "the insecure-directory bypass must stay inactive in a release build"
+        );
+        assert!(
+            trusted_source_checks_enforced(),
+            "privileged source verification must stay enforced in a release build"
+        );
+        std::env::remove_var(TEST_ALLOW_INSECURE_QUARANTINE_ENV);
+    }
+
     #[test]
     #[cfg(windows)]
     #[ignore = "requires administrator rights; CI runs ignored tests"]
