@@ -1,6 +1,6 @@
 # Contributing to Aegis AV
 
-Thanks for your interest. Aegis AV is an early-stage (M1) project, so the architecture and APIs are still changing. Opening an issue to discuss a larger change before writing code is usually the fastest path.
+Thanks for your interest. Aegis AV is an early-stage (M2) project, so the architecture and APIs are still changing. Opening an issue to discuss a larger change before writing code is usually the fastest path.
 
 ## Prerequisites
 
@@ -40,6 +40,28 @@ Test data uses only EICAR (generated at runtime) and harmless fixtures - never
 real malware. Some filesystem tests are `#[ignore]`d on Windows because the
 environment can deny symlink/junction/ACL setup; run them with
 `cargo test --workspace -- --ignored` (CI does).
+
+## Test safety (M2 and later)
+
+Quarantine, restore, purge, cache and audit tests handle paths and data that a
+real installation would keep under `%PROGRAMDATA%\Aegis`, so they follow strict
+rules:
+
+- **Temp directories only.** A test may only touch paths it created itself
+  inside a temporary directory. A guard must panic on any path outside its temp
+  root; never point a test at a real data directory.
+- **Never touch `%PROGRAMDATA%\Aegis`.** No test reads, writes, renames or
+  deletes the real Aegis data, quarantine, keys or audit logs.
+- **Never touch the real registry.** Registry-derived target tests use sample
+  command strings (`parse_registry_command` is pure), not live keys.
+- **Never touch Windows Defender or any system path.** No test disables,
+  reconfigures or queries Defender, and no test writes outside its temp root
+  (no `System32`, no boot/recovery directories).
+- **Never use real malware.** EICAR is generated at runtime from string
+  fragments; everything else is an inert crafted fixture. Never commit a sample,
+  a quarantine object or a crashing input that contains live malware.
+- **DPAPI/ACL behavior is injectable.** Store tests take a raw key; ACL checks
+  live in the CLI, so tests do not need real machine DPAPI state.
 
 ## Checks CI runs
 
@@ -85,7 +107,7 @@ rustup toolchain install nightly
 cargo install cargo-fuzz --locked
 
 cd fuzz
-cargo fuzz list                                              # config_parse, pe_parse, manifest_parse, yara_compile, yara_scan
+cargo fuzz list                                              # config_parse, pe_parse, manifest_parse, yara_compile, yara_scan, exclusion_pattern, registry_path, quarantine_metadata, audit_record, restore_path
 cargo fuzz run pe_parse                                      # runs until you stop it
 cargo fuzz run pe_parse -- -runs=2000 -max_total_time=60     # bounded smoke run
 ```
@@ -121,6 +143,8 @@ Prefer putting logic in a library crate and keeping binaries thin.
 - Explain *why* in the commit body when the change is not obvious.
 - Do not commit build output (`target/`), local data directories, secrets, or live malware samples. Use EICAR or inert test fixtures instead.
 - Run the checks above before pushing, and keep pull requests rebased on the current default branch.
+
+Milestone work happens on a milestone branch (for example `m2`) and reaches `main` through a pull request once CI is green. Do not push directly to `main`, and do not switch branches or rewrite history in someone else's working copy.
 
 ## Security disclosure
 

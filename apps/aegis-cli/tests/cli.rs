@@ -17,8 +17,15 @@ const USAGE: i32 = 2;
 const MALICIOUS: i32 = 4;
 const INCOMPLETE: i32 = 5;
 
+/// Debug-only bypass of the privileged source checks: these tests run the
+/// binary against user-owned temp directories, which can never pass the
+/// SYSTEM/Administrators verification. Release builds ignore the variable.
+const PRIVILEGED_SOURCE_BYPASS: &str = "AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR";
+
 fn aegis() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_aegis"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aegis"));
+    command.env(PRIVILEGED_SOURCE_BYPASS, "1");
+    command
 }
 
 fn tempdir() -> tempfile::TempDir {
@@ -109,7 +116,11 @@ fn scan_detects_eicar_and_exits_malicious() {
     write_database(dir.path(), vec![eicar_record()]);
     let config = write_config(
         dir.path(),
-        &serde_json::json!({ "signature_db": database }).to_string(),
+        &serde_json::json!({
+            "signature_db": database,
+            "data_dir": dir.path().join("data"),
+        })
+        .to_string(),
     );
 
     aegis()
@@ -129,7 +140,11 @@ fn scan_clean_file_succeeds() {
     write_database(dir.path(), Vec::new());
     let config = write_config(
         dir.path(),
-        &serde_json::json!({ "signature_db": database }).to_string(),
+        &serde_json::json!({
+            "signature_db": database,
+            "data_dir": dir.path().join("data"),
+        })
+        .to_string(),
     );
 
     aegis()
@@ -151,6 +166,7 @@ fn scan_oversized_file_is_incomplete() {
         dir.path(),
         &serde_json::json!({
             "signature_db": database,
+            "data_dir": dir.path().join("data"),
             "max_file_size": 8,
             "max_analysis_size": 4,
             "memory_budget": 16,
@@ -177,6 +193,7 @@ fn scan_file_above_analysis_limit_is_incomplete() {
         dir.path(),
         &serde_json::json!({
             "signature_db": database,
+            "data_dir": dir.path().join("data"),
             "max_file_size": 64,
             "max_analysis_size": 4,
             "memory_budget": 16,
@@ -216,6 +233,7 @@ fn scan_signature_above_analysis_limit_exits_malicious() {
         dir.path(),
         &serde_json::json!({
             "signature_db": database,
+            "data_dir": dir.path().join("data"),
             "max_file_size": 64,
             "max_analysis_size": 4,
             "memory_budget": 16,
@@ -248,7 +266,11 @@ fn scan_of_an_excluded_symlink_root_is_incomplete() {
     write_database(dir.path(), Vec::new());
     let config = write_config(
         dir.path(),
-        &serde_json::json!({ "signature_db": dir.path().join("signatures.db") }).to_string(),
+        &serde_json::json!({
+            "signature_db": dir.path().join("signatures.db"),
+            "data_dir": dir.path().join("data"),
+        })
+        .to_string(),
     );
 
     aegis()
@@ -408,7 +430,11 @@ fn hash_list_tool_end_to_end_detects_eicar_and_clean() {
 
     let config = write_config(
         dir.path(),
-        &serde_json::json!({ "signature_db": database }).to_string(),
+        &serde_json::json!({
+            "signature_db": database,
+            "data_dir": dir.path().join("data"),
+        })
+        .to_string(),
     );
 
     aegis()

@@ -8,15 +8,15 @@ See [PLAN.md](PLAN.md) for the full architecture and roadmap.
 
 ## Status
 
-**M1 (Detection Engine) implemented, not yet verified by CI. Not production ready.**
+**M2 (Scanner and Quarantine) in progress, not yet verified by CI. Not production ready.**
 
-M1 is local, on-demand file detection: SHA-256 hashing, a native SQLite signature database, YARA rules through YARA-X, bounded PE metadata parsing, detection aggregation and per-file reports. It adds no real-time protection, quarantine, service or remediation.
+M1 delivered local, on-demand file detection. M2 adds the scanner and remediation layer: quick, full and custom scan modes, exclusions, an identity-based scan cache, opt-in encrypted quarantine with restore and purge, and an HMAC-chained audit log. The M2 design is approved and the phase-0 interfaces (configuration fields, shared types, stubs) are in the tree; the storage, restore, audit, cache, exclusion matching and CLI command implementations are landing in parallel.
 
 As of this writing:
 
-- `aegis scan <path>` is implemented end to end: directory walking, bounded reading and hashing, hash signatures, optional YARA rules, PE heuristics, aggregation, per-file reports and the documented exit codes (`0`/`1`/`2`/`3`/`4`/`5`; `3` is reserved for a recognized but unimplemented command).
-- The M1 crates (`aegis-scanner`, `aegis-detection`, `aegis-heuristics`, `aegis-signatures`, `aegis-database`) are implemented; the remaining crates are stubs.
-- CI has not yet run against this M1 state, so treat it as implemented but unverified until the pipeline is green.
+- `aegis scan <path>` is implemented end to end for custom scans: directory walking, bounded reading and hashing, hash signatures, optional YARA rules, PE heuristics, aggregation, per-file reports and the documented exit codes (`0`/`1`/`2`/`3`/`4`/`5`; `3` is reserved for a recognized but unimplemented command).
+- The M2 configuration fields are accepted and validated, and the M2 modules have their interfaces and shared types. The `aegis quarantine ...` and `aegis audit ...` command surface described below is the intended M2 interface and may not be wired in every build yet.
+- CI has not run against this M2 state, so treat it as implemented-in-progress and unverified until the pipeline is green.
 
 Do not rely on Aegis AV to protect a machine today.
 
@@ -84,13 +84,32 @@ aegis --config <path> config check
 aegis scan <path>
 ```
 
+M1 commands:
+
 | Command | Behavior |
 |---|---|
 | `aegis version` | Prints the CLI version. |
 | `aegis config check` | Loads and validates the JSON configuration and reports the result. With no `--config`, a missing `aegis.json` falls back to built-in defaults; with `--config <PATH>`, a missing file is an error even if it is named `aegis.json`. It also initializes logging, so a configured log sink must be usable. |
 | `aegis scan <path>` | Scans a file or directory and prints a per-file report plus a summary, then exits with the scan status (see below). A signature database and its sidecar manifest must be provisioned: a missing or invalid database is a runtime error (exit `1`), not a scan without hash detection. |
 
-Exit codes:
+M2 command surface (scanner and quarantine; see the caveat in [Status](#status)):
+
+| Command | Behavior |
+|---|---|
+| `aegis scan <path>` / `aegis scan --path <path> ...` | Custom scan of one or more files or directories. |
+| `aegis scan --quick` | Quick scan of `quick_scan_targets` (startup locations, scheduled tasks, temp, Downloads, Desktop, `%PROGRAMDATA%` by default). Registry-derived `Run`/`RunOnce` and service executables are parsed strictly before being scanned. |
+| `aegis scan --full [--resume]` | Full scan of all fixed drives (or `full_scan_roots`), incremental and resumable. |
+| `aegis scan ... --no-exclusions` | Ignores the configured exclusions for this scan. Excluded files are reported as `Excluded`, never `Clean`. |
+| `aegis scan ... --quarantine` | Opt-in: quarantines eligible detections (see below). Equivalent to `quarantine_on_detect: true` for one run. |
+| `aegis quarantine list` | Lists quarantined items with id, original path, detection summary and status. |
+| `aegis quarantine show <id>` | Shows one item's metadata without decrypting or executing it. |
+| `aegis quarantine restore <id> [--yes] [--to <dir>]` | Restores an item after confirmation. Refuses an existing destination or a protected path; `--to` is required when the original directory is gone. `--yes` skips the prompt for scripts. |
+| `aegis quarantine purge <id> [--yes]` | Permanently deletes an item after confirmation. This is the secure erase and cannot be undone. |
+| `aegis audit verify` | Recomputes the audit log's HMAC chain and reports the verified record count or the first broken sequence. |
+
+Flag spelling follows the M2 design and may change while the commands are being wired. Quarantine is opt-in and only eligible for `Malicious` verdicts from a Hash or YARA detection with severity `High` or higher and confidence at least 70. Heuristic-only, `Suspicious`, `Unknown` and `Clean` results are never quarantined. Restore and purge always require explicit confirmation.
+
+Exit codes (unchanged in M2):
 
 | Code | Meaning |
 |---|---|
@@ -111,13 +130,20 @@ Aegis reads JSON configuration from `aegis.json` in the current directory when n
 |---|---|---|---|
 | `log_level` | `"trace"` \| `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | Minimum severity written to the log sinks. |
 | `log_file` | path string or `null` | `null` | When set, logs go to the console **and** to a daily-rotating log file at this path. A relative path is resolved against `data_dir`. When `null`, logging is console-only. |
-| `data_dir` | absolute path string | `%PROGRAMDATA%\Aegis` on Windows (absolute fallback elsewhere) | Directory for persistent Aegis data (logs, database, quarantine in later milestones). Must be absolute. |
+| `data_dir` | absolute path string | `%PROGRAMDATA%\Aegis` on Windows (absolute fallback elsewhere) | Directory for persistent Aegis data (logs, state database, quarantine, audit logs). Must be absolute. |
 | `max_file_size` | byte count (u64) | `134217728` (128 MiB) | Hard cap for streamed hashing and signature lookup. Larger files are reported as skipped, never as clean. |
 | `max_analysis_size` | byte count (u64) | `16777216` (16 MiB) | Cap for the in-memory buffer handed to the PE and YARA detectors. Must not exceed `max_file_size`. |
 | `memory_budget` | byte count (u64) | `268435456` (256 MiB) | Memory budget shared by all scan workers. Must be at least twice `max_analysis_size`. |
 | `yara_rules_dir` | path string or `null` | `null` | Directory containing YARA rules. `null` disables YARA detection. A relative path is resolved against `data_dir`. |
 | `signature_db` | path string or `null` | `null` | Signature database file. `null` uses `<data_dir>/signatures/aegis.db`. A relative path is resolved against `data_dir`. |
 | `follow_links` | boolean | `false` | Whether directory walks follow symbolic links, junctions and other reparse points. |
+| `protected_paths_extra` | array of absolute paths | `[]` | Extra paths that are never quarantined or used as a restore destination (for example a vendor directory). The built-in protection (Windows, boot, recovery, Defender, Aegis's own directories) cannot be removed. |
+| `exclusions` | array of glob strings | `[]` | Paths excluded from scans. Matched case-insensitively on Windows against absolute paths; bare file names never match; `**`-style all-matching patterns are rejected. Excluded files are reported as `Excluded`, never `Clean`. |
+| `quick_scan_targets` | array of paths | Startup folders, `System32\Tasks`, temp directories, Downloads, Desktop, `%PROGRAMDATA%` | Roots for a quick scan. `%VAR%` references are expanded; missing paths are skipped with a warning. |
+| `full_scan_roots` | array of absolute paths | `[]` (all fixed drives) | Roots for a full scan. |
+| `quarantine_on_detect` | boolean | `false` | Opt-in automatic quarantine of eligible detections (`Malicious` from Hash/YARA with severity `High`+ and confidence 70+). Heuristic-only results are never eligible. |
+| `cache_ttl_days` | integer | `7` | How long a clean scan-cache entry is trusted before it is rescanned. |
+| `quarantine_warn_bytes` | byte count | `1073741824` (1 GiB) | Warn when the quarantine store exceeds this size. It only warns; nothing is ever auto-purged. |
 
 Example:
 
@@ -131,11 +157,16 @@ Example:
   "memory_budget": 268435456,
   "yara_rules_dir": "rules/yara",
   "signature_db": "signatures/aegis.db",
-  "follow_links": false
+  "follow_links": false,
+  "exclusions": ["C:/ProgramData/Vendor/*", "**/node_modules/**"],
+  "protected_paths_extra": ["D:/VendorData"],
+  "quarantine_on_detect": false,
+  "cache_ttl_days": 7,
+  "quarantine_warn_bytes": 1073741824
 }
 ```
 
-An empty object (`{}`) is valid and uses all defaults. `data_dir` must be absolute: a relative value is rejected, so nothing is resolved against the current working directory. Relative `log_file`, `signature_db` and `yara_rules_dir` values must stay inside `data_dir`.
+An empty object (`{}`) is valid and uses all defaults. `data_dir` must be absolute: a relative value is rejected, so nothing is resolved against the current working directory. Relative `log_file`, `signature_db` and `yara_rules_dir` values must stay inside `data_dir`. `full_scan_roots` and `protected_paths_extra` entries must be absolute, `quick_scan_targets` entries must not be empty, exclusion patterns are validated at load time (empty, invalid and all-matching patterns are rejected), and `cache_ttl_days` and `quarantine_warn_bytes` must be greater than zero.
 
 `max_file_size`, `max_analysis_size` and `memory_budget` must be positive, `max_analysis_size` must not exceed `max_file_size`, and `memory_budget` must be at least twice `max_analysis_size`. Worker concurrency is derived, not configured: `workers = clamp(memory_budget / (2 * max_analysis_size), 1, available_parallelism)`.
 
@@ -159,7 +190,8 @@ Milestone estimates are development goals, not commitments. See PLAN.md section 
 - [PLAN.md](PLAN.md) — full project plan.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and contribution guidance.
 - [docs/architecture/m1-detection-design.md](docs/architecture/m1-detection-design.md) — M1 detection engine design.
-- [docs/security/detection-policy.md](docs/security/detection-policy.md) — verdict, incomplete-scan and exit-code policy.
+- [docs/architecture/m2-scanner-quarantine-design.md](docs/architecture/m2-scanner-quarantine-design.md) — M2 scanner, exclusions, quarantine and audit design.
+- [docs/security/detection-policy.md](docs/security/detection-policy.md) — verdict, incomplete-scan, exit-code and quarantine-eligibility policy.
 - [docs/development/fuzzing.md](docs/development/fuzzing.md) — fuzz targets and how to run them.
 - [docs/threat-model/README.md](docs/threat-model/README.md) — threat model overview.
 - [docs/development/decisions.md](docs/development/decisions.md) — architecture decision record.
