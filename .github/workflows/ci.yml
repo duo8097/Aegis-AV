@@ -46,6 +46,33 @@ jobs:
         # rest behind the first failure.
         run: cargo test --workspace --locked --no-fail-fast -- --ignored
 
+      - name: Verify the insecure-directory bypass is absent from release builds
+        # The bypass is gated by cfg!(debug_assertions) in source. This step
+        # proves the gate holds in a real --release build: the release-only test
+        # sets the env var to its active value and asserts the bypass stays
+        # inactive, and the built binary must not contain the bypass env-var
+        # name (or the bypass warning string) at all.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --release -p aegis-cli --bin aegis --locked -- insecure_bypass --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p aegis-cli --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Resolve-Path "target\release\aegis.exe"
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          $needle = 'AEGIS_TEST_ALLOW_INSECURE_QUARANTINE_DIR'
+          if ($text.Contains($needle)) {
+            Write-Error "release binary still contains the bypass env var name ($needle)"
+            exit 1
+          }
+          $warning = 'Never use this outside tests'
+          if ($text.Contains($warning)) {
+            Write-Error "release binary still contains the bypass warning string"
+            exit 1
+          }
+          Write-Host "release bypass check: OK ($exe)"
+
       - name: Build workspace
         run: cargo build --workspace --locked
 
