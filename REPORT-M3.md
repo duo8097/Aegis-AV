@@ -5,13 +5,14 @@
 - Branch `m3` from `origin/main`; PR **#5** open/draft (never merged), base `main`.
 - **M3 step 1 is NOT marked done.** Step 1 security-gap tests (a/b/c requested) are implemented in code but CI-green evidence for this exact commit is pending. Do not move past step 2 until CI passes and names these tests.
 
-## What is done (landed on m3 before this pending commit)
-- Phase 0 scaffold (`9096a04`), CI fixes (`3bfb56e`,`d7d86e7`), Step 1 partial (`6a3bcdf`), Step 2 partial (`436ea8c`), step 1a hardening (`320c254`), pipe identity fix + simplified smoke test (`5a426b2`).
+## What is done (landed on m3)
+- Phase 0 scaffold (`9096a04`), CI fixes (`3bfb56e`,`d7d86e7`), Step 1 partial (`6a3bcdf`), Step 2 partial (`436ea8c`), step 1a hardening (`320c254`), pipe identity fix + simplified smoke test (`5a426b2`), step 1 gate tests (a/b/c) (`b88d631`, CI pending).
+- Step 2 partial hardening (`a78053c` local): persistent crash-loop counter load/persist with M2-private data_dir trust verification (fail closed on tamper/untrusted); trusted config loader requires absolute path, verified private data_dir + verified private config path, canonical containment under data_dir, config.data_dir match. SCM stop-pending/stopped transitions and stop signaling in win32_service skeleton. Tamper-refusal tests added (`#[ignore]`, require admin/private-dir CI setup) + pure round-trip test.
 - IPC: server-issued opaque IDs only for mutating ops; server revalidates with `QuarantineCandidate::try_new`. DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`, `FILE_FLAG_FIRST_PIPE_INSTANCE` on first instance, `PIPE_REJECT_REMOTE_CLIENTS`, client token identity (ImpersonateNamedPipeClient+OpenThreadToken+RevertToSelf), frame cap, per-connection deadline/rate-limit/request-id monotonic+replay dedupe.
 - Read timeout: synchronous ReadFile in helper thread with deadline; on timeout `CancelIoEx` + disconnect + reader-thread join (no lingering reader thread). Chosen over full OVERLAPPED I/O for single-request-per-connection simplicity while preserving hard deadline and guaranteed join. (See threat model note.)
 
 ## Step 1 gate tests (must be named in CI log for the passing commit)
-- (a) `real_pipe_stalled_client_times_out_no_lingering_reader` — connects+sends nothing and half-frame; asserts timeout and no lingering reader (CancelIoEx+disconnect+join). **Implemented, CI evidence pending.**
+- (a) `real_pipe_stalled_client_times_out_no_lingering_reader` — connects+sends nothing and half-frame; asserts timeout and no lingering reader (CancelIoEx+disconnect+join). **Implemented, CI rerun 52786199707 for b88d631 was in progress; evidence pending (must be named in passing log).**
 - (b) `real_pipe_bounded_concurrent_connections_and_flood` — max_instances>1 concurrent workers + flood; asserts bounded successful handling. **Implemented, CI evidence pending.**
 - (c) `real_pipe_dacl_denies_non_admin_token` — real restricted non-admin token connect denied by DACL (Access Denied). **Implemented, CI evidence pending.** Remote-client: **NOT directly testable** on a single GitHub-hosted Windows runner (no second machine/SMB path). `PIPE_REJECT_REMOTE_CLIENTS` is set; residual risk documented in `docs/threat-model/ipc.md` (not claimed as tested).
 
