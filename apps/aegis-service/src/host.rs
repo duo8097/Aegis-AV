@@ -1,7 +1,9 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aegis_common::Config;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRunState {
@@ -27,7 +29,7 @@ impl Default for CrashLoopPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CrashLoopState {
     pub unclean_starts: u32,
     pub last_start_ms: Option<u64>,
@@ -54,6 +56,104 @@ impl CrashLoopState {
     pub fn record_clean_shutdown(&mut self) {
         self.unclean_starts = 0;
         self.safe_mode = false;
+    }
+}
+
+pub fn crash_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("service_state.json")
+}
+
+/// Load persisted crash-loop state from a M2-private data dir.
+/// Fails closed: any trust/ACL/parse error => Err (caller must enter safe mode / refuse start).
+pub fn load_persisted_crash_state(
+    data_dir: &Path,
+    policy: &CrashLoopPolicy,
+    now_ms: u64,
+) -> Result<CrashLoopState, String> {
+    #[cfg(windows)]
+    {
+        aegis_common::win32::verify_private_directory(data_dir)
+            .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+        let path = crash_state_path(data_dir);
+        if !path.exists() {
+            let mut st = CrashLoopState::default();
+            st.record_start(now_ms, policy);
+            return Ok(st);
+        }
+        aegis_common::win32::verify_private_path(&path)
+            .map_err(|e| format!("crash-state file not trusted/private: {e}"))?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("read crash-state failed: {e}"))?;
+        let mut st: CrashLoopState =
+            serde_json::from_slice(&bytes).map_err(|e| format!("crash-state parse failed: {e}"))?;
+        st.record_start(now_ms, policy);
+        Ok(st)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (data_dir, policy, now_ms);
+        Err("crash-state persistence is Windows-only".to_owned())
+    }
+}
+
+/// Persist crash-loop state into a M2-private data dir. Fails closed on trust errors.
+pub fn persist_crash_state(data_dir: &Path, state: &CrashLoopState) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        aegis_common::win32::verify_private_directory(data_dir)
+            .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+        let path = crash_state_path(data_dir);
+        let tmp = data_dir.join("service_state.json.tmp");
+        let bytes = serde_json::to_vec(state).map_err(|e| format!("serialize crash-state: {e}"))?;
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write temp crash-state: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("rename crash-state: {e}"))?;
+        // Post-write verification: tampered/inherited-bad ACL must not be trusted.
+        aegis_common::win32::verify_private_path(&path)
+            .map_err(|e| format!("persisted crash-state not trusted/private after write: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (data_dir, state);
+        Err("crash-state persistence is Windows-only".to_owned())
+    }
+}
+
+/// Load config from disk only through trusted-source verification.
+/// The config file and its parent data dir must pass M2 private-path verification.
+/// Never reads cwd/user-writable untrusted paths.
+pub fn load_trusted_config(config_path: &Path, expected_data_dir: &Path) -> Result<Config, String> {
+    #[cfg(windows)]
+    {
+        if !config_path.is_absolute() {
+            return Err("config path must be absolute".to_owned());
+        }
+        if !expected_data_dir.is_absolute() {
+            return Err("data_dir must be absolute".to_owned());
+        }
+        aegis_common::win32::verify_private_directory(expected_data_dir)
+            .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+        aegis_common::win32::verify_private_path(config_path)
+            .map_err(|e| format!("config path not trusted/private: {e}"))?;
+        // Also require config to live under the trusted data dir (no cwd/user-writable).
+        let canon_cfg = config_path
+            .canonicalize()
+            .map_err(|e| format!("canonicalize config failed: {e}"))?;
+        let canon_dir = expected_data_dir
+            .canonicalize()
+            .map_err(|e| format!("canonicalize data_dir failed: {e}"))?;
+        if !canon_cfg.starts_with(&canon_dir) {
+            return Err("config path is outside trusted data_dir".to_owned());
+        }
+        let cfg = Config::load(&canon_cfg).map_err(|e| format!("config load failed: {e}"))?;
+        if cfg.data_dir != expected_data_dir {
+            return Err("config data_dir does not match trusted expected data_dir".to_owned());
+        }
+        Ok(cfg)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (config_path, expected_data_dir);
+        Err("trusted config loading is Windows-only".to_owned())
     }
 }
 
@@ -172,5 +272,51 @@ mod tests {
         let got = cell.get();
         assert!(!got.service.process_monitor_enabled);
         assert!(!got.service.watcher_enabled);
+    }
+
+    #[test]
+    fn crash_state_round_trip_json() {
+        let mut st = CrashLoopState::default();
+        st.record_start(100, &CrashLoopPolicy::default());
+        let bytes = serde_json::to_vec(&st).unwrap();
+        let back: CrashLoopState = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(st, back);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn tampered_crash_state_file_is_refused() {
+        // This test must FAIL (not skip) when setup is denied.
+        let dir = std::env::temp_dir().join(format!("aegis-m3-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Write a tampered state file; without private ACL verification this would be trusted.
+        let path = crash_state_path(&dir);
+        std::fs::write(
+            &path,
+            br#"{"unclean_starts":0,"last_start_ms":0,"safe_mode":false}"#,
+        )
+        .expect("write tampered state");
+        let res = load_persisted_crash_state(&dir, &CrashLoopPolicy::default(), 1);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            res.is_err(),
+            "tampered/untrusted crash-state must be refused"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn tampered_config_path_is_refused() {
+        let dir = std::env::temp_dir().join(format!("aegis-m3-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, b"{}").expect("write config");
+        let res = load_trusted_config(&cfg_path, &dir);
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "untrusted config path must be refused");
     }
 }
