@@ -173,11 +173,15 @@ work was the audit + the release-only proof.
    working (sccache local ephemeral) without read/write of shared cache.
 6. **Did not pin the fuzz nightly on build-opt** — that pin is an m2 fix; changing
    it on build-opt would mix branches. Noted in BUILD-OPT-REPORT.
-7. **M3 defaults (all recorded as D-1..D-10, owner approval needed):** virtual
-   service account (not LocalSystem); admin-only IPC; length-prefixed JSON with
+7. **M3 defaults (recorded as D-1..D-10, now owner-approved with recommended
+   defaults; see m3-design.md §14):** LocalSystem for M3 with compensating controls
+   (D-1, reconciled per §1.3a/b); admin-only IPC; length-prefixed JSON with
    deny_unknown_fields + size cap; DACL-only integrity (no custom crypto); defer
    USN to M3.1; overflow = drop+mark-dirty+rescan; watch user-writable areas only;
-   polling process monitor (no WMI); no auto-quarantine on access; no async runtime.
+   polling process monitor (no WMI, misses short-lived processes; ETW in M4); no
+   auto-quarantine on access; no async runtime; plus D-11 scan-worker
+   (design now, land M3.1) and pipe flags FILE_FLAG_FIRST_PIPE_INSTANCE |
+   PIPE_REJECT_REMOTE_CLIENTS.
 8. **STATUS-AWAY committed on m3-design** (not left untracked) so it lives on the
    branch as requested.
 

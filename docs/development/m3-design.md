@@ -50,7 +50,7 @@ This is a design, not a commitment to ship every idea in M3. Items marked
   small, explicit thread model (bounded worker pool already exists in the
   scanner) plus OS primitives (`ReadDirectoryChangesW` overlapped I/O, SCM
   control events). Rationale: minimal dependency surface for a privileged
-  service. (Decision D-1.)
+  service. (Decision D-10.)
 
 ### 1.2 Service identity (least privilege)
 
@@ -155,9 +155,10 @@ insufficient for M3's stated background-scan/quarantine job.
 
 #### Recommended resolution (safe default, owner must approve)
 
-- **Run the service as `LocalSystem` (or `LocalService` is insufficient) for M3**,
-  because M3 requires reading arbitrary scan targets and performing
-  quarantine moves/deletes. This satisfies (a) trivially and makes (b) possible.
+- **Run the service as `LocalSystem` for M3** (`LocalService`/`LocalSystem`-less
+  identities are insufficient for arbitrary file access), because M3 requires
+  reading arbitrary scan targets and performing quarantine moves/deletes. This
+  satisfies (a) trivially and makes (b) possible.
 - Do **not** claim the service is least-privilege; document it as a privileged
   service with compensating controls.
 - Compensating controls (required, not optional):
@@ -269,8 +270,9 @@ This section makes IPC-1..IPC-12 concrete for M3. The threat model
 
 - One duplex byte-mode named pipe: `\\.\pipe\AegisService` (final name owned by
   the installer; constant in code). Server creates the first instance with
-  `FILE_FLAG_FIRST_PIPE_INSTANCE` (or equivalent check) and refuses to start if
-  the name is already taken (IPC-1).
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS` and refuses
+  to start if the name is already taken (IPC-1). `PIPE_REJECT_REMOTE_CLIENTS`
+  prevents remote (SMB) connections to the pipe.
 - One connection per client instance; server supports a bounded number of
   concurrent connections (default 4) with a queue limit; excess refused.
 - All I/O has read/write timeouts (default 5 s for a request header, 30 s for a
@@ -434,8 +436,10 @@ required for correctness. (Decision D-8.)
 
 ### 4.3 Honest limitations (must be documented in code/docs)
 
-- A user-mode poller **will miss** short-lived processes. This is not "real-time
-  protection" against a process that runs and exits between polls.
+- A user-mode poller **will miss** short-lived processes (processes that start
+  and exit between polls). This is not "real-time protection" against such a
+  process. **ETW-based process visibility is planned for M4** to close this gap;
+  until then the limitation is accepted and documented.
 - A malicious process can masquerade (path/name) or run from a location that is
   scanned later; user-mode cannot prevent execution.
 - Without a driver, M3 cannot block process creation, cannot see kernel-only
@@ -524,6 +528,86 @@ How to measure (test/bench plan, not run on this machine): a perf harness in a
 disposable Windows VM that (a) samples process CPU/RAM at 1 s for 10 min idle,
 (b) runs a quick scan over a synthetic tree, (c) generates a file-churn burst and
 asserts queue/dirty-root counters. Record numbers in `BENCHMARKS.md` (later).
+
+### 6.3 Isolated scan-worker process (parser sandbox)
+
+**Problem:** M3 runs the service as LocalSystem (§1.3). The scan engine parses
+untrusted bytes (PE, YARA, hashes/archives as expanded) in-process; a memory-
+corruption bug in a parser therefore becomes code execution as SYSTEM. The M2
+threat model already treats parser input as hostile (PAR-*/TB4).
+
+**Design (to implement):** move file parsing/scanning into a short-lived
+**scan-worker process** with a restricted token, running inside a Windows Job
+object. The privileged service orchestrates; the worker holds no ambient
+authority.
+
+- **Process model:** the service spawns a worker per scan batch (or a small
+  bounded pool) on demand; the worker exits when idle/after a max lifetime. The
+  service never loads untrusted parse results as code; it only consumes a typed
+  verdict.
+- **Token/privileges:** worker runs under a restricted token (e.g.
+  `CreateRestrictedToken` removing privileges / denying Administrators; or a
+  low-privilege capability SID). No `SeBackupPrivilege`/`SeRestorePrivilege`, no
+  `SeDebugPrivilege`, no service-control rights. It does **not** run as SYSTEM.
+- **Job object limits (kill-on-close):** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`;
+  active-process limit; per-process/user-time CPU limit; process and job memory
+  commit limit (aligned with `config.memory_limit_mb`); UI restrictions as
+  applicable. A runaway/oom worker is killed by the OS, not trusted to
+  self-limit.
+- **No network:** worker has no network access requirement; enforce via token
+  restrictions / firewall policy as feasible and by simply not giving it network
+  handles or config. (Defense in depth, not a sole control.)
+- **File access by handle only:** the service opens the target file with
+  read-only access (and the minimum sharing needed) after its own
+  canonicalization/eligibility checks, then passes the **read-only handle** to
+  the worker (handle inheritance / `DuplicateHandle`). The worker never receives
+  a path to open on its own (prevents TOCTOU/path-redirection inside the worker)
+  and cannot delete or modify the source.
+- **Minimal IPC protocol (service <-> worker):** length-prefixed, versioned,
+  fixed-schema messages over an anonymous pipe / inherited handle (or a
+  per-worker named pipe with a restrictive DACL). Request: `{version, job_id,
+  file_handle, file_identity_hint(size/mtime), scan_profile, limits}`. Response:
+  `{version, job_id, verdict, detections[], engine_errors[], truncated, timings}`.
+  Strict size caps, `deny_unknown_fields`, bounded allocations; the decoder is
+  fuzzed (same rules as §2.5). No paths, no secrets, no config blobs beyond the
+  needed profile/limits.
+- **Failure handling:** worker crash/timeout/oversize/malformed reply => verdict
+  `Incomplete/Error` (fail closed for the verdict, fail open for system
+  availability — §5.4). The service logs+audits the failure and continues; it
+  never treats a crashed worker as "clean".
+
+**What it protects against**
+- Memory corruption / RCE in parsers (PE/YARA/metadata) while scanning untrusted
+  bytes: blast radius becomes the restricted worker, not the SYSTEM service.
+- Runaway CPU/memory/handle leaks in parsing: contained by the Job object.
+- Worker-initiated filesystem mutation or network exfiltration: no privileges, no
+  write handle, no path, no network need.
+
+**What it does NOT protect against (honest)**
+- A logic bug that returns a wrong verdict (false negative/positive) — integrity
+  of the scan result is a separate problem.
+- A kernel exploit from the worker. Kernel is a trust boundary (threat model).
+- An attacker who already controls SYSTEM/admin.
+- TOCTOU before the service opens/captures the handle (mitigated by the service
+  opening the handle after validation, as today).
+
+**Interface to design now (Phase 0, no code yet)**
+- `ScanWorker` trait/interface: `scan_handle(handle, limits, profile) -> VerdictResult`.
+- `WorkerLauncher` trait (spawn with restricted token + job) so unit tests use an
+  in-process fake.
+- Message schema (versioned) + decoder/validator as a pure function (fuzz target).
+- A Job-object configuration struct (limits) with safe defaults derived from §6.
+
+**M3 vs M3.1 decision**
+- **Design now; land in M3.1 (recommended).** Rationale: M3 already carries the
+  service+IPC+watcher+policy surface; adding a process-isolation boundary is a
+  security win but also a sizable integration/risk item (handle passing, worker
+  lifecycle, perf). M3 must ship the correct *policy* and *interfaces* so the
+  worker can drop in without reworking the engine. If M3 implementation proceeds
+  ahead of schedule, the worker can be pulled into M3 behind a config flag, but
+  it is not a blocker for the M3 deliverable.
+- **Owner-approved default:** design + interfaces in M3, implementation in M3.1
+  (flag-gated). (Record as D-11 below.)
 
 ## 7. Self-protection basics (M3) vs M5
 
@@ -627,13 +711,18 @@ Additions to `docs/threat-model/` when M3 lands:
   account); CFG-20 crash-loop self-DoS.
 - `quarantine.md` / `detection`: Q-19 auto-quarantine on false positive (mitigated
   by "no auto-quarantine" default). 
-- `parsers.md`: PAR-17 IPC message parser (fuzzed, bounded).
+- `parsers.md`: PAR-17 IPC message parser (fuzzed, bounded); PAR-18 parser
+  memory-corruption/RCE escalates to SYSTEM when scanning runs in-process in the
+  service (mitigation: §6.3 restricted-token job-object scan-worker process,
+  read-only handle in / verdict out; worker crash => Incomplete, never clean).
 
 (IDs are provisional until added to the threat-model files.)
 
 ## 10. Fuzz targets (M3)
 
 - `ipc_message` (required): frame + decode + validate, bounded alloc.
+- `scan_worker_message` (required when §6.3 lands): worker request/response
+  decode + validate, bounded alloc, malformed/truncated frames.
 - `watcher_path_normalization` (recommended): arbitrary path/rename event
   sequences -> canonicalization/coalesce decisions never panic, never escape root.
 - `scheduler_cron` (if cron-like syntax is used): parse/next-fire computation.
@@ -674,12 +763,16 @@ No GPL/AGPL, no `unsafe` outside `aegis-common::win32` (ADR-016).
   and schedules a bounded rescan (never silent drop).
 - ADR-028 (proposed): user-mode process monitoring is polling + watcher-triggered
   image scans; ETW/AMSI deferred to M4, minifilter later.
+- ADR-029 (proposed): untrusted-file parsing runs in a restricted-token,
+  job-object-limited scan-worker process (no network, read-only handle in,
+  verdict-only out); design/interfaces in M3, implementation in M3.1 (D-11).
 
 ## 13. Parallel agent split (non-overlapping file ownership)
 
-Phase 0 (lead, sequential, small): confirm ADRs D-1..D-10, add service identity
-constants + extend private-dir verifier allow-list design, add IPC message
-types/traits (no implementation), add watcher/scheduler traits, add threat-model
+Phase 0 (lead, sequential, small): confirm ADRs D-1..D-11, record D-1..D-11 as
+approved, add service identity constants + extend private-dir verifier allow-list
+design, add IPC message types/traits (no implementation), add watcher/scheduler
+traits, add scan-worker traits + worker-message schema (§6.3), add threat-model
 IDs, add Cargo feature flags. Land interfaces first.
 
 | Phase | Owner | Files (exclusive) |
@@ -696,33 +789,38 @@ IDs, add Cargo feature flags. Land interfaces first.
 Rules: no two agents edit the same file; shared types live in a Phase-0 module;
 integration tests land after A–G merge; VM-only tests in a separate CI job.
 
-## 14. Decisions needing owner approval (numbered)
+## 14. Decisions (D-1..D-10) — APPROVED (owner, 2026-12-30)
 
-1. **D-1 Service identity:** `LocalSystem` for M3 (default, required by §1.3a/b)
-   vs `NT SERVICE\AegisService` + SeBackup/SeRestore (file-access-equivalent) vs
-   plain virtual account (insufficient for (b)). (Recommended: LocalSystem for M3
-   with compensating controls; virtual account + bounded privileges as post-M3
-   hardening.)
-2. **D-2 IPC audience:** admin-only connections in M3 (default) vs allow
-   authenticated non-admin users read-only status. (Recommended: admin-only.)
-3. **D-3 Wire format:** length-prefixed JSON (`deny_unknown_fields`) vs CBOR vs
-   a custom binary codec. (Recommended: length-prefixed JSON for debuggability,
-   with strict size cap; fuzzed.)
-4. **D-4 IPC integrity layer:** rely on pipe DACL + identity verification only
-   (default) vs add per-message HMAC. (Recommended: DACL-only in M3.)
-5. **D-5 USN journal:** include USN reconciliation in M3 or defer to M3.1.
-   (Recommended: defer; `ReadDirectoryChangesW` + dirty-root rescan first.)
-6. **D-6 Overflow policy:** drop + mark-dirty + rescan (default) vs block
-   producers. (Recommended: drop+mark-dirty; never block.)
-7. **D-7 Default watch scope:** user profiles + ProgramData + temp (default) vs
-   whole fixed volumes. (Recommended: user-writable areas only.)
-8. **D-8 Process monitoring:** polling (+ watcher-triggered image scan) (default)
-   vs WMI events. (Recommended: polling, no WMI dependency.)
-9. **D-9 Auto-quarantine on access:** never by default in M3 (recommended) vs
-   opt-in for high-confidence hash hits. (Recommended: never by default.)
-10. **D-10 Async runtime:** no async runtime / threads + overlapped I/O (default)
-    vs `tokio`. (Recommended: no tokio in M3.)
+All approved with the recommended defaults. Amendments recorded inline.
 
-Safe defaults are stated above; implementation should proceed with the
-recommended default when a decision is non-blocking, and record the choice in an
-ADR.
+1. **D-1 Service identity — APPROVED (recommended default):** `LocalSystem` for
+   M3 (required by §1.3a/b) with the compensating controls in §1.3. Plain
+   `NT SERVICE\AegisService` is insufficient for (b) without SeBackup/SeRestore
+   (file-access-equivalent to SYSTEM); `NT SERVICE\AegisService` + bounded
+   SeBackup/SeRestore + service-SID allow-list is the post-M3 hardening target.
+2. **D-2 IPC audience — APPROVED:** admin-only connections in M3.
+3. **D-3 Wire format — APPROVED:** length-prefixed JSON (`deny_unknown_fields`),
+   strict size cap; decoder/validator fuzzed.
+4. **D-4 IPC integrity layer — APPROVED:** rely on pipe DACL + identity
+   verification only (no custom per-message crypto in M3).
+5. **D-5 USN journal — APPROVED:** defer USN reconciliation to M3.1;
+   `ReadDirectoryChangesW` + dirty-root rescan first.
+6. **D-6 Overflow policy — APPROVED:** drop event + mark scope dirty + schedule
+   bounded rescan; never silent drop, never block producers.
+7. **D-7 Default watch scope — APPROVED:** user profiles + ProgramData + temp
+   (user-writable areas) by default; not whole fixed volumes.
+8. **D-8 Process monitoring — APPROVED:** polling (+ watcher-triggered image
+   scan), no WMI dependency. **Amendment:** document explicitly that polling
+   misses short-lived processes; ETW-based process visibility closes this in M4.
+9. **D-9 Auto-quarantine on access — APPROVED:** never by default in M3;
+   detections audit + notify and reuse M2 eligibility for user-confirmed actions.
+10. **D-10 Async runtime — APPROVED:** no async runtime; threads + overlapped I/O.
+11. **D-11 Isolated scan-worker process — APPROVED (design now, land M3.1):**
+    design the restricted-token + Job-object scan-worker (§6.3) and its
+    handle/pipe interface now; implement in M3.1 (flag-gated), not a blocker for
+    M3. Worker crash/timeout/malformed reply => `Incomplete/Error`, never clean.
+
+**Amendments (approved, applied to §2.1 / §4.3):** the named pipe is created with
+`FILE_FLAG_FIRST_PIPE_INSTANCE` **and** `PIPE_REJECT_REMOTE_CLIENTS` (reject
+remote SMB connections); server refuses to start if the name is already taken.
+Polling misses short-lived processes; ETW-based process visibility is M4.
