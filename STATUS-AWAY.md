@@ -1,8 +1,11 @@
-# STATUS-AWAY (autonomous run, 2026-12-30)
+# STATUS-AWAY (historical handoff snapshot, 2026-12-30)
 
-Base decision (preflight): `git fetch --all --prune` done. PR #1 (`m2 -> main`,
-OPEN, draft, not merged, head `282d77f`) is **not merged**, so new work was based
-on `origin/m2` (`282d77f`). No main touched, no PR merged/un-drafted, no pushes,
+> Historical note: this file records an autonomous run at the time it was made.
+> PR #1 (m2 -> main) has since been merged into `main`; branch `m3` continues work.
+
+Base decision (preflight at the time): `git fetch --all --prune` done. PR #1 (`m2 -> main`,
+OPEN at the time, head `282d77f`) was **not merged** then, so new work was based
+on `origin/m2` (`282d77f`). No main touched, no PR merged, no pushes during that run,
 no GitHub issues, no services/drivers/ETW/registry/Defender changes, no installs.
 
 ## Branch / commit map (local only)
@@ -248,5 +251,5 @@ git show --name-only c1325c5
 # git push -u origin m3-design
 ```
 
-All work is local. Nothing was pushed, merged, un-drafted, or installed.
+All work from that run was local at the time of writing. (Subsequent pushes/merges happened later per owner instructions.)
 
