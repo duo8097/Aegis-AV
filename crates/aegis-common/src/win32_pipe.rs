@@ -186,26 +186,37 @@ unsafe fn duplicate_handle(
 pub fn pipe_client_identity(server: &PipeServer) -> io::Result<PipeClientIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::System::Pipes::{
+        GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
     let mut pid: u32 = 0;
     let ok = unsafe { GetNamedPipeClientProcessId(server.handle.as_raw_handle() as _, &mut pid) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
+
+    // Impersonate only to read the client token, then revert immediately.
+    let ok = unsafe { ImpersonateNamedPipeClient(server.handle.as_raw_handle() as _) };
+    if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut token: HANDLE = std::ptr::null_mut();
-    let ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
-    unsafe {
-        let _ = CloseHandle(process);
-    }
+    let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+    let revert_ok = unsafe { RevertToSelf() };
     if ok == 0 {
+        let err = io::Error::last_os_error();
+        if revert_ok == 0 {
+            let _ = unsafe { RevertToSelf() };
+        }
+        return Err(err);
+    }
+    if revert_ok == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
         return Err(io::Error::last_os_error());
     }
     let ident = identify_token(token);
