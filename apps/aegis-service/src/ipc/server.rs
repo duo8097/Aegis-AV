@@ -207,8 +207,101 @@ where
     }
 }
 
+/// Bounded-concurrent named-pipe server.
+/// Creates `max_instances` pipe instances (first uses FILE_FLAG_FIRST_PIPE_INSTANCE for
+/// anti-squatting; rest are additional instances of the same pipe). Each instance is served
+/// by a dedicated worker thread that loops accept->handle(deadline)->disconnect. This bounds
+/// concurrency to `max_instances` and ensures a stalled client on one instance cannot hold
+/// other workers (each worker has its own read timeout + CancelIoEx+disconnect+join).
 #[cfg(windows)]
-fn handle_one_connection<D, Q>(
+pub fn run_named_pipe_server_concurrent<D, Q>(
+    host: std::sync::Arc<std::sync::Mutex<ServiceHost<D, Q>>>,
+    config: PipeServerConfig,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String>
+where
+    D: DetectionStore + Send + 'static,
+    Q: QuarantineStoreApi + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    let max = config.max_instances.max(1) as usize;
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    for i in 0..max {
+        let host = host.clone();
+        let cfg = config.clone();
+        let stop = stop.clone();
+        let first = i == 0;
+        workers.push(std::thread::spawn(move || {
+            let server = match aegis_common::win32_pipe::create_pipe_server_instance(
+                &cfg.pipe_name,
+                cfg.max_instances,
+                64 * 1024,
+                64 * 1024,
+                first,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, first, "create pipe instance failed");
+                    return;
+                }
+            };
+            while !stop.load(Ordering::Relaxed) {
+                if let Err(e) = aegis_common::win32_pipe::connect_pipe(&server) {
+                    let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tracing::warn!(error = %e, "connect pipe failed");
+                    continue;
+                }
+                let res = handle_one_connection_locked(&server, &host, &cfg);
+                let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "pipe connection closed after error");
+                }
+            }
+        }));
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn handle_one_connection_locked<D, Q>(
+    server: &aegis_common::win32_pipe::PipeServer,
+    host: &std::sync::Arc<std::sync::Mutex<ServiceHost<D, Q>>>,
+    config: &PipeServerConfig,
+) -> Result<(), String>
+where
+    D: DetectionStore,
+    Q: QuarantineStoreApi,
+{
+    let identity = aegis_common::win32_pipe::pipe_client_identity(server)
+        .map_err(|e| format!("client identity verification failed (fail closed): {e}"))?;
+    let caller = CallerIdentity {
+        is_system: identity.is_system,
+        is_administrator: identity.is_administrator,
+        is_service: false,
+        session_id: 0,
+    };
+    let mut state = ConnectionState::new();
+    let deadline = Duration::from_millis(config.connection_deadline_ms);
+    let read_timeout = Duration::from_millis(config.read_timeout_ms);
+    state.check_deadline(deadline).map_err(|e| e.to_owned())?;
+    let frame = read_frame_with_timeout(server, config.max_frame_bytes, read_timeout)?;
+    let out = {
+        let mut host = host.lock().map_err(|_| "host lock poisoned".to_owned())?;
+        dispatch_frame_with_state(&mut host, &caller, &frame, &mut state, config)
+    };
+    aegis_common::win32_pipe::write_pipe_frame(server, &out)
+        .map_err(|e| format!("write frame failed: {e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn handle_one_connection<D, Q>(
     server: &aegis_common::win32_pipe::PipeServer,
     host: &mut ServiceHost<D, Q>,
     config: &PipeServerConfig,
@@ -239,28 +332,37 @@ where
 }
 
 #[cfg(windows)]
-fn read_frame_with_timeout(
+pub fn read_frame_with_timeout(
     server: &aegis_common::win32_pipe::PipeServer,
     max_len: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     use std::sync::mpsc;
     // Read in a helper thread so a stalled client cannot hold the service loop forever.
-    // If the timeout fires we disconnect the pipe to unblock the reader.
+    // On timeout we cancel pending I/O (CancelIoEx) and disconnect the pipe endpoint to
+    // unblock the reader, then join the thread so no lingering reader remains.
+    // (Synchronous ReadFile + CancelIoEx chosen over OVERLAPPED for single-request-per-connection
+    // simplicity while still providing a hard deadline and guaranteed thread join.)
     let (tx, rx) = mpsc::channel();
-    // SAFETY: we pass a raw handle value; the server outlives this call and disconnect unblocks.
     let handle = server.raw_handle_value();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let r = aegis_common::win32_pipe::read_pipe_frame_from_handle(handle, max_len)
             .map_err(|e| e.to_string());
         let _ = tx.send(r);
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok(frame)) => Ok(frame),
-        Ok(Err(e)) => Err(format!("read frame failed: {e}")),
+        Ok(Ok(frame)) => {
+            let _ = reader.join();
+            Ok(frame)
+        }
+        Ok(Err(e)) => {
+            let _ = reader.join();
+            Err(format!("read frame failed: {e}"))
+        }
         Err(_) => {
-            // Best-effort unblock: disconnecting the server endpoint breaks the blocking read.
+            let _ = aegis_common::win32_pipe::cancel_pipe_io(server);
             let _ = aegis_common::win32_pipe::disconnect_pipe(server);
+            let _ = reader.join();
             Err("read timeout (stalled client)".to_owned())
         }
     }

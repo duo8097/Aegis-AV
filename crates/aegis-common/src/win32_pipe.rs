@@ -20,6 +20,17 @@ pub fn create_pipe_server(
     out_buffer: u32,
     in_buffer: u32,
 ) -> io::Result<PipeServer> {
+    create_pipe_server_instance(pipe_name, max_instances, out_buffer, in_buffer, true)
+}
+
+#[cfg(windows)]
+pub fn create_pipe_server_instance(
+    pipe_name: &str,
+    max_instances: u32,
+    out_buffer: u32,
+    in_buffer: u32,
+    first_instance: bool,
+) -> io::Result<PipeServer> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
@@ -62,10 +73,14 @@ pub fn create_pipe_server(
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     let handle = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             max_instances,
             out_buffer,
@@ -283,29 +298,36 @@ impl PipeServer {
 }
 
 #[cfg(windows)]
-pub fn read_pipe_frame_from_handle(handle: isize, max_len: usize) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    // Duplicate so we don't close the original.
-    let mut src = std::ptr::null_mut();
-    let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
-    let ok = unsafe {
-        windows_sys::Win32::Foundation::DuplicateHandle(
-            process,
-            handle as _,
-            process,
-            &mut src,
-            0,
-            0,
-            windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+fn read_exact_handle(handle: isize, buf: &mut [u8]) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    let mut off = 0usize;
+    while off < buf.len() {
+        let mut read: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle as HANDLE,
+                buf[off..].as_mut_ptr() as *mut _,
+                (buf.len() - off) as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if read == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
+        }
+        off += read as usize;
     }
-    let mut f = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(src as _) });
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn read_pipe_frame_from_handle(handle: isize, max_len: usize) -> io::Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
-    f.read_exact(&mut len_buf)?;
+    read_exact_handle(handle, &mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > max_len {
         return Err(io::Error::new(
@@ -314,9 +336,112 @@ pub fn read_pipe_frame_from_handle(handle: isize, max_len: usize) -> io::Result<
         ));
     }
     let mut body = vec![0u8; len];
-    f.read_exact(&mut body)?;
+    read_exact_handle(handle, &mut body)?;
     let mut frame = Vec::with_capacity(4 + len);
     frame.extend_from_slice(&len_buf);
     frame.extend_from_slice(&body);
     Ok(frame)
+}
+#[cfg(windows)]
+pub fn cancel_pipe_io(server: &PipeServer) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CancelIoEx(
+            hFile: windows_sys::Win32::Foundation::HANDLE,
+            lpOverlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let ok = unsafe { CancelIoEx(server.handle.as_raw_handle() as _, std::ptr::null_mut()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(windows)]
+pub fn create_restricted_non_admin_current_process_token(
+) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, CreateWellKnownSid, WinBuiltinAdministratorsSid,
+        DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            &mut token,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut sid_len: u32 = 256;
+    let mut sid_buf = vec![0u8; sid_len as usize];
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid_buf.as_mut_ptr() as *mut _,
+            &mut sid_len,
+        )
+    };
+    if ok == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    let disable_sid = SID_AND_ATTRIBUTES {
+        Sid: sid_buf.as_mut_ptr() as *mut _,
+        Attributes: 0,
+    };
+    let mut restricted: HANDLE = std::ptr::null_mut();
+    let ok = unsafe {
+        CreateRestrictedToken(
+            token,
+            DISABLE_MAX_PRIVILEGE,
+            1,
+            &disable_sid,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut restricted,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(restricted as _) })
+}
+
+#[cfg(windows)]
+pub fn impersonate_token(token: &std::os::windows::io::OwnedHandle) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::ImpersonateLoggedOnUser;
+    let ok = unsafe { ImpersonateLoggedOnUser(token.as_raw_handle() as _) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn revert_impersonation() -> io::Result<()> {
+    use windows_sys::Win32::Security::RevertToSelf;
+    let ok = unsafe { RevertToSelf() };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
