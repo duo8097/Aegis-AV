@@ -9,6 +9,9 @@ pub mod exclusions;
 pub mod logging;
 #[allow(unsafe_code)] // ADR-016: the only module allowed to contain unsafe code.
 pub mod win32;
+#[cfg(windows)]
+#[allow(unsafe_code)] // ADR-016 extension: Windows named-pipe IPC transport lives alongside win32.
+pub mod win32_pipe;
 
 pub use config::{Config, LogLevel, ServiceConfig};
 pub use detection::{

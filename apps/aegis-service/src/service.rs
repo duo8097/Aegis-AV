@@ -531,6 +531,55 @@ mod tests {
     }
 
     #[test]
+    fn valid_id_but_modified_file_refused() {
+        // Simulates M2 store recheck failure (digest/handle mismatch) after a valid server-issued ID resolves.
+        #[derive(Debug, Default)]
+        struct RefusingStore {
+            calls: usize,
+        }
+        impl QuarantineStoreApi for RefusingStore {
+            fn quarantine_candidate(
+                &mut self,
+                _candidate: &QuarantineCandidate,
+            ) -> Result<String, QuarantineError> {
+                self.calls += 1;
+                Err(QuarantineError::NotEligible(
+                    "digest mismatch / modified file".to_owned(),
+                ))
+            }
+            fn restore_item(
+                &mut self,
+                _item_id: &QuarantineItemId,
+            ) -> Result<String, QuarantineError> {
+                Err(QuarantineError::NotFound("x".into()))
+            }
+            fn purge_item(&mut self, _item_id: &QuarantineItemId) -> Result<(), QuarantineError> {
+                Err(QuarantineError::NotFound("x".into()))
+            }
+        }
+
+        let mut detections = InMemoryDetectionStore::new();
+        detections.insert(DetectionRecord {
+            id: DetectionId("det-ok".to_owned()),
+            file_report: eligible_report(),
+        });
+        let mut host = ServiceHost::new(detections, RefusingStore::default());
+        let resp = host.handle(
+            &admin(),
+            &make_request(
+                61,
+                RequestOp::Quarantine {
+                    detection_id: DetectionId("det-ok".to_owned()),
+                },
+            ),
+        );
+        // Refused (no success). Dispatcher/store classifies this as invalid/not-eligible.
+        assert_ne!(resp.status, ResponseStatus::Ok);
+        assert!(resp.message.contains("digest mismatch") || resp.message.contains("not eligible"));
+        assert_eq!(host.quarantine_store().calls, 1);
+    }
+
+    #[test]
     fn ping_and_status_work_for_admin() {
         let mut host = host_with_detection(eligible_report());
         let pong = host.handle(&admin(), &make_request(8, RequestOp::Ping));

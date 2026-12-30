@@ -1,28 +1,30 @@
-//! Named-pipe IPC server skeleton (M3).
+//! Named-pipe IPC server (M3).
 //!
-//! Security requirements (Windows):
-//! - Use `FILE_FLAG_FIRST_PIPE_INSTANCE` to prevent pipe name squatting.
-//! - Use `PIPE_REJECT_REMOTE_CLIENTS` to reject SMB/remote clients.
-//! - Use a restrictive DACL allowing only Administrators/SYSTEM (and the service).
-//! - Verify the connected client token (SID/groups/session) before dispatching.
-//! - Enforce frame size limits and deny by default (`ipc::authz`).
-//!
-//! This module is a skeleton: no service install, no real SCM wiring.
+//! Security requirements (Windows, enforced by this module):
+//! - `FILE_FLAG_FIRST_PIPE_INSTANCE` to prevent pipe name squatting.
+//! - `PIPE_REJECT_REMOTE_CLIENTS` to reject SMB/remote clients.
+//! - Restrictive DACL allowing only SYSTEM and built-in Administrators.
+//! - Client token/SID check on every connection before dispatching.
+//! - No impersonation for filesystem actions (identity used only for authz).
+//! - Size caps on frames; malformed/oversized frames rejected.
+//! - Bounded connection handling (one active connection per pipe instance).
 
-use crate::ipc::{decode_message, encode_message, Request, Response, ResponseStatus};
+use crate::ipc::{
+    decode_message, encode_message, CallerIdentity, Request, Response, ResponseStatus,
+};
 use crate::service::{DetectionStore, QuarantineStoreApi, ServiceHost};
 
 /// Named pipe path for local Aegis IPC.
 pub const PIPE_NAME: &str = r"\\.\pipe\aegis-av-m3";
 
-/// Maximum concurrent pipe instances for the skeleton.
+/// Maximum concurrent pipe instances / connections accepted.
 pub const MAX_INSTANCES: u32 = 1;
 
-/// Server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeServerConfig {
     pub pipe_name: String,
     pub max_instances: u32,
+    pub max_frame_bytes: usize,
 }
 
 impl Default for PipeServerConfig {
@@ -30,11 +32,11 @@ impl Default for PipeServerConfig {
         Self {
             pipe_name: PIPE_NAME.to_owned(),
             max_instances: MAX_INSTANCES,
+            max_frame_bytes: crate::ipc::codec::MAX_FRAME_BYTES,
         }
     }
 }
 
-/// Result of a single client dispatch (useful for tests and future wiring).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchResult {
     pub response: Response,
@@ -42,7 +44,7 @@ pub struct DispatchResult {
 
 pub fn dispatch_frame<D, Q>(
     host: &mut ServiceHost<D, Q>,
-    caller: &crate::ipc::CallerIdentity,
+    caller: &CallerIdentity,
     frame: &[u8],
 ) -> Vec<u8>
 where
@@ -59,65 +61,68 @@ where
     };
 
     encode_message(&response).unwrap_or_else(|_| {
-        // Fallback: minimal static error frame would be better, but keep skeleton safe.
         let fallback = Response::error(0, ResponseStatus::Error, "failed to encode response");
         encode_message(&fallback).unwrap_or_default()
     })
 }
 
 #[cfg(windows)]
-mod windows_impl {
-    use super::*;
+pub fn run_named_pipe_server<D, Q>(
+    host: &mut ServiceHost<D, Q>,
+    config: &PipeServerConfig,
+) -> Result<(), String>
+where
+    D: DetectionStore,
+    Q: QuarantineStoreApi,
+{
+    let server = aegis_common::win32_pipe::create_pipe_server(
+        &config.pipe_name,
+        config.max_instances,
+        64 * 1024,
+        64 * 1024,
+    )
+    .map_err(|e| format!("create pipe failed (fail closed): {e}"))?;
 
-    /// Placeholder for a verified client identity derived from the pipe client token.
-    ///
-    /// Real implementation must:
-    /// - call `ImpersonateNamedPipeClient` / `GetNamedPipeClientProcessId` as needed
-    /// - open the client token
-    /// - check admin/system membership
-    /// - reject remote/SMB clients and unprivileged callers by default
-    /// - drop impersonation before dispatching work
-    fn verify_client_token_placeholder() -> Result<crate::ipc::CallerIdentity, String> {
-        Err("named pipe token verification is not wired in the M3 skeleton".to_owned())
-    }
+    loop {
+        aegis_common::win32_pipe::connect_pipe(&server)
+            .map_err(|e| format!("connect pipe failed: {e}"))?;
 
-    /// Run the named-pipe server loop.
-    ///
-    /// This skeleton does **not** create a real pipe yet. It documents the required
-    /// Win32 flags and security checks:
-    /// - first instance only (`FILE_FLAG_FIRST_PIPE_INSTANCE`)
-    /// - local only (`PIPE_REJECT_REMOTE_CLIENTS`)
-    /// - client token verification before request dispatch
-    ///
-    /// # Errors
-    /// Returns an error because the OS pipe loop is not wired in this skeleton.
-    pub fn run_named_pipe_server<D, Q>(
-        _host: &mut ServiceHost<D, Q>,
-        config: &PipeServerConfig,
-    ) -> Result<(), String>
-    where
-        D: DetectionStore,
-        Q: QuarantineStoreApi,
-    {
-        // Documented required flags for the real implementation:
-        // - FILE_FLAG_FIRST_PIPE_INSTANCE
-        // - PIPE_REJECT_REMOTE_CLIENTS
-        // - PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED (when async)
-        let _required_first_instance = "FILE_FLAG_FIRST_PIPE_INSTANCE";
-        let _required_reject_remote = "PIPE_REJECT_REMOTE_CLIENTS";
-        let _max_instances = config.max_instances;
-        let _pipe_name = &config.pipe_name;
-
-        // Token verification is mandatory before dispatch.
-        let _identity = verify_client_token_placeholder();
-        let _ = _identity;
-
-        Err("Windows named-pipe server skeleton is not wired (no real SCM/pipe)".to_owned())
+        let result = handle_one_connection(&server, host, config);
+        let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
+        if let Err(err) = result {
+            tracing::warn!(error = %err, "pipe connection closed after error");
+            // continue serving next connection (fail-open for availability per connection,
+            // but each request was fail-closed on auth/parse).
+        }
     }
 }
 
 #[cfg(windows)]
-pub use windows_impl::run_named_pipe_server;
+fn handle_one_connection<D, Q>(
+    server: &aegis_common::win32_pipe::PipeServer,
+    host: &mut ServiceHost<D, Q>,
+    config: &PipeServerConfig,
+) -> Result<(), String>
+where
+    D: DetectionStore,
+    Q: QuarantineStoreApi,
+{
+    let identity = aegis_common::win32_pipe::pipe_client_identity(server)
+        .map_err(|e| format!("client identity verification failed (fail closed): {e}"))?;
+    let caller = CallerIdentity {
+        is_system: identity.is_system,
+        is_administrator: identity.is_administrator,
+        is_service: false,
+        session_id: 0,
+    };
+
+    let frame = aegis_common::win32_pipe::read_pipe_frame(server, config.max_frame_bytes)
+        .map_err(|e| format!("read frame failed: {e}"))?;
+    let out = dispatch_frame(host, &caller, &frame);
+    aegis_common::win32_pipe::write_pipe_frame(server, &out)
+        .map_err(|e| format!("write frame failed: {e}"))?;
+    Ok(())
+}
 
 #[cfg(not(windows))]
 pub fn run_named_pipe_server<D, Q>(
@@ -134,8 +139,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::QuarantineItemId;
-    use crate::ipc::{CallerIdentity, Request, RequestOp, PROTOCOL_VERSION};
+    use crate::ipc::{QuarantineItemId, RequestOp, PROTOCOL_VERSION};
     use crate::service::{InMemoryDetectionStore, ServiceHost};
     use aegis_quarantine::{QuarantineCandidate, QuarantineError};
 
@@ -164,6 +168,14 @@ mod tests {
             session_id: 1,
         }
     }
+    fn user() -> CallerIdentity {
+        CallerIdentity {
+            is_system: false,
+            is_administrator: false,
+            is_service: false,
+            session_id: 1,
+        }
+    }
 
     #[test]
     fn dispatch_frame_round_trips_ping() {
@@ -187,5 +199,41 @@ mod tests {
         let out = dispatch_frame(&mut host, &admin(), b"not a frame");
         let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
         assert_eq!(resp.status, ResponseStatus::InvalidRequest);
+    }
+
+    #[test]
+    fn unauthorized_caller_is_refused() {
+        let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
+        let req = Request {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 7,
+            op: RequestOp::Ping,
+        };
+        let frame = encode_message(&req).expect("encode");
+        let out = dispatch_frame(&mut host, &user(), &frame);
+        let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
+        assert_eq!(resp.status, ResponseStatus::Unauthorized);
+    }
+
+    #[test]
+    fn forged_quarantine_path_frame_refused() {
+        let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
+        let body = br#"{"protocol_version":1,"request_id":1,"op":{"type":"quarantine","path":"C:\\Windows\\system32\\cmd.exe","file_report":{"verdict":"malicious"}}}"#;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(body);
+        let out = dispatch_frame(&mut host, &admin(), &frame);
+        let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
+        assert_eq!(resp.status, ResponseStatus::InvalidRequest);
+    }
+
+    #[test]
+    fn oversized_frame_rejected_by_decoder() {
+        let big = vec![b'a'; crate::ipc::codec::MAX_BODY_BYTES + 1];
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(big.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&big);
+        let err = decode_message::<Request>(&frame).unwrap_err();
+        assert!(matches!(err, crate::ipc::FrameError::BodyTooLarge(_)));
     }
 }
