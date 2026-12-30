@@ -4,6 +4,7 @@
 //! `main.rs`; the modules here are testable without installing a Windows
 //! service.
 
+pub mod host;
 pub mod ipc;
 pub mod process_monitor;
 pub mod resource;

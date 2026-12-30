@@ -12,6 +12,9 @@ pub mod win32;
 #[cfg(windows)]
 #[allow(unsafe_code)] // ADR-016 extension: Windows named-pipe IPC transport lives alongside win32.
 pub mod win32_pipe;
+#[cfg(windows)]
+#[allow(unsafe_code)] // ADR-016 extension: Windows SCM service host glue.
+pub mod win32_service;
 
 pub use config::{Config, LogLevel, ServiceConfig};
 pub use detection::{
