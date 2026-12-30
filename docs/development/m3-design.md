@@ -305,14 +305,18 @@ This section makes IPC-1..IPC-12 concrete for M3. The threat model
 | `Ping` / `GetStatus` (health, version, queue depth) | Administrators, SYSTEM (and the service itself) | read-only; no secrets |
 | `ScanNow` (quick/full/custom) | Administrators, SYSTEM | custom paths canonicalized server-side; exclusion policy applied |
 | `GetScanResult` / event stream | Administrators, SYSTEM | |
-| `Quarantine`, `Restore`, `Purge` | Administrators, SYSTEM | **admin-only**; reuses M2 eligibility + confirmation token semantics |
+| `Quarantine` | Administrators, SYSTEM | **admin-only**. Request references a **server-side detection/item ID** (produced and stored by the service), never a client-supplied `FileReport` or path. Service loads its own record and re-runs `QuarantineCandidate::try_new` before acting. |
+| `Restore`, `Purge` | Administrators, SYSTEM | **admin-only**. Request references a **server-side quarantined-item ID** (store record produced by the service), never a client-supplied path. Service resolves the action against its own store record. |
 | `ReloadConfig` | Administrators, SYSTEM | |
 | `SetSchedule` / policy changes | Administrators, SYSTEM | |
 | any unknown op / unknown version | nobody | reject |
 
 No "run arbitrary command" or "scan arbitrary device path" primitive. Every path
 argument is canonicalized and validated server-side against allowed roots; UNC,
-device namespaces, and protected paths follow M2 rules.
+device namespaces, and protected paths follow M2 rules. **Quarantine/restore/purge
+never accept client-chosen file content, reports, or target paths as authority** —
+the client selects only a server-issued opaque ID; the service owns the record
+and the eligibility decision.
 
 ### 2.4 Protocol
 
@@ -332,6 +336,14 @@ device namespaces, and protected paths follow M2 rules.
   `Restore`/`Purge`/config writes) carry a one-time server-issued nonce or are
   otherwise made idempotent (restore refuses overwrite, purge is by stable id).
   (IPC-6.)
+- **Server-side object references (no client-supplied authority):** quarantine,
+  restore and purge requests carry only a server-issued opaque ID (detection ID /
+  quarantined-item ID) that the service produced and stored. The server resolves
+  the ID to its own record and **re-runs `QuarantineCandidate::try_new` (or the
+  equivalent M2 eligibility check) on that server-owned record** before any
+  mutating action. A client-supplied `FileReport`, path, hash, or verdict is never
+  accepted as the basis for a privileged file action (prevents a forged-report
+  confused-deputy attack: IPC-4/IPC-8/Q-16).
 - Integrity/confidentiality: the pipe's DACL + local-OS transport is the primary
   control. We do **not** add a custom crypto layer in M3 (complexity risk) unless
   the threat model review demands it; instead we rely on ACL + server/client
@@ -660,6 +672,14 @@ Tests (temp dirs only, no real ProgramData/registry/services):
 - Resource manager: backoff/pause decisions from synthetic CPU/battery signals.
 - IPC message decoder/validator: round-trip valid messages; reject oversized,
   unknown op/version/fields, bad framing, non-admin op. (Fuzz target required.)
+- **Forged-report / forged-path quarantine request cannot reach the store:**
+  a `Quarantine` request carrying a client-supplied `FileReport`/path (or an
+  unknown/foreign ID) is rejected; the store/quarantine function is never called.
+  A valid server-issued detection ID is accepted only when the server re-runs
+  `QuarantineCandidate::try_new` on its own stored record and it is eligible;
+  mutating the stored record to ineligible between detection and action causes
+  refusal. Same for `Restore`/`Purge`: only server-issued quarantined-item IDs
+  resolve, and path/eligibility is re-validated server-side.
 - Crash-loop counter: N unclean starts -> safe-mode flag.
 
 ### 8.2 Integration (local, no elevation, no service install)
@@ -669,7 +689,9 @@ Tests (temp dirs only, no real ProgramData/registry/services):
   detection event -> audit record" with no quarantine side effect.
 - IPC loopback over a test pipe name in the per-user namespace (not the real
   service name), with the same framing/ACL-verification code paths that can run
-  unelevated (skip SCM-specific parts).
+  unelevated (skip SCM-specific parts). Includes the forged-report test: a client
+  that sends a fabricated report/path/ID gets a typed authorization/validation
+  error and the quarantine store mock records zero calls.
 - Assert no temp files outside test root (guard style from M2 tests).
 
 ### 8.3 VM / CI-runner-only (MUST NOT run on this machine)
@@ -704,13 +726,19 @@ Additions to `docs/threat-model/` when M3 lands:
 
 - `ipc.md`: confirm IPC-1..IPC-12 mapped to §2; add IPC-13 "service crash-loop /
   hang makes protection unavailable" (mitigation: SCM recovery + safe mode +
-  watchdog) and IPC-14 "config reload race / partial apply" (atomic swap).
+  watchdog), IPC-14 "config reload race / partial apply" (atomic swap), and
+  IPC-15 "forged quarantine/restore/purge request supplies a client-chosen
+  `FileReport`/path to trigger a privileged file action" (mitigation: requests
+  reference server-issued opaque IDs only; server resolves its own record and
+  re-runs `QuarantineCandidate::try_new` / M2 eligibility on it; never trust
+  client-supplied report/path as authority; §2.3/§2.4).
 - `foundation.md`: CFG-17 service binary/DLL search-path hijack (fully-qualified
   paths, no user-writable CWD); CFG-18 watcher overflow silently drops coverage
   (dirty-root rescan); CFG-19 service identity over-privileged (virtual service
   account); CFG-20 crash-loop self-DoS.
 - `quarantine.md` / `detection`: Q-19 auto-quarantine on false positive (mitigated
-  by "no auto-quarantine" default). 
+  by "no auto-quarantine" default). Q-16 (quarantine of non-malicious/heuristic
+  results) remains enforced over IPC by server-side re-validation (§2.4). 
 - `parsers.md`: PAR-17 IPC message parser (fuzzed, bounded); PAR-18 parser
   memory-corruption/RCE escalates to SYSTEM when scanning runs in-process in the
   service (mitigation: §6.3 restricted-token job-object scan-worker process,
