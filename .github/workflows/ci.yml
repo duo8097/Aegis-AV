@@ -175,6 +175,9 @@ jobs:
         # Excludes service_lifecycle (real SCM install/start/stop), which has a dedicated guarded step.
         run: cargo test -p aegis-service --locked -- --ignored --skip service_lifecycle
 
+      - name: Build service binary for lifecycle test
+        run: cargo build -p aegis-service --locked --bin aegis-service
+
       - name: Run service lifecycle test (guarded, CI-only)
         # CI-only: intended for a disposable Windows runner. The test itself must use a unique
         # throwaway service name and guarantee cleanup. Do NOT run on developer machines.

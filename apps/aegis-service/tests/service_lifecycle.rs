@@ -27,15 +27,22 @@ fn service_lifecycle_install_start_stop_delete() {
         .as_millis();
     let name = format!("AegisM3Test{nonce}");
     let bin = std::env::current_exe().expect("test exe path");
-    // Use the test binary itself as a harmless stand-in? No - not a real service binary.
-    // Instead use cmd.exe /c timeout as a dummy service would be wrong; we need sc create to point to a real exe.
-    // Use the built aegis-service.exe if present.
-    let svc_exe = bin
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("aegis-service.exe"))
+    // Use the built aegis-service.exe. Prefer cargo-provided env var, then target dir next to test exe.
+    let svc_exe = std::env::var_os("CARGO_BIN_EXE_aegis-service")
+        .map(std::path::PathBuf::from)
         .filter(|p| p.exists())
-        .expect("aegis-service.exe must be built next to test binaries");
+        .or_else(|| {
+            bin.parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("aegis-service.exe"))
+                .filter(|p| p.exists())
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "aegis-service.exe must be built (looked next to test exe: {} and CARGO_BIN_EXE_aegis-service)",
+                bin.display()
+            )
+        });
 
     let sc = |args: &[&str]| -> std::process::Output {
         Command::new("sc.exe").args(args).output().expect("sc.exe")
