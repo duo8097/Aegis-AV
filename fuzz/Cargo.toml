@@ -30,6 +30,9 @@ path = "../crates/aegis-scanner"
 [dependencies.aegis-signatures]
 path = "../crates/aegis-signatures"
 
+[dependencies.aegis-service]
+path = "../apps/aegis-service"
+
 # Separate workspace: fuzz targets build with cargo-fuzz on nightly and must
 # not become members of the main workspace.
 [workspace]
@@ -100,6 +103,20 @@ bench = false
 [[bin]]
 name = "yara_scan"
 path = "fuzz_targets/yara_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_message"
+path = "fuzz_targets/ipc_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scan_worker_message"
+path = "fuzz_targets/scan_worker_message.rs"
 test = false
 doc = false
 bench = false

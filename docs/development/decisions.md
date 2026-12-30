@@ -336,3 +336,102 @@ poisoned, relative or UNC.
 - IPC authentication mechanism for the service (M3/M5).
 - Replace the M2 `icacls` provisioning with `SetNamedSecurityInfoW` in
   `aegis-common::win32` (removes a process spawn and a TOCTOU window).
+
+## ADR-024: M3 service identity is LocalSystem with compensating controls
+
+Decision (project owner, 2026-12-30, D-1): the M3 background service runs as
+`LocalSystem`. A plain `NT SERVICE\AegisService` virtual account cannot pass the
+M2 private-directory verifier as-is and cannot read arbitrary scan targets or
+delete/move originals for quarantine without `SeBackupPrivilege` /
+`SeRestorePrivilege` (file-access-equivalent to SYSTEM). The long-term hardening
+target is `NT SERVICE\AegisService` plus narrowly scoped, operation-bounded
+SeBackup/SeRestore and a service-SID allow-list extension.
+
+Why: M3 requires background scan/quarantine access across user-writable
+locations, while preserving the M2 fail-closed data-dir ACL model. LocalSystem is
+the honest, working default.
+
+Consequences: LocalSystem is treated as necessary but constrained. Compensating
+controls are mandatory: restrictive service DACL, no client impersonation,
+strict IPC authz, `data_dir` ACL verification at startup (fail closed),
+fully-qualified system paths / no user-writable DLL search, `unsafe` confined to
+`aegis-common::win32`, no network listeners, no auto-quarantine by default, and
+crash-loop safe mode. Privilege separation is not claimed for M3.
+
+## ADR-025: IPC is a versioned, authenticated named-pipe protocol
+
+Decision (project owner, 2026-12-30, D-2/D-3/D-4): service IPC uses one
+length-prefixed JSON named-pipe protocol (`deny_unknown_fields`, strict size
+caps). The pipe is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and
+`PIPE_REJECT_REMOTE_CLIENTS`; the server refuses to start if the name is taken.
+Pipe DACL is deny-by-default and admin-only in M3. The server authenticates the
+client connection (SID/integrity/elevation/session) and binds authorization to
+the connection token per request; the client verifies the server process/image.
+No client impersonation for filesystem actions. Message integrity relies on pipe
+DACL + identity verification (no custom per-message crypto in M3).
+
+Why: named pipes are local and squattable; IPC crosses a privilege boundary.
+Simple, bounded, fuzzable framing plus OS identity checks keeps the attack
+surface small.
+
+Consequences: mutating operations require Administrators/SYSTEM and carry
+server-issued opaque IDs (never client-supplied reports/paths as authority).
+Unknown versions/fields/ops are rejected. The decoder/validator must be a pure,
+fuzzed function over bytes.
+
+## ADR-026: On-access detections never auto-quarantine by default
+
+Decision (project owner, 2026-12-30, D-9): user-mode on-access/process-watch
+detections in M3 do not auto-quarantine. They emit an audit record and a
+structured user-facing event, and may recommend quarantine only when the finding
+is eligible under the existing M2 `QuarantineCandidate` rules.
+
+Why: user-mode on-access is racy and cannot block execution; auto-quarantine on a
+false positive can break running applications or the system.
+
+Consequences: quarantine remains an explicit, user-confirmed (or future
+admin-policy) action through the existing M2 path. Any future high-confidence
+auto-quarantine policy requires owner approval, opt-in, and a rollback path.
+
+## ADR-027: Watcher overflow is dirty-marking, never a silent drop
+
+Decision (project owner, 2026-12-30, D-6): file-watcher queues are bounded. On
+overflow the watcher drops the individual event, marks the affected root/volume
+dirty, records audit/health counters, and schedules a bounded reconciliation
+rescan. Producers are never blocked on an unbounded queue.
+
+Why: silent drops create false negatives; blocking or unbounded growth creates
+availability problems.
+
+Consequences: coverage degrades safely under bursts (dirty-root rescan) rather
+than silently. Overflow is observable in audit/status metrics.
+
+## ADR-028: User-mode process monitoring is polling plus watcher-triggered scans
+
+Decision (project owner, 2026-12-30, D-8): M3 process monitoring uses low-rate
+polling (`EnumProcesses`/Toolhelp + image identity) and watcher-triggered scans
+for newly written executables, with no WMI dependency for correctness. It records
+best-effort metadata for audit correlation and never kills/suspends processes.
+
+Why: this gives simple, low-overhead visibility without a driver. It is not a
+claim of real-time blocking.
+
+Consequences: short-lived processes can be missed between polls (documented
+limitation). ETW-based process visibility is planned for M4; minifilter/driver
+blocking remains later.
+
+## ADR-029: Untrusted parsing moves to an isolated scan worker (design now, M3.1)
+
+Decision (project owner, 2026-12-30, D-11): untrusted-file parsing/scanning is
+designed to run in a restricted-token, Job-object-limited scan-worker process.
+The privileged service orchestrates; the worker has no network, receives a
+read-only handle (no path authority), and returns a typed verdict over a bounded,
+versioned IPC message. Interfaces and message schema land in M3; the isolated
+worker implementation is flag-gated in M3.1.
+
+Why: M3 runs as LocalSystem, so an in-process parser RCE is a full-machine
+compromise. Process isolation contains parser memory-corruption/DoS blast radius.
+
+Consequences: worker crash/timeout/oversize/malformed reply is treated as
+`Incomplete/Error`, never clean. The worker does not fix logic/verdict bugs,
+kernel exploits, or TOCTOU before the service captures the handle.

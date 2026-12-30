@@ -1,11 +1,15 @@
 [package]
 name = "aegis-service"
-description = "Background Windows service for Aegis AV (stub, implemented in M3)."
+description = "Background Windows service for Aegis AV."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[lib]
+name = "aegis_service"
+path = "src/lib.rs"
 
 [[bin]]
 name = "aegis-service"
@@ -15,3 +19,16 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+aegis-common = { workspace = true }
+aegis-quarantine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27"
+
