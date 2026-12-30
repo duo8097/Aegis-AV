@@ -15,6 +15,7 @@ pub mod win32_pipe;
 #[cfg(windows)]
 #[allow(unsafe_code)] // ADR-016 extension: Windows SCM service host glue.
 pub mod win32_service;
+pub mod win32_watch;
 
 pub use config::{Config, LogLevel, ServiceConfig};
 pub use detection::{

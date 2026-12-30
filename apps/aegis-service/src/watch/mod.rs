@@ -6,6 +6,10 @@
 
 pub mod debounce;
 pub mod source;
+#[cfg(windows)]
+pub mod windows_source;
 
 pub use debounce::{DebouncedWatcher, DirtyRoot, WatchEvent, WatcherConfig, WatcherOutcome};
 pub use source::{FakeFileEventSource, FileEventSource};
+#[cfg(windows)]
+pub use windows_source::ReadDirectoryChangesSource;

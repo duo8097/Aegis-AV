@@ -164,6 +164,18 @@ impl DebouncedWatcher {
             .collect()
     }
 
+    /// Record an OS-level overflow (e.g. ReadDirectoryChangesW buffer overflow).
+    /// Marks the root dirty; never silent.
+    pub fn push_overflow(&mut self, path: &Path) -> DirtyRoot {
+        let root = Self::root_for(path);
+        let entry = self.dirty.entry(root.clone()).or_insert(0);
+        *entry += 1;
+        DirtyRoot {
+            root,
+            dropped_events: *entry,
+        }
+    }
+
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
@@ -262,5 +274,14 @@ mod tests {
         });
         let out = w.poll(200);
         assert_eq!(out.ready.len(), 2);
+    }
+
+    #[test]
+    fn os_overflow_marks_dirty_root() {
+        let mut w = DebouncedWatcher::new(cfg());
+        let d = w.push_overflow(Path::new("C:\\Users\\x\\file.txt"));
+        assert_eq!(d.root, PathBuf::from("C:\\"));
+        let out = w.poll(0);
+        assert!(out.overflow.is_some());
     }
 }

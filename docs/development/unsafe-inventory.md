@@ -4,8 +4,9 @@ All `unsafe` code is confined to ADR-016 allowlisted modules:
 - `crates/aegis-common/src/win32.rs` (pre-existing M0-M2)
 - `crates/aegis-common/src/win32_pipe.rs` (M3 named-pipe transport, ADR-016 extension)
 - `crates/aegis-common/src/win32_service.rs` (M3 SCM host glue, ADR-016 extension)
+- `crates/aegis-common/src/win32_watch.rs` (M3 ReadDirectoryChangesW watcher backend, ADR-016 extension)
 
-Workspace lint remains `unsafe_code = "deny"`; these modules carry explicit `#[allow(unsafe_code)]`.
+Workspace lint remains `unsafe_code = "deny"`; these modules carry explicit `#![allow(unsafe_code)]`.
 
 ## M3 additions (review focus)
 
@@ -29,6 +30,9 @@ Workspace lint remains `unsafe_code = "deny"`; these modules carry explicit `#[a
 | crates/aegis-common/src/win32_service.rs:61-100 | service_main / RegisterServiceCtrlHandlerExW / SetServiceStatus | NUL-terminated name pointer valid for call; handle checked for null; status structs are plain POD. |
 | crates/aegis-common/src/win32_service.rs:108-121 | report_stopped / SetServiceStatus | Uses stored handle only after registration. |
 | crates/aegis-common/src/win32_service.rs:133-149 | StartServiceCtrlDispatcherW | Service table has NUL name/proc terminator; pointers valid for duration of call. |
+
+| crates/aegis-common/src/win32_watch.rs:1 | module-level ADR-016 extension | Only this module contains watcher unsafe; callers use safe API. |
+| crates/aegis-common/src/win32_watch.rs:* | CreateFileW/ReadDirectoryChangesW/OVERLAPPED/WaitForSingleObject/GetOverlappedResult/CancelIoEx | Handles are owned by OwnedHandle; OVERLAPPED lives on stack for duration of call; buffer is valid and sized; cancel+drain on timeout prevents use-after-free of overlapped/buffer. |
 
 ## Pre-existing win32.rs unsafe inventory (M0-M2, unchanged by M3 except module export)
 
