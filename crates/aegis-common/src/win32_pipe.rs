@@ -261,3 +261,51 @@ pub fn create_pipe_server(
         "named pipe server is Windows-only",
     ))
 }
+
+#[cfg(windows)]
+impl PipeServer {
+    #[must_use]
+    pub fn raw_handle_value(&self) -> isize {
+        use std::os::windows::io::AsRawHandle;
+        self.handle.as_raw_handle() as isize
+    }
+}
+
+#[cfg(windows)]
+pub fn read_pipe_frame_from_handle(handle: isize, max_len: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    // Duplicate so we don't close the original.
+    let mut src = std::ptr::null_mut();
+    let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+    let ok = unsafe {
+        windows_sys::Win32::Foundation::DuplicateHandle(
+            process,
+            handle as _,
+            process,
+            &mut src,
+            0,
+            0,
+            windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut f = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(src as _) });
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid frame length",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    f.read_exact(&mut body)?;
+    let mut frame = Vec::with_capacity(4 + len);
+    frame.extend_from_slice(&len_buf);
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}

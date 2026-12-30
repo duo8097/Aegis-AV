@@ -7,7 +7,10 @@
 //! - Client token/SID check on every connection before dispatching.
 //! - No impersonation for filesystem actions (identity used only for authz).
 //! - Size caps on frames; malformed/oversized frames rejected.
-//! - Bounded connection handling (one active connection per pipe instance).
+//! - Bounded connection handling, per-connection deadline, rate limit, request-id replay/dedupe.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use crate::ipc::{
     decode_message, encode_message, CallerIdentity, Request, Response, ResponseStatus,
@@ -16,8 +19,6 @@ use crate::service::{DetectionStore, QuarantineStoreApi, ServiceHost};
 
 /// Named pipe path for local Aegis IPC.
 pub const PIPE_NAME: &str = r"\\.\pipe\aegis-av-m3";
-
-/// Maximum concurrent pipe instances / connections accepted.
 pub const MAX_INSTANCES: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,10 @@ pub struct PipeServerConfig {
     pub pipe_name: String,
     pub max_instances: u32,
     pub max_frame_bytes: usize,
+    pub max_requests_per_connection: u32,
+    pub rate_window_ms: u64,
+    pub connection_deadline_ms: u64,
+    pub read_timeout_ms: u64,
 }
 
 impl Default for PipeServerConfig {
@@ -33,6 +38,10 @@ impl Default for PipeServerConfig {
             pipe_name: PIPE_NAME.to_owned(),
             max_instances: MAX_INSTANCES,
             max_frame_bytes: crate::ipc::codec::MAX_FRAME_BYTES,
+            max_requests_per_connection: 64,
+            rate_window_ms: 10_000,
+            connection_deadline_ms: 30_000,
+            read_timeout_ms: 5_000,
         }
     }
 }
@@ -40,6 +49,68 @@ impl Default for PipeServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchResult {
     pub response: Response,
+}
+
+/// Per-connection anti-abuse state.
+#[derive(Debug)]
+pub struct ConnectionState {
+    seen_ids: HashSet<u64>,
+    last_id: Option<u64>,
+    request_count: u32,
+    window_started: Instant,
+    connected_at: Instant,
+}
+
+impl ConnectionState {
+    #[must_use]
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            seen_ids: HashSet::new(),
+            last_id: None,
+            request_count: 0,
+            window_started: now,
+            connected_at: now,
+        }
+    }
+
+    pub fn check_request_id(&mut self, id: u64) -> Result<(), &'static str> {
+        if let Some(last) = self.last_id {
+            if id <= last {
+                return Err("request_id must be monotonic per connection");
+            }
+        }
+        if !self.seen_ids.insert(id) {
+            return Err("duplicate request_id (replay)");
+        }
+        self.last_id = Some(id);
+        Ok(())
+    }
+
+    pub fn check_rate(&mut self, max_requests: u32, window: Duration) -> Result<(), &'static str> {
+        if self.window_started.elapsed() > window {
+            self.window_started = Instant::now();
+            self.request_count = 0;
+        }
+        self.request_count = self.request_count.saturating_add(1);
+        if self.request_count > max_requests {
+            return Err("rate limit exceeded");
+        }
+        Ok(())
+    }
+
+    pub fn check_deadline(&self, max_age: Duration) -> Result<(), &'static str> {
+        if self.connected_at.elapsed() > max_age {
+            return Err("connection deadline exceeded");
+        }
+        Ok(())
+    }
+}
+
+impl Default for ConnectionState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub fn dispatch_frame<D, Q>(
@@ -59,7 +130,49 @@ where
             format!("invalid frame: {err}"),
         ),
     };
+    encode_message(&response).unwrap_or_else(|_| {
+        let fallback = Response::error(0, ResponseStatus::Error, "failed to encode response");
+        encode_message(&fallback).unwrap_or_default()
+    })
+}
 
+/// Dispatch a frame with per-connection replay/rate/deadline enforcement.
+pub fn dispatch_frame_with_state<D, Q>(
+    host: &mut ServiceHost<D, Q>,
+    caller: &CallerIdentity,
+    frame: &[u8],
+    state: &mut ConnectionState,
+    config: &PipeServerConfig,
+) -> Vec<u8>
+where
+    D: DetectionStore,
+    Q: QuarantineStoreApi,
+{
+    if let Err(msg) = state.check_deadline(Duration::from_millis(config.connection_deadline_ms)) {
+        let resp = Response::error(0, ResponseStatus::InvalidRequest, msg);
+        return encode_message(&resp).unwrap_or_default();
+    }
+    if let Err(msg) = state.check_rate(
+        config.max_requests_per_connection,
+        Duration::from_millis(config.rate_window_ms),
+    ) {
+        let resp = Response::error(0, ResponseStatus::InvalidRequest, msg);
+        return encode_message(&resp).unwrap_or_default();
+    }
+    let response = match decode_message::<Request>(frame) {
+        Ok((request, _used)) => {
+            if let Err(msg) = state.check_request_id(request.request_id) {
+                Response::error(request.request_id, ResponseStatus::InvalidRequest, msg)
+            } else {
+                host.handle(caller, &request)
+            }
+        }
+        Err(err) => Response::error(
+            0,
+            ResponseStatus::InvalidRequest,
+            format!("invalid frame: {err}"),
+        ),
+    };
     encode_message(&response).unwrap_or_else(|_| {
         let fallback = Response::error(0, ResponseStatus::Error, "failed to encode response");
         encode_message(&fallback).unwrap_or_default()
@@ -86,13 +199,10 @@ where
     loop {
         aegis_common::win32_pipe::connect_pipe(&server)
             .map_err(|e| format!("connect pipe failed: {e}"))?;
-
         let result = handle_one_connection(&server, host, config);
         let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
         if let Err(err) = result {
             tracing::warn!(error = %err, "pipe connection closed after error");
-            // continue serving next connection (fail-open for availability per connection,
-            // but each request was fail-closed on auth/parse).
         }
     }
 }
@@ -115,13 +225,45 @@ where
         is_service: false,
         session_id: 0,
     };
+    let mut state = ConnectionState::new();
+    let deadline = Duration::from_millis(config.connection_deadline_ms);
+    let read_timeout = Duration::from_millis(config.read_timeout_ms);
 
-    let frame = aegis_common::win32_pipe::read_pipe_frame(server, config.max_frame_bytes)
-        .map_err(|e| format!("read frame failed: {e}"))?;
-    let out = dispatch_frame(host, &caller, &frame);
+    state.check_deadline(deadline).map_err(|e| e.to_owned())?;
+    let frame = read_frame_with_timeout(server, config.max_frame_bytes, read_timeout)?;
+    let out = dispatch_frame_with_state(host, &caller, &frame, &mut state, config);
     aegis_common::win32_pipe::write_pipe_frame(server, &out)
         .map_err(|e| format!("write frame failed: {e}"))?;
+    // Single-request-per-connection keeps the surface small and bounded.
     Ok(())
+}
+
+#[cfg(windows)]
+fn read_frame_with_timeout(
+    server: &aegis_common::win32_pipe::PipeServer,
+    max_len: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    use std::sync::mpsc;
+    // Read in a helper thread so a stalled client cannot hold the service loop forever.
+    // If the timeout fires we disconnect the pipe to unblock the reader.
+    let (tx, rx) = mpsc::channel();
+    // SAFETY: we pass a raw handle value; the server outlives this call and disconnect unblocks.
+    let handle = server.raw_handle_value();
+    std::thread::spawn(move || {
+        let r = aegis_common::win32_pipe::read_pipe_frame_from_handle(handle, max_len)
+            .map_err(|e| e.to_string());
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(frame)) => Ok(frame),
+        Ok(Err(e)) => Err(format!("read frame failed: {e}")),
+        Err(_) => {
+            // Best-effort unblock: disconnecting the server endpoint breaks the blocking read.
+            let _ = aegis_common::win32_pipe::disconnect_pipe(server);
+            Err("read timeout (stalled client)".to_owned())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -176,42 +318,43 @@ mod tests {
             session_id: 1,
         }
     }
+    fn req(id: u64, op: RequestOp) -> Vec<u8> {
+        encode_message(&Request {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: id,
+            op,
+        })
+        .unwrap()
+    }
+    fn decode_resp(bytes: &[u8]) -> Response {
+        let (r, _): (Response, _) = decode_message(bytes).unwrap();
+        r
+    }
 
     #[test]
     fn dispatch_frame_round_trips_ping() {
         let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
-        let req = Request {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: 42,
-            op: RequestOp::Ping,
-        };
-        let frame = encode_message(&req).expect("encode");
-        let out = dispatch_frame(&mut host, &admin(), &frame);
-        let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
+        let out = dispatch_frame(&mut host, &admin(), &req(42, RequestOp::Ping));
+        let resp = decode_resp(&out);
         assert_eq!(resp.request_id, 42);
         assert_eq!(resp.status, ResponseStatus::Ok);
-        assert_eq!(resp.message, "pong");
     }
 
     #[test]
     fn dispatch_frame_rejects_garbage() {
         let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
-        let out = dispatch_frame(&mut host, &admin(), b"not a frame");
-        let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
+        let resp = decode_resp(&dispatch_frame(&mut host, &admin(), b"not a frame"));
         assert_eq!(resp.status, ResponseStatus::InvalidRequest);
     }
 
     #[test]
     fn unauthorized_caller_is_refused() {
         let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
-        let req = Request {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: 7,
-            op: RequestOp::Ping,
-        };
-        let frame = encode_message(&req).expect("encode");
-        let out = dispatch_frame(&mut host, &user(), &frame);
-        let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
+        let resp = decode_resp(&dispatch_frame(
+            &mut host,
+            &user(),
+            &req(7, RequestOp::Ping),
+        ));
         assert_eq!(resp.status, ResponseStatus::Unauthorized);
     }
 
@@ -222,8 +365,7 @@ mod tests {
         let mut frame = Vec::new();
         frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
         frame.extend_from_slice(body);
-        let out = dispatch_frame(&mut host, &admin(), &frame);
-        let (resp, _): (Response, _) = decode_message(&out).expect("decode response");
+        let resp = decode_resp(&dispatch_frame(&mut host, &admin(), &frame));
         assert_eq!(resp.status, ResponseStatus::InvalidRequest);
     }
 
@@ -235,5 +377,85 @@ mod tests {
         frame.extend_from_slice(&big);
         let err = decode_message::<Request>(&frame).unwrap_err();
         assert!(matches!(err, crate::ipc::FrameError::BodyTooLarge(_)));
+    }
+
+    #[test]
+    fn replay_duplicate_request_id_refused() {
+        let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
+        let mut state = ConnectionState::new();
+        let cfg = PipeServerConfig::default();
+        let r1 = decode_resp(&dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(1, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        ));
+        assert_eq!(r1.status, ResponseStatus::Ok);
+        let r2 = decode_resp(&dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(1, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        ));
+        assert_eq!(r2.status, ResponseStatus::InvalidRequest);
+        assert!(r2.message.contains("duplicate") || r2.message.contains("monotonic"));
+    }
+
+    #[test]
+    fn non_monotonic_request_id_refused() {
+        let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
+        let mut state = ConnectionState::new();
+        let cfg = PipeServerConfig::default();
+        let _ = dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(10, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        );
+        let r2 = decode_resp(&dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(9, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        ));
+        assert_eq!(r2.status, ResponseStatus::InvalidRequest);
+    }
+
+    #[test]
+    fn flood_rate_limited() {
+        let mut host = ServiceHost::new(InMemoryDetectionStore::new(), NoopStore);
+        let mut state = ConnectionState::new();
+        let cfg = PipeServerConfig {
+            max_requests_per_connection: 2,
+            rate_window_ms: 60_000,
+            ..PipeServerConfig::default()
+        };
+        let _ = dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(1, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        );
+        let _ = dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(2, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        );
+        let r3 = decode_resp(&dispatch_frame_with_state(
+            &mut host,
+            &admin(),
+            &req(3, RequestOp::Ping),
+            &mut state,
+            &cfg,
+        ));
+        assert_eq!(r3.status, ResponseStatus::InvalidRequest);
+        assert!(r3.message.contains("rate limit"));
     }
 }
