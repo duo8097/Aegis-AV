@@ -1,6 +1,6 @@
 # REVIEW-M2 fixes (branch `m2`)
 
-Status: complete through round 3. All five groups are committed on `m2`
+Status: complete through round 4. All five groups are committed on `m2`
 (pushed through `bde6fef`); every regression test below was verified to
 fail against the pre-fix code or a neutered fix, as described per group.
 The *CI follow-up* section records the Windows `--ignored` failure on run
@@ -11,8 +11,15 @@ follow-up* section records the second review's findings and their fixes
 `bde6fef..63f0f1c`**. CI run `52321245915` on that push passed MSRV and
 fuzz-smoke but failed one non-ignored Windows test whose ACL setup
 turned out to depend on the runner's ambient temp layout; the *CI run
-52321245915 follow-up* section records the root cause and its fix
-(local, unpushed pending approval).
+52321245915 follow-up* section records the root cause and its fix,
+reviewed in round 4 (PUSH verdict, 0 findings below NIT) and **pushed as
+`63f0f1c..2ee180d`**. CI run `52434913153` on that push ran the
+Windows `--ignored` step for the first time: 5 of the 8 admin-only
+tests passed and 3 failed; the *CI run 52434913153 follow-up* section
+records both root causes, their fixes (local, unpushed pending
+approval) and the upstream fuzz-smoke failure. Round-3/round-4 doc
+findings R3-1, R3-2, R3-3, R3-4 and R4-1 are folded into the sections
+below in the same pass.
 
 ## Findings → commits → regression tests
 
@@ -122,8 +129,10 @@ allowed root the parent must pass `verify_private_path` before any step
 runs (enforced in code since `ed538ad`), so the ACEs lingering
 mid-sequence are exactly SYSTEM and Administrators; the root itself
 bootstraps first and its mid-sequence window inherits from the
-directory above it while the directory is still empty and untrusted —
-and nothing is written into, read from, or trusted of the directory
+directory above it — empty on first provisioning, and on every later
+run a populated root whose children are already private, leaving only
+the root's own listing/create transiently inherited — and nothing is
+written into, read from, or trusted of the directory
 until `apply_private_dacl` and `verify_private_path` have both
 returned `Ok`.
 
@@ -178,13 +187,16 @@ Details:
   root, and the parent fails `verify_private_path`: the error names the
   parent and says it must be provisioned first. Invariant 1 of the
   window-safety doc is scoped to match (children enforced in code; the
-  root bootstraps, its window inherited from the directory above while
-  the directory is still empty and untrusted — R2-1). The two amended
+  root bootstraps, its window inherited from the directory above —
+  empty on first provisioning, a populated root with already-private
+  children on later runs — R2-1/R3-1). The two amended
   tests pass `&root` (one argument each) so they still exercise child
   provisioning; their old permissive-parent premise moved to the new
-  fail-closed test, which also proves `icacls` never ran (the planted
-  child is still not private afterwards) and therefore needs no
-  elevation.
+  fail-closed test, whose asserted refusal error can only be produced
+  before any step runs — that is what proves `icacls` never ran (the
+  child-state assertion alone would not: an unprivileged partial run
+  also ends non-private at `/setowner`) — and the test therefore needs
+  no elevation.
 - **`1e335ee`** — reconciliation deletes only files whose last write is
   older than 15 minutes (`ORPHAN_GRACE_PERIOD`): a concurrent `open`
   can no longer mistake a live capture's `.tmp`, or its publish-window
@@ -239,7 +251,12 @@ can keep **explicit allow ACEs from the ambient temp layout** after
 inheritance removal — the same runner had already proven (run
 `52252367752`) that a *truly* empty DACL does deny a desired-0
 re-open, so the difference is leftover allows, not a check bypass.
-The test therefore asserted an environment-dependent state.
+The test therefore asserted an environment-dependent state. How a
+freshly created directory acquired *explicit* ACEs on the runner was
+not identified (creation-time ACEs are inheritance-flagged and
+`/inheritance:r` strips those); the fix does not depend on the
+mechanism — any explicit allow loses to the later explicit deny, and
+states without an allow already deny (R4-1).
 
 Fix (in the commit carrying this section):
 
@@ -261,6 +278,116 @@ Local validation: `cargo fmt --all --check` exit 0;
 `cargo clippy --workspace --all-targets -- -D warnings` exit 0;
 `cargo test --workspace` exit 0 — **403 passed, 0 failed**; the
 reworked test passes locally.
+
+## CI run 52434913153 follow-up (push of `63f0f1c..2ee180d`)
+
+Job-by-job:
+
+| Job | Result |
+|-----|--------|
+| MSRV (Rust 1.95) | ✅ success |
+| Fuzz smoke (Ubuntu, nightly) | ❌ failure — **upstream**, not this repository (see below) |
+| Build and test (Windows, MSVC) | ❌ failure — `Run tests` ✅ (the `2ee180d` fix held); the `--ignored` step ran **for the first time** and 3 of its tests failed (root causes A and B below) |
+
+**Fuzz smoke — floating-nightly drift in a dependency.** `asn1-rs
+0.7.2` fails to compile with `E0308` ("`if` and `else` have
+incompatible types", `oid.rs:258`). The identical crate version
+compiled green on run `52321245915` with `nightly-2026-12-28`
+(`rustc 1.103.0-nightly, 69d1f356e`) and broke one day later on run
+`52434913153` with `nightly-2026-12-29` (`543beefeb`) — both toolchain
+identities read from the run logs and cross-checked against the
+manifests' `git_commit_hash`; the fuzz job re-resolves its own
+lock (it has none committed, ~354 packages) on every run, and
+`63f0f1c..2ee180d` changed no `fuzz/` file and no lockfile — the
+toolchain moved underneath a transitive dependency this repository
+does not control. Fix: the job is pinned to the exact toolchain that
+last built it green (`nightly-2026-12-28` in `ci.yml`); the check itself is
+unchanged and the pin must be bumped deliberately.
+
+**Windows `--ignored` step — first-ever elevated run.** From the log:
+11 tests across the three binaries, **8 passed, 3 failed**. All 4
+`win32` admin tests passed, including
+`final_dacl_is_exactly_system_and_administrators_and_every_step_stays_reopenable`
+(the first time the four-step pin re-check sequence ever ran on the
+runner); of the 8 admin-only tests, 5 passed
+(`provisioning_clears_explicit_and_inherited_aces`,
+`provisioning_repairs_a_permissive_existing_child`,
+`private_administrator_directory_is_accepted`,
+`read_only_ace_on_a_private_directory_is_rejected`,
+`administrator_account_ace_is_rejected_on_purpose`) and 3 failed:
+
+1. `tests::privileged_runs_accept_detection_sources_in_a_protected_location`
+   — panicked at `main.rs:3010` ("make the file private: … `os error 5`").
+2. `tests::scan_cache_refuses_a_user_owned_database` — panicked at
+   `main.rs:3621` ("private DACL for the database: … `os error 5`").
+3. `tests::audit_verify_refuses_a_user_owned_audit_directory` — panicked
+   at `main.rs:3648` with the success value (`: ()`).
+
+**Root cause A (failures 1 and 2 — a real production defect):**
+`apply_private_dacl` granted `*S-1-5-18:(OI)(CI)F` and
+`*S-1-5-32-544:(OI)(CI)F` regardless of target kind. `(OI)(CI)` ACEs
+apply to a directory and its children — a *file* granted only those
+flags gets no access to itself, so once `/inheritance:r` strips the
+inherited ACEs its effective DACL is empty and the pin's own re-check
+fails with `os error 5` (both failures are files: `signatures.db`,
+`aegis-state.db`). Fix (production code, not a test change): the grant
+step is chosen by target kind — files get the plain full-control grant
+(`*S-1-5-18:F`, `*S-1-5-32-544:F`), directories keep `(OI)(CI)F` so
+children inherit. The final state is identical for both kinds (owner
+`S-1-5-32-544`, exactly the two explicit full-control ACEs —
+`assert_final_private_state` asserts the mask either way), so no
+assertion changed. Regression: new admin-only test
+`a_private_dacl_on_a_file_stays_reopenable_and_exact` fails before the
+fix inside `apply_private_dacl` with `os error 5`.
+
+**Root cause B (failure 3 — a false test premise, no production
+defect):** the test's premise "created after provisioning … keeps the
+creating user as owner" is false on an elevated runner: Windows stamps
+a new object with the token's default owner, and for a member of the
+Administrators group that owner is the *group*
+(`BUILTIN\Administrators`), not the user (Microsoft, "How Owners Are
+Assigned and Changed"). The planted directory therefore verified as
+private and `run_audit_verify` correctly returned `Ok(())` — while a
+standard user's plant (the real threat model) carries an untrusted
+token-owner SID and is still refused. Fix (test setup only): plant the
+foreign owner explicitly (`/setowner *S-1-5-32-545`, the same
+`plant_icacls` its sibling `scan_cache_refuses_a_user_owned_database`
+already uses) and assert the premise with
+`verify_private_path(...).expect_err(...)` so it cannot drift silently
+again; the production assertions (`expect_err` + "still not private",
+walk → verify fails → reset-only repair cannot change the owner →
+`Err 1931`) are unchanged. `provisioning_repairs_a_permissive_existing_child`
+passes because it provisions its target directly (`restrict_directory_acl`
+→ `apply_private_dacl` sets the owner), not via the walk's reset-only
+repair.
+
+**Doc findings folded into this pass** (round 3/round 4, non-blocking):
+R3-1 (root-window wording scoped to first provisioning vs re-provisioning,
+`win32.rs` invariant + both mentions here), R3-2 (the fail-closed test's
+"icacls never ran" is proven by the asserted pre-step refusal, not by the
+child state), R3-3 (`reset_path_acl` documents why it needs no
+parent-private precondition), R3-4 (the orphan grace period is a
+wall-clock heuristic; a >15-min stalled capture fails honestly with the
+original retained — `store.rs` doc), R4-1 (the explicit-ACE provenance
+caveat above).
+
+**Local validation** (this machine, no elevation):
+`cargo fmt --all -- --check` exit 0; `cargo clippy --workspace
+--all-targets --locked -- -D warnings` exit 0; `cargo test
+--workspace --locked` exit 0 — **403 passed, 0 failed** (the new
+admin test is `#[ignore]`d, so the non-ignored count is unchanged;
+the `aegis-common` suite now reports 5 ignored instead of 4). The new
+file-grant test without elevation fails only at the elevated
+`/setowner` step ("This security ID may not be assigned as the
+owner") — `/reset` and the plain-`F` grant already complete under the
+mutation pin with every pin re-check passing — and
+`audit_verify_refuses_a_user_owned_audit_directory` without elevation
+fails at the initial `ensure_private_directory` (`/setowner`), before
+the new plant; both are the expected-without-elevation results of the
+other admin tests. Their fail-before/pass-after proof is the elevated
+CI `--ignored` step: fail-before observed on run `52434913153` at
+`main.rs:3010`/`:3621` (the same `apply_private_dacl`-on-a-file path)
+and `:3648` (the unplanted premise).
 
 ## Verification runs
 

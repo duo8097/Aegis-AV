@@ -1089,6 +1089,12 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Orphans whose last write is older than this are deleted at open;
 /// fresher ones are left alone because a live capture in another process
 /// may still own them (see `reconcile_orphan_objects`).
+///
+/// The bound is deliberately a wall-clock heuristic: a capture stalled
+/// longer than the grace period (a wedged reader, a system suspend past
+/// 15 minutes) has its unreferenced `.tmp`/`.bin` reaped, but the reap
+/// never touches the original file — the publish rename then fails, the
+/// capture errors out honestly and the evidence is retained.
 const ORPHAN_GRACE_PERIOD: Duration = Duration::from_secs(15 * 60);
 
 fn unix_now() -> i64 {
