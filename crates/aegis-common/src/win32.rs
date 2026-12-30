@@ -1029,8 +1029,12 @@ mod platform {
     ///   linger mid-sequence are exactly SYSTEM and Administrators, never
     ///   wider than the final state. The root itself (`allowed_root ==
     ///   path`, or no allowed root) bootstraps before any child; its
-    ///   mid-sequence window inherits from the directory above it while the
-    ///   directory is still empty and untrusted (second bullet).
+    ///   mid-sequence window inherits from the directory above it. On
+    ///   first provisioning that directory is empty; every later run
+    ///   re-provisions a populated root, so the transiently inherited
+    ///   ACEs can list and create in the root itself — its children
+    ///   already carry their own private DACLs — and whatever is
+    ///   planted there is never trusted (second bullet).
     /// * Nothing is written into, read from, or trusted of the directory
     ///   until this function and `verify_private_path` have both returned
     ///   `Ok`: callers provision the root before any child, and every known
@@ -1073,9 +1077,14 @@ mod platform {
                 })?;
             }
         }
+        // The grant must cover the target itself: (OI)(CI) ACEs apply to a
+        // directory and its future children, but a file granted only (OI)(CI)
+        // gets nothing it can use — once `/inheritance:r` strips the
+        // inherited ACEs its effective DACL is empty, denying even the pin's
+        // own re-check (CI run 52434913153, `os error 5`).
         let steps: &[&[&str]] = &[
             &["/reset", "/Q"],
-            &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+            grant_step(std::fs::metadata(path)?.is_dir()),
             &["/setowner", "*S-1-5-32-544"],
             &["/inheritance:r"],
         ];
@@ -1093,6 +1102,24 @@ mod platform {
         Ok(())
     }
 
+    /// The `icacls /grant:r` step of [`apply_private_dacl`] for a target of
+    /// the given kind.
+    ///
+    /// Directories get `(OI)(CI)` so the private ACEs also cover everything
+    /// created below them. A file has no children, and an ACE carrying only
+    /// inheritance flags grants the file *itself* nothing: after
+    /// `/inheritance:r` removes the inherited ACEs such a file would have an
+    /// empty effective DACL — unreadable even for the pin's own re-check
+    /// (`os error 5`, CI run `52434913153`). Files get the plain
+    /// full-control grant, which covers the file itself.
+    fn grant_step(is_dir: bool) -> &'static [&'static str] {
+        if is_dir {
+            &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]
+        } else {
+            &["/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
+        }
+    }
+
     /// Reset a path's ACL so it inherits from its parent.
     ///
     /// Validates the target like [`apply_private_dacl`], pins the object
@@ -1100,6 +1127,12 @@ mod platform {
     /// the pin without `FILE_SHARE_DELETE` blocks a rename of the path for
     /// the duration of the spawn — and rejects a reparse point immediately
     /// before it.
+    ///
+    /// Unlike [`apply_private_dacl`] this takes no parent-private
+    /// precondition: `/reset` is a single step whose final state *is*
+    /// inheritance from the parent, so the state during the step can
+    /// never be wider than the state after it — and the repair caller
+    /// re-verifies the path with `verify_private_path` afterwards.
     ///
     /// # Errors
     /// Returns `InvalidInput` for an unsafe target, the spawn error, or
@@ -2531,6 +2564,22 @@ mod tests {
             .status()
             .expect("icacls must be available");
         assert!(status.success(), "the DACL must be restorable for cleanup");
+    }
+
+    #[test]
+    #[ignore = "requires administrator rights to set a private DACL; CI runs ignored tests"]
+    fn a_private_dacl_on_a_file_stays_reopenable_and_exact() {
+        // Regression for CI run 52434913153: the grant step used to carry
+        // only (OI)(CI) flags, which cover a directory but grant a file
+        // itself nothing — after `/inheritance:r` stripped the inherited
+        // ACEs the file's effective DACL was empty and the pin's own
+        // re-check failed with `os error 5`.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("signatures.db");
+        std::fs::write(&file, b"placeholder").expect("write the file");
+        apply_private_dacl(&file, None).expect("a file must accept a private DACL");
+        assert_final_private_state(&file);
+        verify_private_path(&file).expect("the production check accepts the provisioned file");
     }
 
     #[test]
