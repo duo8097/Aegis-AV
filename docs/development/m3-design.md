@@ -1,0 +1,619 @@
+# M3 — Background Protection (Design Only)
+
+Status: **design draft for owner review; no implementation code in this PR/branch**.
+Scope: PLAN.md M3 ("Windows Service, file event monitoring, process monitoring,
+scan scheduling, background protection, service recovery"). This document decides
+*how* M3 is built so implementation can be split into small, reviewable changes
+without re-litigating security boundaries.
+
+This is a design, not a commitment to ship every idea in M3. Items marked
+**Deferred** are intentionally outside M3.
+
+## 0. Goals / non-goals
+
+**Goals**
+- A Windows service that runs the existing on-demand scan/quarantine engine in
+  the background, with a local control surface (CLI/UI) over an authenticated
+  named pipe.
+- On-access *notification*: detect suspicious/malicious writes and executions
+  with user-mode signals, record them, and surface them. **No automatic
+  quarantine on access** (see §5).
+- A scheduler for quick/full/custom scans that respects resource budgets.
+- Service recovery that restarts the service without creating a crash loop or a
+  hung, "running but dead" process.
+- Every privileged action auditable, fail-closed for authorization, and
+  fail-open for system availability (never hang the user's file I/O).
+
+**Non-goals (M3)**
+- No kernel minifilter driver, no boot-start ELAM, no WFP callout. (Minifilter
+  is a later milestone; M3 must be honest about the gap.)
+- No ETW-based detection and no AMSI integration (M4 per PLAN.md / threat model).
+- No automatic blocking/quarantine of a file solely because an on-access event
+  saw it. Blocking requires a driver/minifilter; M3 is user-mode.
+- No cloud, no telemetry, no new network listeners.
+- No changes to Defender/Windows Security Center registration (separate, later).
+
+## 1. Service architecture
+
+### 1.1 Process model
+
+- One Windows service, **`AegisService`** (service name) / display "Aegis AV
+  Service", implemented in `apps/aegis-service` (currently a stub). The binary
+  hosts the SCM service control handler, the worker runtime, and the named-pipe
+  IPC endpoint.
+- The service process owns: configuration load/reload, scan scheduler, file
+  watcher, process watcher, scan worker pool, quarantine store access, audit
+  log, and the IPC server. The CLI (`aegis-cli`) becomes a thin IPC client for
+  service operations; it retains direct/offline commands only where safe and
+  explicitly marked (e.g. `config check` parsing, `version`).
+- Single-process, multi-threaded Tokio-free runtime is **not** assumed; prefer a
+  small, explicit thread model (bounded worker pool already exists in the
+  scanner) plus OS primitives (`ReadDirectoryChangesW` overlapped I/O, SCM
+  control events). Rationale: minimal dependency surface for a privileged
+  service. (Decision D-1.)
+
+### 1.2 Service identity (least privilege)
+
+**Decision (default, needs owner confirmation): run as a dedicated virtual
+service account `NT SERVICE\AegisService` with a restricted service SID, not as
+LocalSystem.**
+
+Rationale:
+- Least privilege: the service needs read access to files being scanned, write
+  access only to `data_dir` (quarantine, DB, logs, keys), and the right to
+  open a named pipe and register ETW consumers later — it does not need the
+  whole machine's SYSTEM token.
+- Blast radius: a bug in parsing/scanning runs under a constrained identity,
+  not SYSTEM. This directly supports CFG-1/CFG-2.
+- A virtual service account gets its own SID and per-service profile; ACLs on
+  `data_dir` can grant exactly that SID (plus SYSTEM/Administrators as already
+  required by M2's private-directory verifier). The M2 verifier currently
+  accepts only SYSTEM and the Administrators *group* (ADR-022); **M3 must extend
+  the allow-list to also accept the service's own SID for `data_dir` children it
+  owns**, while keeping "no other principals / owner is trusted principal" as
+  the invariant. (This is a small, explicit code change scheduled for M3; see
+  §9.)
+
+Why not LocalSystem by default:
+- LocalSystem is convenient but violates least privilege and makes any memory
+  corruption in parsers a full-machine compromise. M2 already treats
+  untrusted-file parsing as hostile (PAR-*); running it as SYSTEM magnifies it.
+
+When LocalSystem (or a specific capability) may be required later:
+- A future minifilter/driver install path, or reading some protected system
+  locations not granted to the service SID, may require elevation. That is **not
+  M3**. If a concrete M3 feature is blocked, the design fallback is: grant the
+  specific privilege/right (e.g. `SeBackupPrivilege` only if strictly required,
+  and only while held) rather than switching the whole service to LocalSystem.
+  Any such escalation requires an ADR and owner approval.
+
+Service SID / hardening:
+- Enable `SERVICE_SID_TYPE_UNRESTRICTED` (service SID usable in ACLs).
+- Set a restrictive service DACL (only Administrators can stop/start/configure;
+  users can query status). No unprivileged user may change the service config.
+- `RequiredPrivileges` minimal (empty by default; add only with justification).
+- Run with `NO_CHANGE` start type configured by the installer, not by the
+  service itself.
+
+### 1.3 SCM integration and lifecycle
+
+States: `START_PENDING` → `RUNNING` → (`STOP_PENDING` → `STOPPED`) and
+`PAUSE_PENDING`/`CONTINUE_PENDING` only if pause is supported (see §6; default
+**no** SCM pause — pausing is internal to the resource manager, not SCM-visible,
+to avoid confusing admins).
+
+Startup sequence (fail closed on security, but do not crash-loop blindly):
+1. Register service control handler; report `START_PENDING`.
+2. Load and validate config from a **trusted** path only (ProgramData data dir
+   or an explicit path passed at install, never cwd; reuses M2
+   `verify_trusted_source`). On invalid/untrusted config: log to Windows event
+   log + stderr, report `SERVICE_STOPPED` with a specific Win32 service error,
+   **do not start**. (Fail closed: a privileged service must not run with an
+   attacker-controlled config.)
+3. Open/create `data_dir` structure and verify private ACLs (M2 rules, extended
+   for the service SID). On failure: stop with error (fail closed).
+4. Open audit log (fail closed: M2 invariant — no privileged action without a
+   durable audit record path).
+5. Open scan cache / quarantine DB read-write handles owned by the service.
+6. Start IPC server (pipe created with restrictive DACL before accepting).
+7. Start scheduler and watchers.
+8. Report `RUNNING`.
+
+Shutdown sequence (clean, bounded):
+- On `SERVICE_CONTROL_STOP`/`SHUTDOWN`/`PRESHUTDOWN`: report `STOP_PENDING`,
+  stop accepting new IPC requests, stop watchers, cancel scheduled scans not yet
+  started, drain in-flight scan jobs with a bounded grace period (default 15 s,
+  configurable, capped), flush audit log, close handles, report `STOPPED`.
+- In-flight scans are cooperative-cancellation aware (scanner already supports
+  bounded work units); a scan that does not stop within the grace period is
+  abandoned and recorded as `Incomplete/Cancelled` in the audit log — never
+  block shutdown indefinitely.
+
+### 1.4 Recovery / crash-loop behavior
+
+SCM recovery actions (configured by installer, documented here):
+- First failure: restart after 5 s.
+- Second failure: restart after 30 s.
+- Subsequent failures: restart after 60 s.
+- Reset failure count after 24 h.
+- "Enable actions for stops with errors" = enabled, but the service must
+  distinguish *clean stop* (exit 0 / no-error stop) from *crash*; config/ACL
+  validation failures that are not transient should stop cleanly with a clear
+  event-log message (no crash loop).
+
+Crash-loop guard (in-service):
+- Record `last_start`/`last_clean_stop` in a small state file under `data_dir`
+  (authenticated by existing private-dir rules). If the service starts and exits
+  uncleanly N times within M minutes (default N=3, M=10), switch to "safe mode":
+  start IPC + audit only, **disable watchers and scheduled scans**, surface a
+  health alert. This prevents a bad watcher trigger from thrashing the machine.
+- Never auto-disable permanently without an admin-visible signal.
+
+### 1.5 Config reload
+
+- Trigger: `SERVICE_CONTROL_PARAMCHANGE` and/or an authenticated IPC `ReloadConfig` (admin-only).
+- Reload is atomic: parse + validate a new config object; on success swap under a
+  lock; on failure keep the old config and return/log a structured error. No
+  partial apply.
+- Reloadable: scan schedules, exclusion list, resource budgets, watcher
+  enable/disable, log level.
+- Not reloadable at runtime (require restart, enforced): `data_dir` (owns DB/keys/quarantine), service identity/bindings. Reject changes with a clear error.
+
+## 2. IPC (named pipe)
+
+This section makes IPC-1..IPC-12 concrete for M3. The threat model
+(`docs/threat-model/ipc.md`) is normative; this is the design.
+
+### 2.1 Transport
+
+- One duplex byte-mode named pipe: `\\.\pipe\AegisService` (final name owned by
+  the installer; constant in code). Server creates the first instance with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` (or equivalent check) and refuses to start if
+  the name is already taken (IPC-1).
+- One connection per client instance; server supports a bounded number of
+  concurrent connections (default 4) with a queue limit; excess refused.
+- All I/O has read/write timeouts (default 5 s for a request header, 30 s for a
+  body / scan-status stream) to defeat slow-loris (IPC-9).
+
+### 2.2 Security descriptor (DACL) and authentication
+
+- Pipe DACL (deny-by-default): allow `NT SERVICE\AegisService` (server) full;
+  allow `BUILTIN\Administrators` connect+read+write; allow `NT AUTHORITY\SYSTEM`
+  connect+read+write. **Do not grant broad `Users`/`Everyone` connect** unless a
+  specific read-only status operation is explicitly approved; default is
+  admin-only for M3 because all meaningful operations are privileged.
+  (Decision D-2 — safest default.)
+- On connect the server verifies the client with `GetNamedPipeClientProcessId`
+  + token inspection (`GetTokenInformation`): SID, integrity level, elevation
+  state, session id. The server binds authorization to the *connection's
+  authenticated token/SID*, not a process name (IPC-2/IPC-10).
+- The client (CLI) verifies the server end before sending sensitive requests:
+  `GetNamedPipeServerProcessId`, then verify the server image is the expected
+  signed Aegis service binary path (best-effort in M3; Authenticode/signature
+  verification is strengthened in M5). Refuse on mismatch (IPC-1/IPC-5).
+- No impersonation of the client for filesystem operations (`ImpersonateNamedPipeClient`
+  is **not** used). The service performs actions under its own restricted
+  identity after an explicit authorization decision (IPC-3 avoided by design).
+
+### 2.3 Authorization matrix (per request, deny by default)
+
+| Operation | Allowed caller | Notes |
+|---|---|---|
+| `Ping` / `GetStatus` (health, version, queue depth) | Administrators, SYSTEM (and the service itself) | read-only; no secrets |
+| `ScanNow` (quick/full/custom) | Administrators, SYSTEM | custom paths canonicalized server-side; exclusion policy applied |
+| `GetScanResult` / event stream | Administrators, SYSTEM | |
+| `Quarantine`, `Restore`, `Purge` | Administrators, SYSTEM | **admin-only**; reuses M2 eligibility + confirmation token semantics |
+| `ReloadConfig` | Administrators, SYSTEM | |
+| `SetSchedule` / policy changes | Administrators, SYSTEM | |
+| any unknown op / unknown version | nobody | reject |
+
+No "run arbitrary command" or "scan arbitrary device path" primitive. Every path
+argument is canonicalized and validated server-side against allowed roots; UNC,
+device namespaces, and protected paths follow M2 rules.
+
+### 2.4 Protocol
+
+- Framing: length-prefixed binary frames (`u32` LE length + payload), max frame
+  1 MiB, max request body 256 KiB (tunable constant). Reject oversized/zero
+  frames before allocation (IPC-7/IPC-9).
+- Encoding: versioned, schema-validated messages. **Preferred default:**
+  `serde`-deserializable structs with `deny_unknown_fields`, encoded as CBOR or
+  JSON with a strict size/shape cap — *but* the exact wire format is an open
+  decision (D-3). Whichever is chosen, the decoder is a pure function over bytes
+  with no I/O and is fuzzed.
+- Envelope: `{ protocol_version: u16, request_id: u64, op: enum, body: ... }`.
+  Responses echo `request_id`. Unknown version/fields/op → typed error, connection
+  kept (unless framing is broken).
+- Replay/idempotency: `request_id` is monotonic per connection; the server
+  rejects duplicates and out-of-window ids. Mutating operations (`Quarantine`/
+  `Restore`/`Purge`/config writes) carry a one-time server-issued nonce or are
+  otherwise made idempotent (restore refuses overwrite, purge is by stable id).
+  (IPC-6.)
+- Integrity/confidentiality: the pipe's DACL + local-OS transport is the primary
+  control. We do **not** add a custom crypto layer in M3 (complexity risk) unless
+  the threat model review demands it; instead we rely on ACL + server/client
+  identity verification. (Decision D-4; recorded.)
+- Errors: typed, no stack traces, no internal paths leaked to non-admin callers
+  (and admins get only safe diagnostics).
+
+### 2.5 Fuzz target
+
+Add `fuzz/fuzz_targets/ipc_message.rs` (name to be confirmed at implementation)
+that feeds arbitrary bytes into the frame decoder + message deserializer +
+request validator and asserts "no panic / no OOM / bounded allocation". This is
+required before enabling the IPC listener by default.
+
+## 3. File monitoring (user mode)
+
+### 3.1 Mechanism
+
+Primary: `ReadDirectoryChangesW` (overlapped I/O, per-volume/directory handle)
+for near-real-time notifications. Secondary enrichment (not required for
+correctness): USN journal query to reconcile missed events after overflow or
+service restart (M3 may ship without USN; see D-5). M4 may add ETW.
+
+The watcher is **user-mode only**. It cannot interpose on opens (no minifilter),
+so it cannot block access — only react after the fact.
+
+### 3.2 Event handling
+
+- Watch for: file create, rename, write/size change, close (when available via
+  USN/handle tracking), and attribute/security changes that matter to exclusion
+  or execution context. Filter out pure-read noise.
+- **Debounce/coalesce** per canonical path: collect events for a quiet window
+  (default 1500 ms, configurable) and collapse to one scan candidate per path.
+  A burst of writes becomes one scan after the last write quiets.
+- **Scan only after the writer closes the file.** Strategy: on write/rename
+  events schedule a probe; before scanning, attempt to open with
+  `FILE_SHARE_READ|FILE_SHARE_DELETE` (no write share) / or wait for a stable
+  size+mtime for two probes. If the file is still exclusively locked, retry with
+  bounded backoff (e.g. 250 ms, 1 s, 2 s, 5 s, max 30 s total) then defer to a
+  "locked files" retry queue (bounded). Never busy-loop.
+- **Canonicalize** the path before policy decisions; resolve reparse
+  points/junctions with the same no-follow rules as M2 scan/walk (do not scan
+  outside the intended root via a link).
+
+### 3.3 Bounded queue and overflow (fail-closed for coverage, fail-open for availability)
+
+- Bounded in-memory queue (capacity by count and by total bytes of path names,
+  defaults e.g. 10_000 items / 16 MiB). When full:
+  - **drop the individual event** (do not grow memory), BUT
+  - **mark the affected root/volume as "dirty — needs rescan"** and record an
+    audit/event-log entry. A background reconciliation scan is scheduled for that
+    root (rate-limited). **Never silently ignore overflow.** (Decision D-6.)
+- The watcher must never block the producer thread on an unbounded queue and must
+  never stall the system.
+
+### 3.4 Feedback-loop prevention
+
+- Never scan paths under `data_dir`, the quarantine store, the log directory, or
+  the service's own binary/config install directory. Maintain a canonicalized
+  "self paths" deny set (reusing/ extending protected-path logic).
+- Ignore events generated *by Aegis itself* where identifiable (e.g. our own
+  process id performing the write) — but do not rely on PID alone for security,
+  only for loop avoidance; the deny set above is the real guard.
+- Do not follow reparse points out of a watched root.
+
+### 3.5 Scope and exclusions
+
+- Default watch set: fixed local NTFS volumes' user-writable areas (user
+  profiles, ProgramData, temp) — not the whole volume by default. Exact default
+  set is an open tuning question (D-7). Admin-configurable.
+- **Network paths and removable media:** off by default. If enabled, apply the
+  same debounce/bounds and a stricter per-source rate limit; never block on a
+  hung network share (all I/O with timeouts). Removable media scanned on
+  insertion can be offered (opt-in) but is not default in M3.
+- Honor M2 exclusion rules (glob/path exclusions) before enqueueing a scan.
+
+## 4. Process monitoring (user mode, honest limits)
+
+### 4.1 Options available without a kernel driver
+
+| Option | What it gives M3 | Limits |
+|---|---|---|
+| **Toolhelp snapshot / `EnumProcesses` + `QueryFullProcessImageName` polling** | Periodic view of running processes and image paths; cheap, simple, no special privileges beyond normal. | Polling only (misses short-lived processes); no command line, no parent, no block capability; TOCTOU on image path. |
+| **WMI `Win32_ProcessStartTrace` / `__InstanceCreationEvent`** | Event-driven process-start notifications. | Higher overhead/latency, can miss events under load, WMI service dependency, not a security boundary. |
+| **`PsSetCreateProcessNotifyRoutineEx` (kernel)** | Reliable, synchronous-ish visibility, can block. | **Requires a signed kernel driver — out of scope for M3.** |
+| **ETW (Microsoft-Windows-Kernel-Process, etc.)** | Rich process/file telemetry, low-level. | **M4 per PLAN.md.** Needs careful consumer security and volume control. |
+| **AMSI** | Script/content inspection integration. | **M4 per PLAN.md.** |
+
+**M3 choice (default): polling-based process inventory + on-demand image scan, at
+a low rate (e.g. every 10 s idle / 30 s active), plus event-driven scans
+triggered by file-watcher "new executable written" events.** No WMI dependency
+required for correctness. (Decision D-8.)
+
+### 4.2 What M3 process monitoring does
+
+- Maintain a bounded cache of seen process image paths + hashes/identities; when
+  a new executable image is observed, enqueue a scan (through the same engine and
+  cache as file scans). Use the M2 scan cache to avoid re-hashing unchanged images.
+- Optionally record process start metadata (pid, image path, parent pid, user
+  SID) for audit correlation — best-effort, not authoritative.
+- Never kill or suspend a process in M3. No injection, no hooking.
+
+### 4.3 Honest limitations (must be documented in code/docs)
+
+- A user-mode poller **will miss** short-lived processes. This is not "real-time
+  protection" against a process that runs and exits between polls.
+- A malicious process can masquerade (path/name) or run from a location that is
+  scanned later; user-mode cannot prevent execution.
+- Without a driver, M3 cannot block process creation, cannot see kernel-only
+  activity, and cannot protect itself from an admin/SYSTEM attacker.
+- These gaps are precisely why ETW (M4) and a minifilter (later) exist on the
+  roadmap; M3 must not claim otherwise.
+
+## 5. Detection policy for on-access/background events
+
+### 5.1 No auto-quarantine on access (default, hard rule for M3)
+
+- An on-access detection **MUST NOT auto-quarantine by default**. It produces:
+  1. an audit-log record (M2 audit chain, append-before-report where applicable),
+  2. a structured event for the UI/CLI, and
+  3. a recommended action (`Quarantine` candidate) only when the finding is
+     M2-eligible (see below).
+- Rationale: on-access is heuristic/racy in user mode (partial reads, locked
+  files, TOCTOU). Auto-quarantine on a false positive can break the system or a
+  running app. Quarantine is a user-confirmed (or admin-policy-confirmed, future)
+  action through the existing M2 path.
+- A future "auto-quarantine on high-confidence known-malicious hash" policy may
+  be considered only with owner approval, explicit opt-in, and a rollback path;
+  **out of scope for M3 default** (D-9).
+
+### 5.2 Reuse M2 eligibility rules
+
+A background/on-access detection may produce a `QuarantineCandidate` only if it
+satisfies the existing M2 type-enforced rules (from
+`crates/aegis-quarantine/src/candidate.rs` / design): malicious verdict,
+signature/hash/YARA-backed evidence as defined, not heuristic-only, not a
+protected system path, path validated/canonicalized, and the file still
+matches the scanned identity at action time. The background path MUST call the
+same constructor/validation — no parallel "almost the same" eligibility logic.
+
+### 5.3 Reporting
+
+- Every detection becomes an audit event with: timestamp, source (`on_access` |
+  `process_watch` | `scheduled_scan` | `manual_scan`), path (sanitized),
+  verdict, engine ids/rule ids, file identity hash, and the action taken
+  (`none`/`recommended_quarantine`/`quarantined_by_user`).
+- Surface to user via IPC status/event stream; CLI `aegis status` / `aegis events`.
+- Detections are never dropped silently; if the event channel is full, increment
+  a dropped-counter metric and write an audit record (see §3.3).
+
+### 5.4 Fail-open vs fail-closed (argued)
+
+| Situation | Mode | Reason |
+|---|---|---|
+| Authorization / IPC client identity / DACL check | **fail closed** | Never perform a privileged action for an unauthenticated/unauthorized caller (IPC-2/4). |
+| Config/ACL/audit-log integrity at startup | **fail closed** | Running privileged with bad config or no audit is worse than not running. |
+| Scan engine error / parser error / timeout on a file | **fail closed for the verdict, fail open for system availability** | Mark the result `Incomplete/Error`, never "clean". But do not block the user's file access and do not hang the watcher. |
+| Watcher queue overflow | **fail closed for coverage** (mark dirty, schedule rescan), **fail open for availability** (drop event, don't block). | Never silently ignore; never OOM/hang. |
+| Quarantine/restore path validation | **fail closed** | M2 invariant. |
+| Service unavailable/crashing | **fail open for user file access** (user-mode watcher cannot block anyway), **fail loud** (event log + health status). | A security service must not make the machine unusable. |
+| Update/signature DB load | **fail closed for trust** (use last-known-good verified DB or refuse to mark clean), **fail open for availability**. | Existing M1/M2 stance. |
+
+## 6. Resource manager
+
+### 6.1 Budgets and knobs (configurable, with safe defaults)
+
+| Resource | Default | Hard cap / note |
+|---|---:|---|
+| Scan worker threads | `min(2, logical_cpus)` background; 1 when on battery | never above configured `scan_workers` (M2 config) |
+| CPU priority | `BELOW_NORMAL_PRIORITY_CLASS` / idle-ish worker threads | never raise above normal automatically |
+| I/O priority | Very Low / background I/O (Windows `SetPriorityClass`/`SetThreadPriority`/IO priority where available) | best-effort; must not starve foreground apps |
+| Per-scan memory budget | honor `config.memory_limit_mb` (M2) | enforced by bounded readers/streaming |
+| Watcher queue | 10_000 items / 16 MiB | drop+mark-dirty on overflow |
+| Max concurrent file scans | = worker count | bounded |
+| Max single-file scan time | 30 s (configurable) | timeout -> Incomplete, never hang |
+| Yield/pause | pause background scans when on battery or system CPU > 85% sustained 30 s (sampled) | resume when below 60% for 30 s |
+
+### 6.2 Measurable targets (PLAN.md §7)
+
+PLAN targets (goals, not guarantees): idle RAM 50–100 MB, idle CPU near 0%,
+average background CPU < 2%, GUI startup < 2 s. M3 adds:
+
+- **Idle (no active scan, watcher quiet):** working set < 80 MB, CPU < 1% avg
+  over 5 min (measure with Performance Counters / `GetProcessTimes` /
+  `QueryProcessCycleTime` + `GetProcessMemoryInfo`).
+- **Active quick scan of a warm cache:** no foreground UI jank; CPU budget
+  respected via priority + worker cap.
+- **Watcher burst (10k events):** queue stays bounded, process memory delta < 50 MB,
+  no unhandled OOM, dirty-root rescan scheduled.
+
+How to measure (test/bench plan, not run on this machine): a perf harness in a
+disposable Windows VM that (a) samples process CPU/RAM at 1 s for 10 min idle,
+(b) runs a quick scan over a synthetic tree, (c) generates a file-churn burst and
+asserts queue/dirty-root counters. Record numbers in `BENCHMARKS.md` (later).
+
+## 7. Self-protection basics (M3) vs M5
+
+**M3 (realistic, user-mode):**
+- Service binary/config/data directories ACL'd to service SID + SYSTEM +
+  Administrators only (extends M2 private-dir model). Deny write to Users.
+- Verify own data dir ACLs at startup (fail closed).
+- Audit log is append-only HMAC-chained (M2) — tamper-evident.
+- Service DACL prevents unprivileged stop/config changes.
+- Do not load DLLs from user-writable paths; use fully-qualified system paths
+  for any helper process (reuses M2 `win32` path discipline).
+- Detect obvious tamper of `data_dir` ACL/owner and refuse to operate.
+
+**Deferred to M5 (and/or driver milestones):**
+- Full anti-tamper (block handle opens to service process/threads, registry
+  protection) — requires driver or protected-process/light hardening beyond M3.
+- Signed update enforcement / key management (M5).
+- ETW/AMSI self-protection integrations (M4/M5).
+- Code-signing verification of the on-disk service image on every connect (best-
+  effort in M3, hardened in M5).
+
+## 8. Test plan
+
+### 8.1 Unit / deterministic (runs on dev machine / CI, no elevation)
+
+All watchers/scheduler logic behind traits so they can be faked:
+
+```text
+trait FileEventSource  { fn poll(&mut self) -> Vec<RawEvent>; }   // fake emits scripted events
+trait ProcessSource    { fn snapshot(&self) -> Vec<ProcessInfo>; }
+trait Clock/Sleeper    { now(), sleep() }                          // deterministic time
+trait Scanner          { scan_path(...) }                          // existing engine, mockable
+trait QuarantineApi    { ... }                                     // existing
+```
+
+Tests (temp dirs only, no real ProgramData/registry/services):
+- Debounce/coalesce: N writes -> 1 scan after quiet window; rename coalesced.
+- "Scan after close": locked handle -> deferred retry, then scanned once unlocked.
+- Bounded queue overflow: events dropped BUT dirty-root flag set and rescan
+  scheduled; counter/audit emitted; no panic/OOM.
+- Feedback loop: events under `data_dir`/quarantine/self paths ignored.
+- Exclusion honored before enqueue.
+- Canonicalization/reparse: symlink/junction escaping watched root is not scanned
+  outside root (reuses M2 walk rules).
+- Scheduler: missed-run catch-up policy (run once on start vs skip) is explicit
+  and tested; no double-run.
+- Policy: malicious on-access finding -> audit + event, **no** quarantine call;
+  eligible candidate construction uses M2 `QuarantineCandidate` only.
+- Config reload: valid swap, invalid keeps old, data_dir change rejected.
+- Resource manager: backoff/pause decisions from synthetic CPU/battery signals.
+- IPC message decoder/validator: round-trip valid messages; reject oversized,
+  unknown op/version/fields, bad framing, non-admin op. (Fuzz target required.)
+- Crash-loop counter: N unclean starts -> safe-mode flag.
+
+### 8.2 Integration (local, no elevation, no service install)
+
+- In-process service harness: start components with fake event sources + real
+  scanner over temp dirs; assert end-to-end "file write -> debounce -> scan ->
+  detection event -> audit record" with no quarantine side effect.
+- IPC loopback over a test pipe name in the per-user namespace (not the real
+  service name), with the same framing/ACL-verification code paths that can run
+  unelevated (skip SCM-specific parts).
+- Assert no temp files outside test root (guard style from M2 tests).
+
+### 8.3 VM / CI-runner-only (MUST NOT run on this machine)
+
+These require Windows service install / SCM / real privileges / real watchers and
+must run only in a disposable Windows VM or a dedicated CI runner image that is
+explicitly provisioned for it:
+
+1. Install/start/stop/uninstall the service via SCM; verify status transitions.
+2. Service runs as `NT SERVICE\AegisService` (or chosen identity) with expected
+   SID/privileges — no extra privileges.
+3. SCM recovery actions fire on forced crash; crash-loop safe mode engages after
+   N failures.
+4. Named-pipe DACL: unprivileged user cannot connect / cannot issue admin ops;
+   admin can. (IPC-2.)
+5. Real `ReadDirectoryChangesW` watches a temp dir: create/modify/rename produces
+   exactly one coalesced scan after quiet window.
+6. Overflow under a real event storm sets dirty-root and triggers rescan.
+7. Locked-file retry behaves on a real exclusive handle.
+8. Service clean shutdown drains in-flight scan within grace period.
+9. Config reload via SCM paramchange / IPC.
+10. `data_dir` ACL enforcement with the real service SID present.
+11. Performance sampling (CPU/RAM idle + active) against §6.2 targets.
+
+CI: a dedicated workflow/job, `runs-on: windows-latest` (or self-hosted VM),
+**never** on a developer workstation; guarded by a label/path filter; no
+privileged steps on fork PRs that can exfiltrate secrets (and no secrets needed).
+
+## 9. Threat-model additions (for owner review)
+
+Additions to `docs/threat-model/` when M3 lands:
+
+- `ipc.md`: confirm IPC-1..IPC-12 mapped to §2; add IPC-13 "service crash-loop /
+  hang makes protection unavailable" (mitigation: SCM recovery + safe mode +
+  watchdog) and IPC-14 "config reload race / partial apply" (atomic swap).
+- `foundation.md`: CFG-17 service binary/DLL search-path hijack (fully-qualified
+  paths, no user-writable CWD); CFG-18 watcher overflow silently drops coverage
+  (dirty-root rescan); CFG-19 service identity over-privileged (virtual service
+  account); CFG-20 crash-loop self-DoS.
+- `quarantine.md` / `detection`: Q-19 auto-quarantine on false positive (mitigated
+  by "no auto-quarantine" default). 
+- `parsers.md`: PAR-17 IPC message parser (fuzzed, bounded).
+
+(IDs are provisional until added to the threat-model files.)
+
+## 10. Fuzz targets (M3)
+
+- `ipc_message` (required): frame + decode + validate, bounded alloc.
+- `watcher_path_normalization` (recommended): arbitrary path/rename event
+  sequences -> canonicalization/coalesce decisions never panic, never escape root.
+- `scheduler_cron` (if cron-like syntax is used): parse/next-fire computation.
+
+All fuzz targets follow M2 rules: no real system paths, no `%PROGRAMDATA%`, no
+real malware/EICAR corpus committed; bounded inputs.
+
+## 11. New dependencies (candidates, all need license/MSRV/justification check)
+
+None are approved by this document; each requires an ADR entry and a
+`cargo-deny`/license check before use. MSRV remains 1.95 (workspace).
+
+| Need | Candidate | License | Notes / risk |
+|---|---|---|---|
+| Windows service hosting/control | `windows-service` | MIT/Apache-2.0 | de-facto crate; wraps SCM. Verify MSRV + last release; keep surface minimal. |
+| Windows APIs (SCM, pipe security, priority, IOCTL) | `windows-sys` (already in workspace) | MIT/Apache-2.0 | prefer over `windows` for size/compile; extend feature flags narrowly. |
+| Named-pipe server helpers | hand-rolled over `windows-sys` | n/a | preferred to avoid a heavy async framework; pipe is simple and security-sensitive. |
+| Async runtime | *none* (preferred) / `tokio` | MIT | avoid unless needed; threads + overlapped I/O suffice. Adding tokio is a big dep/compile-cost decision (D-10). |
+| File watching | hand-rolled `ReadDirectoryChangesW` over `windows-sys` | n/a | preferred (full control over overflow semantics). `notify` crate is an option but brings cross-platform abstraction we don't need and less control over overflow; evaluate carefully. |
+
+No GPL/AGPL, no `unsafe` outside `aegis-common::win32` (ADR-016).
+
+## 12. IPC / service ADR list (to write when implementing)
+
+- ADR-024 (proposed): service identity is `NT SERVICE\AegisService` virtual
+  account with restricted service SID; LocalSystem not used by default.
+- ADR-025 (proposed): IPC is a versioned length-prefixed named-pipe protocol,
+  deny-by-default DACL, admin-only in M3, no client impersonation, per-request
+  authorization bound to the connection token.
+- ADR-026 (proposed): on-access detections never auto-quarantine by default;
+  they audit + notify and reuse M2 eligibility for user-confirmed actions.
+- ADR-027 (proposed): watcher overflow drops events but marks the scope dirty
+  and schedules a bounded rescan (never silent drop).
+- ADR-028 (proposed): user-mode process monitoring is polling + watcher-triggered
+  image scans; ETW/AMSI deferred to M4, minifilter later.
+
+## 13. Parallel agent split (non-overlapping file ownership)
+
+Phase 0 (lead, sequential, small): confirm ADRs D-1..D-10, add service identity
+constants + extend private-dir verifier allow-list design, add IPC message
+types/traits (no implementation), add watcher/scheduler traits, add threat-model
+IDs, add Cargo feature flags. Land interfaces first.
+
+| Phase | Owner | Files (exclusive) |
+|---|---|---|
+| A | agent | `apps/aegis-service/src/service.rs` (SCM lifecycle) + `apps/aegis-service/src/main.rs` wiring only |
+| B | agent | `apps/aegis-service/src/ipc/{mod,server,codec}.rs` + `fuzz/fuzz_targets/ipc_message.rs` |
+| C | agent | `apps/aegis-service/src/watch/{mod,dir_watch,debounce}.rs` (no process) |
+| D | agent | `apps/aegis-service/src/watch/process.rs` + process cache |
+| E | agent | `apps/aegis-service/src/scheduler.rs` + resource manager |
+| F | agent | `crates/aegis-common/src/win32.rs` (service-SID allow-list extension, isolated functions) + its tests |
+| G | agent | `apps/aegis-cli` IPC client commands (`status`, `scan --background` wiring) |
+| H | agent | docs/threat-model updates, ADRs, this design doc updates |
+
+Rules: no two agents edit the same file; shared types live in a Phase-0 module;
+integration tests land after A–G merge; VM-only tests in a separate CI job.
+
+## 14. Decisions needing owner approval (numbered)
+
+1. **D-1 Service identity:** `NT SERVICE\AegisService` virtual account (default)
+   vs LocalSystem. (Recommended: virtual account.)
+2. **D-2 IPC audience:** admin-only connections in M3 (default) vs allow
+   authenticated non-admin users read-only status. (Recommended: admin-only.)
+3. **D-3 Wire format:** length-prefixed JSON (`deny_unknown_fields`) vs CBOR vs
+   a custom binary codec. (Recommended: length-prefixed JSON for debuggability,
+   with strict size cap; fuzzed.)
+4. **D-4 IPC integrity layer:** rely on pipe DACL + identity verification only
+   (default) vs add per-message HMAC. (Recommended: DACL-only in M3.)
+5. **D-5 USN journal:** include USN reconciliation in M3 or defer to M3.1.
+   (Recommended: defer; `ReadDirectoryChangesW` + dirty-root rescan first.)
+6. **D-6 Overflow policy:** drop + mark-dirty + rescan (default) vs block
+   producers. (Recommended: drop+mark-dirty; never block.)
+7. **D-7 Default watch scope:** user profiles + ProgramData + temp (default) vs
+   whole fixed volumes. (Recommended: user-writable areas only.)
+8. **D-8 Process monitoring:** polling (+ watcher-triggered image scan) (default)
+   vs WMI events. (Recommended: polling, no WMI dependency.)
+9. **D-9 Auto-quarantine on access:** never by default in M3 (recommended) vs
+   opt-in for high-confidence hash hits. (Recommended: never by default.)
+10. **D-10 Async runtime:** no async runtime / threads + overlapped I/O (default)
+    vs `tokio`. (Recommended: no tokio in M3.)
+
+Safe defaults are stated above; implementation should proceed with the
+recommended default when a decision is non-blocking, and record the choice in an
+ADR.
