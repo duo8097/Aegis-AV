@@ -16,8 +16,12 @@ reviewed in round 4 (PUSH verdict, 0 findings below NIT) and **pushed as
 `63f0f1c..2ee180d`**. CI run `52434913153` on that push ran the
 Windows `--ignored` step for the first time: 5 of the 8 admin-only
 tests passed and 3 failed; the *CI run 52434913153 follow-up* section
-records both root causes, their fixes (local, unpushed pending
-approval) and the upstream fuzz-smoke failure. Round-3/round-4 doc
+records both root causes, their fixes and the upstream fuzz-smoke
+failure — all **pushed as `2ee180d..53e9e17`** (4 commits: the
+file-grant fix, the audit-owner test premise, the fuzz-nightly pin and
+this doc pass) and verified green on CI run `52670489850` (see the
+*CI run 52670489850* section: all three jobs pass, every admin-only
+test passes). Round-3/round-4 doc
 findings R3-1, R3-2, R3-3, R3-4 and R4-1 are folded into the sections
 below in the same pass.
 
@@ -388,6 +392,36 @@ other admin tests. Their fail-before/pass-after proof is the elevated
 CI `--ignored` step: fail-before observed on run `52434913153` at
 `main.rs:3010`/`:3621` (the same `apply_private_dacl`-on-a-file path)
 and `:3648` (the unplanted premise).
+
+## CI run 52670489850 (push of `2ee180d..53e9e17`) — all green
+
+Job-by-job:
+
+| Job | Result |
+|-----|--------|
+| MSRV (Rust 1.95) | ✅ success (1m58s) |
+| Fuzz smoke (Ubuntu, nightly) | ✅ success (6m48s) — the `nightly-2026-12-28` pin reproduces the last green toolchain, so asn1-rs 0.7.2 builds again (only a cosmetic `actions/cache@v4` Node-20 deprecation annotation remains) |
+| Build and test (Windows, MSVC) | ✅ success (8m26s) — fmt ✓, clippy `-D warnings` ✓, `Run tests` ✓, **`Run ignored filesystem tests` green for the first time ever** ✓, `Build workspace` ✓ |
+
+The `--ignored` step ran 24 tests: **24 passed, 0 failed**. All 8
+admin-only tests passed, named from the log:
+
+1. `tests::privileged_runs_accept_detection_sources_in_a_protected_location`
+2. `tests::audit_verify_refuses_a_user_owned_audit_directory`
+3. `tests::scan_cache_refuses_a_user_owned_database`
+4. `tests::provisioning_clears_explicit_and_inherited_aces`
+5. `tests::provisioning_repairs_a_permissive_existing_child`
+6. `win32::tests::private_administrator_directory_is_accepted`
+7. `win32::tests::read_only_ace_on_a_private_directory_is_rejected`
+8. `win32::tests::administrator_account_ace_is_rejected_on_purpose`
+
+plus `win32::tests::a_private_dacl_on_a_file_stays_reopenable_and_exact`
+(the new regression test, first elevated run — root cause A's
+fail-before/pass-after proof),
+`win32::tests::final_dacl_is_exactly_system_and_administrators_and_every_step_stays_reopenable`,
+`symlink_in_an_ancestor_is_rejected`,
+`scan_of_an_excluded_symlink_root_is_incomplete` and the 12
+scan/walk ignored tests. This closes every CI failure recorded above.
 
 ## Verification runs
 
