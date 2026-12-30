@@ -78,7 +78,15 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install nightly Rust
-        uses: dtolnay/rust-toolchain@nightly
+        # Pinned to the exact toolchain that last built the fuzz targets
+        # green (run 52321245915: `nightly-2026-12-28`, rustc commit
+        # 69d1f356e): the floating `nightly` had moved to `543beefeb`
+        # (`nightly-2026-12-29`) by run 52434913153 and broke asn1-rs
+        # 0.7.2 with E0308 — a rustc-side change this repository cannot
+        # influence. Bump deliberately.
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-28
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
