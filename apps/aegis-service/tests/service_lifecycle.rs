@@ -83,6 +83,25 @@ fn service_lifecycle_install_start_stop_delete() {
         panic!("sc query failed: {}", status(&query));
     }
 
+    // Restrict service DACL: only Builtin Administrators and LocalSystem get control; no unprivileged users.
+    let sd = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)";
+    let sdset = sc(&["sdset", &name, sd]);
+    if !sdset.status.success() {
+        cleanup();
+        panic!("sc sdset failed: {}", status(&sdset));
+    }
+    let sdshow = sc(&["sdshow", &name]);
+    let sdout = status(&sdshow);
+    if !sdshow.status.success() || !sdout.contains(";;;BA") || !sdout.contains(";;;SY") {
+        cleanup();
+        panic!("sc sdshow missing restricted DACL: {}", sdout);
+    }
+    // No WD/AU/BU grants (unprivileged) should appear.
+    assert!(
+        !sdout.contains(";;;WD") && !sdout.contains(";;;BU") && !sdout.contains(";;;AU"),
+        "service DACL must not grant Everyone/Users/Authenticated Users: {sdout}"
+    );
+
     // Do not actually start the service here (it would require a real SCM service binary behaving as service).
     // We only validate create/query/delete lifecycle to prove SCM install/remove works. Starting is covered when
     // the binary is service-aware.
