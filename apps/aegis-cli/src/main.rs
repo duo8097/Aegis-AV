@@ -3640,9 +3640,21 @@ mod tests {
         };
         ensure_private_directory(&config.data_dir, &config.data_dir)
             .expect("provision the data directory root");
-        // Created *after* provisioning: it inherits the private DACL but
-        // keeps the creating user as owner, like a standard user's plant.
+        // Created *after* provisioning, so it inherits the private DACL
+        // like a standard user's plant would ...
         std::fs::create_dir_all(config.audit_dir()).expect("create the audit directory");
+        // ... but the owner does not follow from creation here: the test
+        // runs elevated, and Windows stamps a new object with the token's
+        // default owner, which for a member of the Administrators group is
+        // the *group*, not the user (CI run 52434913153: without this
+        // plant the directory verified as private and the refusal never
+        // fired). Plant the foreign owner explicitly — the same way
+        // `scan_cache_refuses_a_user_owned_database` does — and assert the
+        // premise so it cannot drift silently again.
+        plant_icacls(&config.audit_dir(), &["/setowner", "*S-1-5-32-545"])
+            .expect("plant the user owner");
+        aegis_common::win32::verify_private_path(&config.audit_dir())
+            .expect_err("the planted audit directory must start out user-owned");
 
         let error =
             run_audit_verify(&config).expect_err("a user-owned audit directory must be refused");
