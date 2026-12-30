@@ -54,38 +54,36 @@ This is a design, not a commitment to ship every idea in M3. Items marked
 
 ### 1.2 Service identity (least privilege)
 
-**Decision (default, needs owner confirmation): run as a dedicated virtual
-service account `NT SERVICE\AegisService` with a restricted service SID, not as
-LocalSystem.**
+**Decision (default, needs owner confirmation): M3 runs as `LocalSystem` with
+compensating controls, because a least-privilege virtual account cannot satisfy
+the required file-access rights without becoming file-access-equivalent to
+SYSTEM.** The long-term hardening target is `NT SERVICE\AegisService` with
+narrowly scoped backup/restore privileges (see §1.3).
 
-Rationale:
-- Least privilege: the service needs read access to files being scanned, write
-  access only to `data_dir` (quarantine, DB, logs, keys), and the right to
-  open a named pipe and register ETW consumers later — it does not need the
-  whole machine's SYSTEM token.
-- Blast radius: a bug in parsing/scanning runs under a constrained identity,
-  not SYSTEM. This directly supports CFG-1/CFG-2.
-- A virtual service account gets its own SID and per-service profile; ACLs on
-  `data_dir` can grant exactly that SID (plus SYSTEM/Administrators as already
-  required by M2's private-directory verifier). The M2 verifier currently
-  accepts only SYSTEM and the Administrators *group* (ADR-022); **M3 must extend
-  the allow-list to also accept the service's own SID for `data_dir` children it
-  owns**, while keeping "no other principals / owner is trusted principal" as
-  the invariant. (This is a small, explicit code change scheduled for M3; see
-  §9.)
+Rationale (why not a plain virtual service account for M3):
+- The service must read arbitrary scan targets and delete/move originals for
+  quarantine (§1.3b). A plain `NT SERVICE\AegisService` virtual account lacks
+  those rights; granting `SeBackupPrivilege`/`SeRestorePrivilege` makes it
+  file-access-equivalent to SYSTEM anyway.
+- The M2 private-dir verifier currently allows only SYSTEM and the Administrators
+  group (ADR-022); a service SID would also require a verifier/provisioner
+  extension (§1.3a). Running as LocalSystem is consistent with the existing
+  verifier.
 
-Why not LocalSystem by default:
-- LocalSystem is convenient but violates least privilege and makes any memory
-  corruption in parsers a full-machine compromise. M2 already treats
-  untrusted-file parsing as hostile (PAR-*); running it as SYSTEM magnifies it.
+Why LocalSystem is acceptable only with compensating controls:
+- LocalSystem is the highest-privilege local identity; a memory-corruption bug
+  in parsing/scanning becomes a full-machine compromise. M3 therefore treats
+  LocalSystem as *necessary but constrained* and requires the compensating
+  controls listed in §1.3 (restricted service DACL, no client impersonation,
+  strict IPC authz, data-dir ACL verification, fully-qualified paths, no
+  user-writable DLL search, `unsafe` confined to `win32`, no network listeners,
+  no auto-quarantine by default, crash-loop safe mode).
 
-When LocalSystem (or a specific capability) may be required later:
-- A future minifilter/driver install path, or reading some protected system
-  locations not granted to the service SID, may require elevation. That is **not
-  M3**. If a concrete M3 feature is blocked, the design fallback is: grant the
-  specific privilege/right (e.g. `SeBackupPrivilege` only if strictly required,
-  and only while held) rather than switching the whole service to LocalSystem.
-  Any such escalation requires an ADR and owner approval.
+Long-term hardening target (post-M3, not an M3 promise):
+- Move to `NT SERVICE\AegisService` + `SeBackupPrivilege`/`SeRestorePrivilege`
+  enabled only around specific scan/quarantine operations (then dropped), plus
+  the narrow service-SID allow-list extension in `win32` for `data_dir`. Record
+  as an ADR/hardening follow-up.
 
 Service SID / hardening:
 - Enable `SERVICE_SID_TYPE_UNRESTRICTED` (service SID usable in ACLs).
@@ -95,7 +93,110 @@ Service SID / hardening:
 - Run with `NO_CHANGE` start type configured by the installer, not by the
   service itself.
 
-### 1.3 SCM integration and lifecycle
+### 1.3 Service identity vs M2 ACL verifier and file access (honest answer)
+
+This resolves the open tension between §1.2 (least-privilege service account)
+and the M2 private-directory model.
+
+#### (a) Passing the M2 private-directory ACL verifier
+
+The M2 verifier (`crates/aegis-common/src/win32.rs::verify_private_path`,
+`ensure_private_directory`; ADR-022) accepts **only** `NT AUTHORITY\SYSTEM`
+(`S-1-5-18`) and `BUILTIN\Administrators` (`S-1-5-32-544`) as the owner and as
+the only principals that may hold write access. Every other SID is rejected.
+
+`NT SERVICE\AegisService` is a **different** SID (a per-service virtual-account
+SID, `S-1-5-80-...`, not SYSTEM and not the Administrators group). Therefore:
+
+- As written, the service **cannot pass** the current verifier as owner of
+  `data_dir` children, and any ACE granting the service SID write access would be
+  rejected by the verifier.
+- The service also **cannot provision** directories with the current
+  `ensure_private_directory` path as-is, because that path enforces the same
+  allow-list.
+
+Options (explicit):
+1. **Extend the verifier/provisioner (least-privilege path).** Add the exact
+   Aegis service SID as a third allowed principal (and allow it as owner) for the
+   Aegis `data_dir` tree only, while keeping "no other principals / owner is a
+   trusted principal" invariant. This is a small, isolated change in
+   `aegis-common::win32` (per the Phase-0/F split) plus an ADR update. It keeps
+   the service non-SYSTEM. *Recommended if the service identity stays a virtual
+   account.*
+2. **Run as LocalSystem.** SYSTEM already passes the existing verifier; no
+   verifier change needed. This gives up least-privilege identity (see below).
+
+**Conclusion for (a):** `NT SERVICE\AegisService` cannot pass the M2 verifier
+today. Either extend the allow-list narrowly for the service SID (code+ADR), or
+use SYSTEM.
+
+#### (b) Reading arbitrary files for scanning and deleting originals for quarantine
+
+Scanning needs to read target files across the system; quarantine needs to open/
+move/delete the original in its source location (user/profile/temp locations).
+
+- A plain `NT SERVICE\AegisService` virtual account has **no special filesystem
+  rights** beyond what file ACLs grant it. It cannot read files ACL'd only to
+  another user (or only to SYSTEM/Admins), and it cannot delete/move user files
+  whose ACLs do not grant it access. Therefore it **cannot** scan arbitrary files
+  or quarantine originals in arbitrary user-writable locations.
+- Granting `SeBackupPrivilege` (read bypass) and `SeRestorePrivilege`
+  (write/delete bypass) makes the account **file-access equivalent to SYSTEM**
+  for DACL purposes (SeRestore in particular is powerful). That is not "less
+  powerful than SYSTEM" for file access; it is narrowly scoped but still
+  extremely powerful.
+- Running as **LocalSystem** gives full local file access and passes (a) with no
+  code change, but is the highest-privilege local identity.
+
+**Honest conclusion for (b):** the service **cannot** both (i) read arbitrary
+files / delete originals for quarantine and (ii) remain "not as powerful as
+SYSTEM" with respect to filesystem access. A least-privilege virtual account is
+insufficient for M3's stated background-scan/quarantine job.
+
+#### Recommended resolution (safe default, owner must approve)
+
+- **Run the service as `LocalSystem` (or `LocalService` is insufficient) for M3**,
+  because M3 requires reading arbitrary scan targets and performing
+  quarantine moves/deletes. This satisfies (a) trivially and makes (b) possible.
+- Do **not** claim the service is least-privilege; document it as a privileged
+  service with compensating controls.
+- Compensating controls (required, not optional):
+  1. **Minimal privileges in the token** — drop/disable everything not required;
+     do not hold `SeDebugPrivilege`, `SeTcbPrivilege`, etc.; enable
+     `SeBackupPrivilege`/`SeRestorePrivilege` only around the specific
+     scan/quarantine operation if we later move to a service account, otherwise
+     N/A under SYSTEM but keep the "least privilege set" discipline.
+  2. **Restricted service DACL** — only Administrators can
+     start/stop/configure/delete the service; unprivileged users cannot.
+  3. **No client impersonation** for filesystem actions (IPC §2.2) — eliminates
+     confused-deputy token abuse.
+  4. **Strict IPC authz + pipe DACL** — admin-only mutating operations (§2.2/2.3).
+  5. **Data-dir ACL verification at startup (fail closed)** and M2
+     path/canonicalization/quarantine-eligibility invariants preserved.
+  6. **Fully-qualified system paths / no user-writable DLL search** (CFG-17).
+  7. **`unsafe` confined to `aegis-common::win32`** (ADR-016); parser/format code
+     stays safe Rust; fuzzing on IPC/paths.
+  8. **Service SID enabled** (for auditing/ACL targeting) even when running as
+     SYSTEM; write-protect service binary/config dirs (Administrators+SYSTEM).
+  9. **Crash-loop safe mode** (§1.4) to limit blast radius of a buggy privileged
+   process.
+  10. **No network listeners; no shelling out to user-controlled paths; no
+      auto-quarantine by default** (limits what a compromised/buggy service can
+      do).
+
+- **Future (post-M3, preferred long-term):** move to `NT SERVICE\AegisService`
+  + `SeBackupPrivilege`/`SeRestorePrivilege` enabled only for bounded scan/quarantine
+  operations (and drop immediately after), plus the (a) verifier allow-list
+  extension for the service SID on `data_dir`. This reduces steady-state power
+  but is still file-access-strong; it requires careful token-handle design and is
+  not "free". Record as an M5/hardening follow-up, not an M3 promise.
+
+This updates the recommendation in §1.2 / D-1: for M3 the safe, honest choice is
+**LocalSystem with compensating controls**; the virtual-service-account option
+remains the long-term hardening target but is **not sufficient for (b) without
+backup/restore privileges**.
+
+### 1.4 SCM integration and lifecycle
 
 States: `START_PENDING` → `RUNNING` → (`STOP_PENDING` → `STOPPED`) and
 `PAUSE_PENDING`/`CONTINUE_PENDING` only if pause is supported (see §6; default
@@ -557,8 +658,13 @@ No GPL/AGPL, no `unsafe` outside `aegis-common::win32` (ADR-016).
 
 ## 12. IPC / service ADR list (to write when implementing)
 
-- ADR-024 (proposed): service identity is `NT SERVICE\AegisService` virtual
-  account with restricted service SID; LocalSystem not used by default.
+- ADR-024 (proposed): M3 service identity is `LocalSystem` (required for
+  arbitrary scan/quarantine file access; a plain virtual account cannot pass the
+  M2 ACL verifier as-is and cannot access arbitrary files without
+  SeBackup/SeRestore = file-access-equivalent to SYSTEM). Compensating controls
+  are mandatory (§1.3). Long-term hardening target: `NT SERVICE\AegisService` +
+  narrowly scoped/operation-bounded SeBackup+SeRestore + service-SID allow-list
+  extension.
 - ADR-025 (proposed): IPC is a versioned length-prefixed named-pipe protocol,
   deny-by-default DACL, admin-only in M3, no client impersonation, per-request
   authorization bound to the connection token.
@@ -592,8 +698,11 @@ integration tests land after A–G merge; VM-only tests in a separate CI job.
 
 ## 14. Decisions needing owner approval (numbered)
 
-1. **D-1 Service identity:** `NT SERVICE\AegisService` virtual account (default)
-   vs LocalSystem. (Recommended: virtual account.)
+1. **D-1 Service identity:** `LocalSystem` for M3 (default, required by §1.3a/b)
+   vs `NT SERVICE\AegisService` + SeBackup/SeRestore (file-access-equivalent) vs
+   plain virtual account (insufficient for (b)). (Recommended: LocalSystem for M3
+   with compensating controls; virtual account + bounded privileges as post-M3
+   hardening.)
 2. **D-2 IPC audience:** admin-only connections in M3 (default) vs allow
    authenticated non-admin users read-only status. (Recommended: admin-only.)
 3. **D-3 Wire format:** length-prefixed JSON (`deny_unknown_fields`) vs CBOR vs
