@@ -44,7 +44,8 @@ jobs:
         # deny the setup; running them here turns such a denial into a failure.
         # --no-fail-fast reports every admin-only test instead of hiding the
         # rest behind the first failure.
-        run: cargo test --workspace --locked --no-fail-fast -- --ignored
+        # Excludes service_lifecycle (real SCM install/start/stop), which runs only in the guarded M3 job.
+        run: cargo test --workspace --locked --no-fail-fast -- --ignored --skip service_lifecycle
 
       - name: Verify the insecure-directory bypass is absent from release builds
         # The bypass is gated by cfg!(debug_assertions) in source. This step
@@ -172,7 +173,7 @@ jobs:
 
       - name: Run ignored aegis-service tests (safe)
         # Excludes service_lifecycle (real SCM install/start/stop), which has a dedicated guarded step.
-        run: cargo test -p aegis-service --locked -- --ignored --skip service_lifecycle --no-fail-fast
+        run: cargo test -p aegis-service --locked -- --ignored --skip service_lifecycle
 
       - name: Run service lifecycle test (guarded, CI-only)
         # CI-only: intended for a disposable Windows runner. The test itself must use a unique
