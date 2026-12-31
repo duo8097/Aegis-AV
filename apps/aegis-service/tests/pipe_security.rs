@@ -237,29 +237,17 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
 #[ignore = "CI-only: real named pipe DACL non-admin token test; requires Windows admin runner"]
 fn real_pipe_dacl_denies_non_admin_token() {
     let name = format!(r"\\.\pipe\aegis-m3-dacl-{}", std::process::id());
-    let server = aegis_common::win32_pipe::create_pipe_server(&name, 1, 64 * 1024, 64 * 1024)
+    let _server = aegis_common::win32_pipe::create_pipe_server(&name, 1, 64 * 1024, 64 * 1024)
         .expect("create pipe");
-    let name2 = name.clone();
-    let client = std::thread::spawn(move || {
-        // Create a restricted token that removes admin group and disables max privileges.
-        let token = aegis_common::win32_pipe::create_restricted_non_admin_current_process_token()
-            .expect("create restricted token");
-        aegis_common::win32_pipe::impersonate_token(&token).expect("impersonate");
-        let res = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&name2);
-        let _ = aegis_common::win32_pipe::revert_impersonation();
-        res
-    });
-    // Accept in background so client open can proceed.
-    let srv = std::thread::spawn(move || {
-        let _ = aegis_common::win32_pipe::connect_pipe(&server);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
-    });
-    let res = client.join().unwrap();
-    let _ = srv.join();
+    // No server connect needed: DACL is enforced at CreateFile/open time.
+    let token = aegis_common::win32_pipe::create_restricted_non_admin_current_process_token()
+        .expect("create restricted token");
+    aegis_common::win32_pipe::impersonate_token(&token).expect("impersonate");
+    let res = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&name);
+    let _ = aegis_common::win32_pipe::revert_impersonation();
     match res {
         Err(e) => {
             // Access denied is expected.
