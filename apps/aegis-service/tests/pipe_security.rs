@@ -162,6 +162,9 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
     let host2 = host.clone();
     let srv = std::thread::spawn(move || run_named_pipe_server_concurrent(host2, cfg, stop2));
 
+    // Give server workers time to create pipe instances.
+    std::thread::sleep(Duration::from_millis(200));
+
     // Flood: many clients connect/send valid ping. Some may fail due to bounded instances; none should hang server.
     let ok_count = Arc::new(AtomicUsize::new(0));
     let mut handles = vec![];
@@ -169,13 +172,23 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
         let name = name.clone();
         let ok_count = ok_count.clone();
         handles.push(std::thread::spawn(move || {
-            let mut c = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&name)
-            {
-                Ok(c) => c,
-                Err(_) => return,
+            // Retry briefly to tolerate instance creation / busy races.
+            let mut c = None;
+            for _ in 0..20 {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name)
+                {
+                    Ok(f) => {
+                        c = Some(f);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(30)),
+                }
+            }
+            let Some(mut c) = c else {
+                return;
             };
             let req = format!(
                 r#"{{"protocol_version":1,"request_id":{},"op":{{"type":"ping"}}}}"#,
@@ -198,10 +211,8 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
             if c.read_exact(&mut body).is_err() {
                 return;
             }
-            if String::from_utf8_lossy(&body).contains("\"ok\"")
-                || String::from_utf8_lossy(&body).contains("Pong")
-                || String::from_utf8_lossy(&body).contains("pong")
-            {
+            let body = String::from_utf8_lossy(&body);
+            if body.contains("\"ok\"") || body.contains("Pong") || body.contains("pong") {
                 ok_count.fetch_add(1, Ordering::Relaxed);
             }
         }));
