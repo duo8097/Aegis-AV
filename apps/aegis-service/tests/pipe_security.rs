@@ -211,15 +211,19 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
         let _ = h.join();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    // unblock accept loops on all instances
-    for _ in 0..4 {
-        let _ = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&name);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
+    // Unblock ConnectNamedPipe on all instances: workers may loop back to accept.
+    let name2 = name.clone();
+    let unblock = std::thread::spawn(move || {
+        for _ in 0..60 {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&name2);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
     let _ = srv.join();
+    let _ = unblock.join();
     assert!(
         ok_count.load(Ordering::Relaxed) >= 2,
         "expected at least some successful bounded connections, got {}",
