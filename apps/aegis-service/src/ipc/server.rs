@@ -200,6 +200,7 @@ where
         aegis_common::win32_pipe::connect_pipe(&server)
             .map_err(|e| format!("connect pipe failed: {e}"))?;
         let result = handle_one_connection(&server, host, config);
+        let _ = aegis_common::win32_pipe::flush_pipe(&server);
         let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
         if let Err(err) = result {
             tracing::warn!(error = %err, "pipe connection closed after error");
@@ -307,6 +308,7 @@ where
                     continue;
                 }
                 let res = handle_one_connection_locked(&server, &host, &cfg);
+                let _ = aegis_common::win32_pipe::flush_pipe(&server);
                 let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
                 if let Err(err) = res {
                     eprintln!("[pipe-server] connection error: {err}");
@@ -357,6 +359,10 @@ where
     };
     aegis_common::win32_pipe::write_pipe_frame(server, &out)
         .map_err(|e| format!("write frame failed: {e}"))?;
+    // Give client a bounded window to read response before we disconnect.
+    // Wait for client to close its end (read -> broken pipe/EOF) or timeout; then we disconnect.
+    // This prevents DisconnectNamedPipe from discarding unread response bytes.
+    let _ = read_frame_with_timeout(server, config.max_frame_bytes, Duration::from_millis(200));
     Ok(())
 }
 
@@ -388,6 +394,8 @@ where
     let out = dispatch_frame_with_state(host, &caller, &frame, &mut state, config);
     aegis_common::win32_pipe::write_pipe_frame(server, &out)
         .map_err(|e| format!("write frame failed: {e}"))?;
+    // Bounded drain: wait for client to close/read-complete before disconnecting.
+    let _ = read_frame_with_timeout(server, config.max_frame_bytes, Duration::from_millis(200));
     // Single-request-per-connection keeps the surface small and bounded.
     Ok(())
 }

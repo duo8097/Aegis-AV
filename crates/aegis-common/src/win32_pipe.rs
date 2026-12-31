@@ -138,6 +138,17 @@ pub fn connect_pipe(server: &PipeServer) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+pub fn flush_pipe(server: &PipeServer) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+    let ok = unsafe { FlushFileBuffers(server.handle.as_raw_handle() as _) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn disconnect_pipe(server: &PipeServer) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
