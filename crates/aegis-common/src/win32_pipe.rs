@@ -445,3 +445,19 @@ pub fn revert_impersonation() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(windows)]
+pub fn wait_named_pipe(name: &str, timeout_ms: u32) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    let wide: Vec<u16> = OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

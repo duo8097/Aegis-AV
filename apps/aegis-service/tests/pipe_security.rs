@@ -108,11 +108,13 @@ fn real_pipe_stalled_client_times_out_no_lingering_reader() {
 #[test]
 #[ignore = "CI-only: real named pipe concurrency/flood test; requires Windows admin runner"]
 fn real_pipe_bounded_concurrent_connections_and_flood() {
-    use aegis_service::ipc::server::{run_named_pipe_server_concurrent, PipeServerConfig};
+    use aegis_service::ipc::server::{
+        run_named_pipe_server_concurrent_with_ready, PipeServerConfig,
+    };
     use aegis_service::service::{InMemoryDetectionStore, ServiceHost};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[derive(Debug, Default)]
     struct Noop;
@@ -149,6 +151,7 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
         Noop,
     )));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = Arc::new(AtomicUsize::new(0));
     let cfg = PipeServerConfig {
         pipe_name: name.clone(),
         max_instances: 2,
@@ -160,21 +163,34 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
     };
     let stop2 = stop.clone();
     let host2 = host.clone();
-    let srv = std::thread::spawn(move || run_named_pipe_server_concurrent(host2, cfg, stop2));
+    let ready2 = ready.clone();
+    let srv = std::thread::spawn(move || {
+        run_named_pipe_server_concurrent_with_ready(host2, cfg, stop2, Some(ready2))
+    });
 
-    // Give server workers time to create pipe instances.
-    std::thread::sleep(Duration::from_millis(200));
+    // Deterministic readiness: wait until both instances are created (or timeout).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ready.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "server instances did not become ready; ready={}",
+            ready.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // Flood: many clients connect/send valid ping. Some may fail due to bounded instances; none should hang server.
     let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_samples: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let mut handles = vec![];
     for i in 0..12u64 {
         let name = name.clone();
         let ok_count = ok_count.clone();
+        let err_samples = err_samples.clone();
         handles.push(std::thread::spawn(move || {
-            // Retry briefly to tolerate instance creation / busy races.
+            // Retry with WaitNamedPipe on ERROR_PIPE_BUSY to handle bounded instances.
             let mut c = None;
-            for _ in 0..20 {
+            for _ in 0..40 {
                 match std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -184,7 +200,18 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
                         c = Some(f);
                         break;
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(30)),
+                    Err(e) => {
+                        let code = e.raw_os_error().unwrap_or(0);
+                        if code == 231 {
+                            // ERROR_PIPE_BUSY
+                            let _ = aegis_common::win32_pipe::wait_named_pipe(&name, 200);
+                        }
+                        let mut s = err_samples.lock().unwrap();
+                        if s.len() < 12 {
+                            s.push(format!("open err os={code} kind={:?}", e.kind()));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
             let Some(mut c) = c else {
@@ -216,7 +243,7 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
                 ok_count.fetch_add(1, Ordering::Relaxed);
             }
         }));
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
     for h in handles {
         let _ = h.join();
@@ -235,10 +262,11 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
     });
     let _ = srv.join();
     let _ = unblock.join();
+    let ok = ok_count.load(Ordering::Relaxed);
+    let errs = err_samples.lock().unwrap().clone();
     assert!(
-        ok_count.load(Ordering::Relaxed) >= 2,
-        "expected at least some successful bounded connections, got {}",
-        ok_count.load(Ordering::Relaxed)
+        ok >= 2,
+        "expected at least some successful bounded connections, got {ok}; sample errors: {errs:?}"
     );
 }
 
@@ -277,6 +305,28 @@ fn real_pipe_dacl_denies_non_admin_token() {
     }
 }
 
+/// Squatter/pre-existing pipe name is refused (FILE_FLAG_FIRST_PIPE_INSTANCE).
+#[cfg(windows)]
+#[test]
+#[ignore = "CI-only: real named pipe squatter test; requires Windows"]
+fn real_pipe_squatted_name_refused_at_startup() {
+    let name = format!(r"\\.\pipe\aegis-m3-squat-{}", std::process::id());
+    let _squatter =
+        aegis_common::win32_pipe::create_pipe_server_instance(&name, 1, 64 * 1024, 64 * 1024, true)
+            .expect("squatter creates first instance");
+    let err = match aegis_common::win32_pipe::create_pipe_server(&name, 2, 64 * 1024, 64 * 1024) {
+        Ok(_) => panic!("server must refuse pre-existing pipe name"),
+        Err(e) => e,
+    };
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("already exists")
+            || err.raw_os_error() == Some(183)
+            || err.kind() == std::io::ErrorKind::AddrInUse,
+        "expected name-already-exists refusal, got: {err}"
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 #[ignore = "CI-only: Windows named pipe test"]
@@ -299,5 +349,11 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
 #[test]
 #[ignore = "CI-only: Windows named pipe test"]
 fn real_pipe_dacl_denies_non_admin_token() {
+    eprintln!("windows-only");
+}
+#[cfg(not(windows))]
+#[test]
+#[ignore = "CI-only: Windows named pipe test"]
+fn real_pipe_squatted_name_refused_at_startup() {
     eprintln!("windows-only");
 }

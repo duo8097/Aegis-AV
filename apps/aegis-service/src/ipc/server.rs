@@ -223,6 +223,20 @@ where
     D: DetectionStore + Send + 'static,
     Q: QuarantineStoreApi + Send + 'static,
 {
+    run_named_pipe_server_concurrent_with_ready(host, config, stop, None)
+}
+
+#[cfg(windows)]
+pub fn run_named_pipe_server_concurrent_with_ready<D, Q>(
+    host: std::sync::Arc<std::sync::Mutex<ServiceHost<D, Q>>>,
+    config: PipeServerConfig,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) -> Result<(), String>
+where
+    D: DetectionStore + Send + 'static,
+    Q: QuarantineStoreApi + Send + 'static,
+{
     use std::sync::atomic::Ordering;
     let max = config.max_instances.max(1) as usize;
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
@@ -230,6 +244,7 @@ where
         let host = host.clone();
         let cfg = config.clone();
         let stop = stop.clone();
+        let ready = ready.clone();
         let first = i == 0;
         workers.push(std::thread::spawn(move || {
             let server = match aegis_common::win32_pipe::create_pipe_server_instance(
@@ -245,6 +260,9 @@ where
                     return;
                 }
             };
+            if let Some(r) = &ready {
+                r.fetch_add(1, Ordering::SeqCst);
+            }
             while !stop.load(Ordering::Relaxed) {
                 if let Err(e) = aegis_common::win32_pipe::connect_pipe(&server) {
                     let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
