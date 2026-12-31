@@ -337,6 +337,12 @@ where
     D: DetectionStore,
     Q: QuarantineStoreApi,
 {
+    let mut state = ConnectionState::new();
+    let deadline = Duration::from_millis(config.connection_deadline_ms);
+    let read_timeout = Duration::from_millis(config.read_timeout_ms);
+    state.check_deadline(deadline).map_err(|e| e.to_owned())?;
+    // Read first: ImpersonateNamedPipeClient requires data to have been read from the pipe.
+    let frame = read_frame_with_timeout(server, config.max_frame_bytes, read_timeout)?;
     let identity = aegis_common::win32_pipe::pipe_client_identity(server)
         .map_err(|e| format!("client identity verification failed (fail closed): {e}"))?;
     let caller = CallerIdentity {
@@ -345,11 +351,6 @@ where
         is_service: false,
         session_id: 0,
     };
-    let mut state = ConnectionState::new();
-    let deadline = Duration::from_millis(config.connection_deadline_ms);
-    let read_timeout = Duration::from_millis(config.read_timeout_ms);
-    state.check_deadline(deadline).map_err(|e| e.to_owned())?;
-    let frame = read_frame_with_timeout(server, config.max_frame_bytes, read_timeout)?;
     let out = {
         let mut host = host.lock().map_err(|_| "host lock poisoned".to_owned())?;
         dispatch_frame_with_state(&mut host, &caller, &frame, &mut state, config)
@@ -369,6 +370,13 @@ where
     D: DetectionStore,
     Q: QuarantineStoreApi,
 {
+    let mut state = ConnectionState::new();
+    let deadline = Duration::from_millis(config.connection_deadline_ms);
+    let read_timeout = Duration::from_millis(config.read_timeout_ms);
+
+    state.check_deadline(deadline).map_err(|e| e.to_owned())?;
+    // Read first: ImpersonateNamedPipeClient requires data to have been read from the pipe.
+    let frame = read_frame_with_timeout(server, config.max_frame_bytes, read_timeout)?;
     let identity = aegis_common::win32_pipe::pipe_client_identity(server)
         .map_err(|e| format!("client identity verification failed (fail closed): {e}"))?;
     let caller = CallerIdentity {
@@ -377,12 +385,6 @@ where
         is_service: false,
         session_id: 0,
     };
-    let mut state = ConnectionState::new();
-    let deadline = Duration::from_millis(config.connection_deadline_ms);
-    let read_timeout = Duration::from_millis(config.read_timeout_ms);
-
-    state.check_deadline(deadline).map_err(|e| e.to_owned())?;
-    let frame = read_frame_with_timeout(server, config.max_frame_bytes, read_timeout)?;
     let out = dispatch_frame_with_state(host, &caller, &frame, &mut state, config);
     aegis_common::win32_pipe::write_pipe_frame(server, &out)
         .map_err(|e| format!("write frame failed: {e}"))?;
