@@ -98,7 +98,12 @@ pub fn create_pipe_server_instance(
         return Err(io::Error::last_os_error());
     }
     let last = unsafe { GetLastError() };
-    if last == ERROR_ALREADY_EXISTS {
+    // Anti-squatting: only the first instance carries FILE_FLAG_FIRST_PIPE_INSTANCE.
+    // If that flag is set and the name already existed, treat as refusal. Windows may also
+    // surface ERROR_ACCESS_DENIED via INVALID_HANDLE_VALUE; this covers the ERROR_ALREADY_EXISTS case.
+    // For additional instances of our own pipe, ERROR_ALREADY_EXISTS is expected when a valid
+    // handle is returned (the pipe name exists by design) and must NOT be treated as an error.
+    if first_instance && last == ERROR_ALREADY_EXISTS {
         unsafe {
             let _ = windows_sys::Win32::Foundation::CloseHandle(handle);
         }
