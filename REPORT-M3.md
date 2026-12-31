@@ -31,8 +31,9 @@
 - Run 52767615137 (436ea8c) ✅ all jobs green.
 - Run 52771753246 (d5ac751) ❌ Build and test + M3 service tests failed on `real_pipe_rejects_unauthorized_and_accepts_admin` (OS 1309 impersonation bug).
 - Run 52778842379 (5a426b2) ✅ Build and test (Windows, MSVC) ✅ (7m29s). M3 service tests (Windows) ✅ (1m12s) — 48 passed; `real_pipe_rejects_unauthorized_and_accepts_admin ... ok`; `service_lifecycle_install_start_stop_delete ... ok` (guarded). MSRV (1.95) ✅. Fuzz smoke (Ubuntu, nightly) ✅. **Does NOT include (a)(b)(c) gate tests added after this run.**
-- Run 52863062347 (8b8462f, included b88d631 gate tests) **cancelled/stuck** at 41m: `M3 service tests (Windows)` hung in `Run ignored aegis-service tests (safe)` (flood test unblock insufficient; worker loops back to ConnectNamedPipe). Root cause fixed in `fbd2055` (unblock thread). Run 52786199707 rerun was cancelled by superseding push.
-- Run 52870815905 (fbd2055) **in progress** (step 1 gate evidence target).
+- Run 52863062347 (8b8462f) **cancelled/stuck** at 41m: `M3 service tests (Windows)` hung in `Run ignored aegis-service tests (safe)` (flood test unblock insufficient; worker loops back to ConnectNamedPipe). Root cause fixed in `fbd2055`.
+- Run 52870977092 (e7f8688) **cancelled/stuck** at ~20m: same job hung (DACL test deadlock: server `ConnectNamedPipe` waited forever because DACL-denied client never connected). Root cause fixed in `93cd438` (no server connect needed; DACL enforced at open).
+- Run for `93cd438`: see latest m3 CI run.
 
 ## Missing / exact remaining steps (do in order)
 1. **Finish step 1 gate:** push this commit, wait for CI, and confirm named passing tests: `real_pipe_stalled_client_times_out_no_lingering_reader`, `real_pipe_bounded_concurrent_connections_and_flood`, `real_pipe_dacl_denies_non_admin_token`, plus existing pipe/lifecycle tests. If any fails, fix root cause (no weaken). Document remote-client infeasibility remains (already in threat model).
