@@ -233,22 +233,58 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
             frame.extend_from_slice(&(req.len() as u32).to_le_bytes());
             frame.extend_from_slice(req.as_bytes());
             use std::io::{Read, Write};
-            if c.write_all(&frame).is_err() {
+            if let Err(e) = c.write_all(&frame) {
+                let mut s = err_samples.lock().unwrap();
+                if s.len() < 12 {
+                    s.push(format!(
+                        "write err os={} kind={:?}",
+                        e.raw_os_error().unwrap_or(0),
+                        e.kind()
+                    ));
+                }
                 return;
             }
             let _ = c.flush();
             let mut len = [0u8; 4];
-            if c.read_exact(&mut len).is_err() {
+            if let Err(e) = c.read_exact(&mut len) {
+                let mut s = err_samples.lock().unwrap();
+                if s.len() < 12 {
+                    s.push(format!(
+                        "read-len err os={} kind={:?}",
+                        e.raw_os_error().unwrap_or(0),
+                        e.kind()
+                    ));
+                }
                 return;
             }
             let n = u32::from_le_bytes(len) as usize;
-            let mut body = vec![0u8; n];
-            if c.read_exact(&mut body).is_err() {
+            if n > 1024 * 1024 {
+                let mut s = err_samples.lock().unwrap();
+                if s.len() < 12 {
+                    s.push(format!("bad frame len {n}"));
+                }
                 return;
             }
-            let body = String::from_utf8_lossy(&body);
+            let mut body = vec![0u8; n];
+            if let Err(e) = c.read_exact(&mut body) {
+                let mut s = err_samples.lock().unwrap();
+                if s.len() < 12 {
+                    s.push(format!(
+                        "read-body err os={} kind={:?}",
+                        e.raw_os_error().unwrap_or(0),
+                        e.kind()
+                    ));
+                }
+                return;
+            }
+            let body = String::from_utf8_lossy(&body).to_string();
             if body.contains("\"ok\"") || body.contains("Pong") || body.contains("pong") {
                 ok_count.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let mut s = err_samples.lock().unwrap();
+                if s.len() < 12 {
+                    s.push(format!("unexpected body: {body}"));
+                }
             }
         }));
         std::thread::sleep(Duration::from_millis(10));
