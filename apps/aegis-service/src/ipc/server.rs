@@ -237,6 +237,21 @@ where
     D: DetectionStore + Send + 'static,
     Q: QuarantineStoreApi + Send + 'static,
 {
+    run_named_pipe_server_concurrent_with_ready_and_errors(host, config, stop, ready, None)
+}
+
+#[cfg(windows)]
+pub fn run_named_pipe_server_concurrent_with_ready_and_errors<D, Q>(
+    host: std::sync::Arc<std::sync::Mutex<ServiceHost<D, Q>>>,
+    config: PipeServerConfig,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    errors: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+) -> Result<(), String>
+where
+    D: DetectionStore + Send + 'static,
+    Q: QuarantineStoreApi + Send + 'static,
+{
     use std::sync::atomic::Ordering;
     let max = config.max_instances.max(1) as usize;
     // Create all instances up front (deterministic readiness, surfaces CreateNamedPipe errors
@@ -271,6 +286,7 @@ where
         let host = host.clone();
         let cfg = config.clone();
         let stop = stop.clone();
+        let errors = errors.clone();
         workers.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if let Err(e) = aegis_common::win32_pipe::connect_pipe(&server) {
@@ -279,12 +295,27 @@ where
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    let msg = format!("connect pipe failed os_error={code}: {e}");
+                    eprintln!("[pipe-server] {msg}");
+                    if let Some(es) = &errors {
+                        let mut v = es.lock().unwrap();
+                        if v.len() < 32 {
+                            v.push(msg.clone());
+                        }
+                    }
                     tracing::warn!(error = %e, os_error = code, "connect pipe failed");
                     continue;
                 }
                 let res = handle_one_connection_locked(&server, &host, &cfg);
                 let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
                 if let Err(err) = res {
+                    eprintln!("[pipe-server] connection error: {err}");
+                    if let Some(es) = &errors {
+                        let mut v = es.lock().unwrap();
+                        if v.len() < 32 {
+                            v.push(err.clone());
+                        }
+                    }
                     tracing::warn!(error = %err, "pipe connection closed after error");
                 }
             }
