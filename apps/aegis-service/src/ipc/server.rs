@@ -239,37 +239,47 @@ where
 {
     use std::sync::atomic::Ordering;
     let max = config.max_instances.max(1) as usize;
-    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // Create all instances up front (deterministic readiness, surfaces CreateNamedPipe errors
+    // to caller, and ensures first-instance anti-squatting is checked before accepting work).
+    // Only the FIRST instance carries FILE_FLAG_FIRST_PIPE_INSTANCE; all instances carry the same
+    // explicit DACL and PIPE_REJECT_REMOTE_CLIENTS.
+    let mut servers = Vec::with_capacity(max);
     for i in 0..max {
+        let first = i == 0;
+        let server = aegis_common::win32_pipe::create_pipe_server_instance(
+            &config.pipe_name,
+            config.max_instances,
+            64 * 1024,
+            64 * 1024,
+            first,
+        )
+        .map_err(|e| {
+            let code = e.raw_os_error().unwrap_or(0);
+            format!(
+                "create pipe instance failed (index={i} first={first} max_instances={} os_error={code}): {e}",
+                config.max_instances
+            )
+        })?;
+        servers.push(server);
+        if let Some(r) = &ready {
+            r.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    for server in servers {
         let host = host.clone();
         let cfg = config.clone();
         let stop = stop.clone();
-        let ready = ready.clone();
-        let first = i == 0;
         workers.push(std::thread::spawn(move || {
-            let server = match aegis_common::win32_pipe::create_pipe_server_instance(
-                &cfg.pipe_name,
-                cfg.max_instances,
-                64 * 1024,
-                64 * 1024,
-                first,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, first, "create pipe instance failed");
-                    return;
-                }
-            };
-            if let Some(r) = &ready {
-                r.fetch_add(1, Ordering::SeqCst);
-            }
             while !stop.load(Ordering::Relaxed) {
                 if let Err(e) = aegis_common::win32_pipe::connect_pipe(&server) {
+                    let code = e.raw_os_error().unwrap_or(0);
                     let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    tracing::warn!(error = %e, "connect pipe failed");
+                    tracing::warn!(error = %e, os_error = code, "connect pipe failed");
                     continue;
                 }
                 let res = handle_one_connection_locked(&server, &host, &cfg);

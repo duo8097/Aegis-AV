@@ -164,17 +164,25 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
     let stop2 = stop.clone();
     let host2 = host.clone();
     let ready2 = ready.clone();
-    let srv = std::thread::spawn(move || {
+    let mut srv = Some(std::thread::spawn(move || {
         run_named_pipe_server_concurrent_with_ready(host2, cfg, stop2, Some(ready2))
-    });
+    }));
 
-    // Deterministic readiness: wait until both instances are created (or timeout).
+    // Deterministic readiness: wait until both instances are created (or timeout / server error).
     let deadline = Instant::now() + Duration::from_secs(5);
     while ready.load(Ordering::SeqCst) < 2 {
+        if srv.as_ref().expect("srv").is_finished() {
+            let res = srv.take().unwrap().join().expect("server thread panicked");
+            panic!(
+                "server exited before readiness: {res:?}; ready={}",
+                ready.load(Ordering::SeqCst)
+            );
+        }
         assert!(
             Instant::now() < deadline,
-            "server instances did not become ready; ready={}",
-            ready.load(Ordering::SeqCst)
+            "server instances did not become ready; ready={}; srv_finished={}",
+            ready.load(Ordering::SeqCst),
+            srv.as_ref().expect("srv").is_finished()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -260,10 +268,18 @@ fn real_pipe_bounded_concurrent_connections_and_flood() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     });
-    let _ = srv.join();
+    let srv_res = srv
+        .take()
+        .expect("srv join")
+        .join()
+        .expect("server thread panicked");
     let _ = unblock.join();
     let ok = ok_count.load(Ordering::Relaxed);
     let errs = err_samples.lock().unwrap().clone();
+    if let Err(e) = &srv_res {
+        // Server create/connect failure is a real bug; surface it.
+        panic!("server failed: {e}; successful connections={ok}; sample client errors: {errs:?}");
+    }
     assert!(
         ok >= 2,
         "expected at least some successful bounded connections, got {ok}; sample errors: {errs:?}"
@@ -311,19 +327,31 @@ fn real_pipe_dacl_denies_non_admin_token() {
 #[ignore = "CI-only: real named pipe squatter test; requires Windows"]
 fn real_pipe_squatted_name_refused_at_startup() {
     let name = format!(r"\\.\pipe\aegis-m3-squat-{}", std::process::id());
-    let _squatter =
-        aegis_common::win32_pipe::create_pipe_server_instance(&name, 1, 64 * 1024, 64 * 1024, true)
-            .expect("squatter creates first instance");
+    // Squatter creates the name first (no FILE_FLAG_FIRST_PIPE_INSTANCE). Same max_instances
+    // so the name exists in the same namespace slot.
+    let _squatter = aegis_common::win32_pipe::create_pipe_server_instance(
+        &name,
+        2,
+        64 * 1024,
+        64 * 1024,
+        false,
+    )
+    .expect("squatter creates instance");
+    // Our server uses FILE_FLAG_FIRST_PIPE_INSTANCE on its first instance and must refuse.
     let err = match aegis_common::win32_pipe::create_pipe_server(&name, 2, 64 * 1024, 64 * 1024) {
         Ok(_) => panic!("server must refuse pre-existing pipe name"),
         Err(e) => e,
     };
-    let msg = format!("{err}");
+    let code = err.raw_os_error().unwrap_or(0);
+    // ERROR_ACCESS_DENIED (5) when FILE_FLAG_FIRST_PIPE_INSTANCE is set but name exists,
+    // or ERROR_ALREADY_EXISTS (183) depending on path; either is a refusal (no bind).
     assert!(
-        msg.contains("already exists")
-            || err.raw_os_error() == Some(183)
-            || err.kind() == std::io::ErrorKind::AddrInUse,
-        "expected name-already-exists refusal, got: {err}"
+        code == 5
+            || code == 183
+            || err.kind() == std::io::ErrorKind::PermissionDenied
+            || err.kind() == std::io::ErrorKind::AlreadyExists,
+        "expected squatted-name refusal (access denied/already exists), got os_error={code} kind={:?} err={err}",
+        err.kind()
     );
 }
 
