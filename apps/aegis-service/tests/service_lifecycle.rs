@@ -96,9 +96,11 @@ fn service_lifecycle_install_start_stop_delete() {
         cleanup();
         panic!("sc sdshow missing restricted DACL: {}", sdout);
     }
-    // No WD/AU/BU grants (unprivileged) should appear.
+    // No WD/AU/BU grants (unprivileged) should appear in the DACL.
+    // SDDL format: O:...G:...D:...S:...  Check only DACL section.
+    let dacl = sdout.split("S:").next().unwrap_or(&sdout);
     assert!(
-        !sdout.contains(";;;WD") && !sdout.contains(";;;BU") && !sdout.contains(";;;AU"),
+        !dacl.contains(";;;WD") && !dacl.contains(";;;BU") && !dacl.contains(";;;AU"),
         "service DACL must not grant Everyone/Users/Authenticated Users: {sdout}"
     );
 
