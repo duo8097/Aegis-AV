@@ -79,6 +79,18 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - **Not done (exact remaining):** (1) confirm CI 53086050744 green and name new DACL tests; (2) finish 5a: wire real QuarantineStore + audit writer + watcher/scheduler into host, flush-on-stop, ensure SCM transitions/status complete, add/run tamper tests in CI-visible way only if workflow approved later; (3) 5b ReadDirectoryChangesW wired to scheduler with overflow/dirty/rescan, self-path/data_dir/quarantine guards, no auto-quarantine; (4) 5c restricted-token JobObject scan worker + supervisor; (5) 5d EICAR integration harness (CI-only SCM/ACL tests, throwaway names, cleanup); (6) complete step 6 adversarial review from subagent ses_d30921f5bffe6RSUMt30SMQ4LS, fix real findings with regression tests, re-review clean; (7) final CI green + report.
 - **May cut:** features in 5b-5d if budget requires, but not step 6 and not anything that weakens security.
 
+## Step 6 adversarial review (fresh subagent ses_d30921f5bffe6RSUMt30SMQ4LS, read-only) — findings/fixes
+- **F1 High (fixed):** structural DACL checker was accidentally nested inside `run_service_dispatcher()` (not module-callable). Moved to module scope in `win32_service.rs`; lifecycle tests target the module path. (Compile-blocking; CI 53086050744 likely red on this.)
+- **F2 High (fixed):** DACL checker only inspected `ACCESS_ALLOWED_ACE_TYPE` and skipped other allow ACE types (callback/object) and unknown types. Fixed to structurally handle ACCESS_ALLOWED / ACCESS_ALLOWED_CALLBACK / ACCESS_ALLOWED_OBJECT / ACCESS_ALLOWED_CALLBACK_OBJECT (correct SID offsets), treat known non-allow ACEs as non-grants, and fail closed on unknown/compound ACE types. Added regression test `dacl_check_rejects_callback_allow_ace_unprivileged_grants`.
+- **F3 Medium (documented/mitigated):** timeout path used `CancelIoEx` with NULL overlapped from caller thread (does not cancel reader thread's synchronous ReadFile). Code now documents disconnect as effective unblock + join; comment corrected in `ipc/server.rs`. (Full OVERLAPPED deferred.)
+- **F4 Medium (fixed):** `run_host` ignored pipe-server startup failure and recorded clean shutdown. Now logs + enters SafeMode and does not persist clean shutdown on pipe-server error.
+- **F5 Medium (fixed):** `win32_watch.rs::parse_notify` created potentially unaligned `FILE_NOTIFY_INFORMATION` reference (UB). Replaced with `read_unaligned` field reads and validated `NextEntryOffset` (>=12, within bounds).
+- **F6 Low (open/residual):** TOCTOU remains between path-based private-dir/file verification and subsequent read/load in config/crash-state paths (`host.rs`). Mitigated by private-dir requirement and post-write verification; handle-based open+verify+read preferred follow-up.
+- **Inventory:** updated `docs/development/unsafe-inventory.md` for M3 modules; still needs line refresh after these fixes.
+
+## Re-review status
+- No final clean re-review yet after fixes. Step 6 NOT complete.
+
 ## Merge recommendation
 **Do not merge. PR #5 remains draft/WIP. M3 is NOT complete and NOT ready to merge.**
-- Step 2 not fully wired (no real quarantine store/audit/watcher/scheduler orchestration in host). Steps 3-5 incomplete. Step 6 adversarial review not complete/re-reviewed clean. CI 53086050744 pending.
+- Step 2 not fully wired (no real quarantine store/audit/watcher/scheduler orchestration in host). Steps 3-5 incomplete. Step 6 fixes pushed but final adversarial re-review not done. CI for fix commit pending.

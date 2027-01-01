@@ -167,11 +167,21 @@ fn run_host(control: Arc<ServiceControl>, config_path: PathBuf) {
         ),
     ));
     let pipe_cfg = PipeServerConfig::default();
-    let _ = server::run_named_pipe_server_concurrent(host, pipe_cfg, stop);
+    let pipe_result = server::run_named_pipe_server_concurrent(host, pipe_cfg, stop);
 
-    // Clean shutdown.
-    let _ = persist_clean_shutdown(&config.data_dir, &mut crash_state);
-    control.set_state(ServiceRunState::Stopped);
+    match pipe_result {
+        Ok(()) => {
+            // Clean shutdown (intentional stop).
+            let _ = persist_clean_shutdown(&config.data_dir, &mut crash_state);
+            control.set_state(ServiceRunState::Stopped);
+        }
+        Err(e) => {
+            // Do not record clean shutdown: keep crash-loop signal for persistent bind/auth failures.
+            eprintln!("aegis-service: pipe server failed (fail closed): {e}");
+            control.set_state(ServiceRunState::SafeMode);
+            control.set_state(ServiceRunState::Stopped);
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -162,6 +162,20 @@ fn dacl_check_rejects_raw_sid_unprivileged_grants() {
 }
 
 #[test]
+fn dacl_check_rejects_callback_allow_ace_unprivileged_grants() {
+    // Callback/object allow ACE types must not bypass the structural check.
+    let cb_everyone = "D:(XA;;GA;;;S-1-1-0)";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(cb_everyone));
+    assert!(
+        r.is_err(),
+        "callback allow ACE for Everyone must be rejected"
+    );
+    let cb_users = "D:(XA;;GA;;;BU)";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(cb_users));
+    assert!(r.is_err(), "callback allow ACE for BU must be rejected");
+}
+
+#[test]
 fn dacl_check_refuses_null_and_empty_dacl() {
     // Null DACL (D:NO_ACCESS_CONTROL) means everyone access - must be refused.
     let null_dacl = "D:NO_ACCESS_CONTROL";

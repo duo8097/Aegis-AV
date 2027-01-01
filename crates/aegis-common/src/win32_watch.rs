@@ -162,14 +162,19 @@ mod windows_impl {
         let mut out = Vec::new();
         let mut offset = 0usize;
         loop {
-            if offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > buf.len() {
+            // Need at least NextEntryOffset(u32)+Action(u32)+FileNameLength(u32).
+            if offset + 12 > buf.len() {
                 break;
             }
-            // SAFETY: bounds checked above; buffer comes from Win32 API.
-            let rec = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
-            let name_len = rec.FileNameLength as usize;
-            let name_off = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-            if name_off + name_len <= buf.len() {
+            // SAFETY: bounds checked above; read_unaligned avoids unaligned-reference UB on u8 buffer.
+            let base_ptr = unsafe { buf.as_ptr().add(offset) };
+            let next_entry_offset =
+                unsafe { std::ptr::read_unaligned(base_ptr.cast::<u32>()) } as usize;
+            let action = unsafe { std::ptr::read_unaligned(base_ptr.add(4).cast::<u32>()) };
+            let name_len =
+                unsafe { std::ptr::read_unaligned(base_ptr.add(8).cast::<u32>()) } as usize;
+            let name_off = offset + 12;
+            if name_off + name_len <= buf.len() && name_len > 0 {
                 let name_bytes = &buf[name_off..name_off + name_len];
                 let mut u16s = Vec::with_capacity(name_len / 2);
                 let (chunks, _rem) = name_bytes.as_chunks::<2>();
@@ -178,7 +183,6 @@ mod windows_impl {
                 }
                 let name = String::from_utf16_lossy(&u16s);
                 let path = base.join(name);
-                let action = rec.Action;
                 if matches!(
                     action,
                     FILE_ACTION_ADDED
@@ -190,10 +194,14 @@ mod windows_impl {
                     out.push(WatchSignal::Changed(path));
                 }
             }
-            if rec.NextEntryOffset == 0 {
+            if next_entry_offset == 0 {
                 break;
             }
-            offset += rec.NextEntryOffset as usize;
+            // Prevent infinite loop / out-of-bounds from malformed offset.
+            if next_entry_offset < 12 || offset.saturating_add(next_entry_offset) > buf.len() {
+                break;
+            }
+            offset += next_entry_offset;
         }
         if out.is_empty() {
             // No parseable records but bytes returned - treat conservatively as overflow/rescan marker.

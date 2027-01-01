@@ -408,10 +408,11 @@ pub fn read_frame_with_timeout(
 ) -> Result<Vec<u8>, String> {
     use std::sync::mpsc;
     // Read in a helper thread so a stalled client cannot hold the service loop forever.
-    // On timeout we cancel pending I/O (CancelIoEx) and disconnect the pipe endpoint to
-    // unblock the reader, then join the thread so no lingering reader remains.
-    // (Synchronous ReadFile + CancelIoEx chosen over OVERLAPPED for single-request-per-connection
-    // simplicity while still providing a hard deadline and guaranteed thread join.)
+    // On timeout we disconnect the pipe endpoint to break the blocking ReadFile, then join
+    // the reader thread (no lingering reader). CancelIoEx is best-effort here (NULL overlapped
+    // targets the calling thread, not the reader thread's synchronous ReadFile); DisconnectNamedPipe
+    // is the effective unblock. Synchronous ReadFile was chosen over full OVERLAPPED for
+    // single-request-per-connection simplicity while preserving a hard deadline + guaranteed join.
     let (tx, rx) = mpsc::channel();
     let handle = server.raw_handle_value();
     let reader = std::thread::spawn(move || {
