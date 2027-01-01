@@ -110,6 +110,11 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - Step 6 final clean re-review not done.
 - Real-time protection NOT active; service host is skeleton.
 
+## Neuter proofs (this pass)
+- **Blocker 2 (`denied_prefix_blocks_aliases_and_not_siblings`) neutered** (replaced `aegis_quarantine::path_is_within` with raw `starts_with`): FAILED as expected (`denied path should be excluded: C:\PROGRAMDATA\AEGIS\config.json`, left=1 right=0, exit 101). Restored: passes.
+- **Blocker 3 (`dacl_check_rejects_other_unprivileged_and_unknown_sids`) neutered** (checker returned Ok(false) for all DACLs): FAILED as expected (`BUILTIN Guests must be rejected: D:(A;;GA;;;BG)`, exit 101). Restored: passes.
+- **Blocker 4:** no per-limit behavior-change tests added yet (partial wiring only) — neuter proof not produced. Follow-up required.
+
 ## Fix pass (blocking review items) - partial
 - **Blocker 1 (done):** `win32_watch::parse_notify` now returns `WatchSignal::Overflow` for unparseable shapes (empty buffer, truncated header/name, bad NextEntryOffset, no parseable records). Zero-bytes overflow is handled in `poll()` with Win32 doc citation in comment. Added tests: `parse_notify_empty_buffer_is_overflow`, `parse_notify_truncated_header_is_overflow`, `parse_notify_truncated_name_is_overflow`, `parse_notify_bad_next_offset_is_overflow`, `parse_notify_zero_name_len_is_overflow`, `parse_notify_nonzero_bytes_but_no_actionable_records_is_not_silent`, `parse_notify_valid_record_parses`. Neuter proof (local, targeted): with end-guard removed, `parse_notify_truncated_header_is_overflow` failed with `left: [] right: [Overflow]` (EXIT 101); restored fix passes.
 - **Blocker 2 (NOT done):** self-path guard normalization still uses raw `starts_with` in `watch/debounce.rs`. M2 component-wise normalization helper not located/reused in this pass. Needs follow-up.
@@ -117,6 +122,13 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - **Blocker 4 (partial):** wired `ServiceConfig.ipc_max_connections` -> `PipeServerConfig.max_instances` and `ipc_max_frame_bytes` -> `max_frame_bytes` in service host; other enforced knobs remain PipeServerConfig defaults (not in ServiceConfig). No per-limit behavior-change tests added yet.
 - **Also fixed:** lifecycle test extracts SDDL line from `sc sdshow` output before structural parse (root cause of 53090852041 M3 service tests failure). SCM control handler handles SHUTDOWN/PRESHUTDOWN. Console mode binds `\\.\pipe\aegis-av-console` (not production pipe name).
 - **Not done:** unsafe-inventory line->function-name conversion + CI inventory check; per-limit config behavior tests; full config knob unification/removal; blocker 2 normalization reuse; fresh re-review.
+
+## Low/Nit decisions (review)
+- **Safe mode exposes no diagnostics IPC endpoint:** follow-up (slice 2). Needs minimal authenticated admin-only status/health endpoint in safe mode; not added now to avoid widening surface without fresh review.
+- **200ms post-response drain:** follow-up. Replace with bounded close/peek wait (no second-frame decode). Current drain is bounded and then disconnects; not a security bypass.
+- **Unaligned ACE mask read in win32.rs (pre-existing):** follow-up small patch. Use `read_unaligned`; add targeted test. Not an M3 regression.
+- **Dead CallerIdentity fields (`session_id`/`is_service`):** follow-up. Populate from token or remove; no current authz bypass (DACL + is_admin/is_system checks).
+- **Config body-limit knob vs codec constant:** follow-up/hardening. Validate/reject mismatches and/or thread body limit through decoder; currently frame cap wired from config.
 
 ## Merge recommendation (slice 1)
 **Do not merge yet.** Blockers 1 and 3 addressed with regression tests; blocker 2 and full blocker 4 remain open. CI must be green on this fix commit with new tests named. A second fresh adversarial re-review is still required. **M3 is not complete.**

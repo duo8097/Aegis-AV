@@ -37,6 +37,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Check unsafe inventory / allowlist
+        run: python scripts/check_unsafe_inventory.py
+
   ci:
     name: Build and test (Windows, MSVC)
     needs: [lint]
@@ -58,6 +61,9 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check unsafe inventory / allowlist
+        run: python scripts/check_unsafe_inventory.py
 
       - name: Run tests
         run: cargo test --workspace --locked
