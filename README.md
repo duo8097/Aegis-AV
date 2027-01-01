@@ -8,7 +8,7 @@ See [PLAN.md](PLAN.md) for the full architecture and roadmap.
 
 ## Status
 
-**M0-M2 complete (merged to `main`, CI green). M3 (Background Protection) in design/implementation on branch `m3`. Not production ready. Real-time/background protection is NOT active yet (M3 host/IPC/watcher backend are incomplete; no auto-quarantine on access).**
+**M0-M2 complete (merged to `main`, CI green). M3 (Background Protection) in design/implementation on branch `m3` (PR #5 draft). Not production ready. Real-time/background protection is NOT active yet (slice 1: IPC/service skeleton/watcher backend only; watcher/scanner NOT wired; no auto-quarantine on access).**
 
 - **M0 (Foundation):** Rust workspace, module architecture, configuration, logging, CLI foundation, CI, threat model.
 - **M1 (Detection Engine):** local on-demand file detection — SHA-256 hashing, manifest-verified signature database, YARA-X rules, bounded PE metadata/heuristics, detection aggregation.

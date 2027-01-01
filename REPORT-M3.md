@@ -131,6 +131,12 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - **Dead CallerIdentity fields (`session_id`/`is_service`):** follow-up. Populate from token or remove; no current authz bypass (DACL + is_admin/is_system checks).
 - **Config body-limit knob vs codec constant:** follow-up/hardening. Validate/reject mismatches and/or thread body limit through decoder; currently frame cap wired from config.
 
+## What changed since second review (63889ec / REVIEW-M3-SLICE1-RE.md)
+- **Major #1 (service controls) fixed:** `crates/aegis-common/src/win32_service.rs` now advertises `SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN` while RUNNING (START_PENDING/STOP_PENDING/STOPPED = 0). PRESHUTDOWN is not advertised/handled (no checkpoints/wait-hint extension). Control mapping and status masks are pure helpers with unit tests: `service_control_mask_by_state`, `stop_control_mapping_accepts_stop_and_shutdown_only`.
+- **Minor #3 (trailing dot/space alias) addressed by ADR + tests:** `docs/development/adr/ADR-017-watcher-path-alias-normalization.md` records the rule: (a) config/root spellings canonicalized at host startup, fail closed when data_dir unresolved; (b) watcher event deny matching does NOT strip trailing dot/space (literal `Aegis.` / `Aegis ` names must not be scan-exempt). Added tests: `host_watcher_denied_prefixes_resolves_user_supplied_trailing_dot_alias`, and `denied_prefix_blocks_aliases_and_not_siblings` now includes literal `\\?\C:\ProgramData\Aegis.` / `Aegis ` not-excluded cases. M2 normalizer unchanged.
+- **(c) event-path open identity helper:** `apps/aegis-service/src/watch/mod.rs` adds `to_verbatim_event_path` (verbatim-form conversion for slice-2 wiring) with unit tests. Scanner is not wired in slice 1.
+- **FOLLOWUPS-M3.md** added for non-blocking review items (no GitHub issues).
+
 ## What changed since 7647c93 (for second fresh reviewer)
 - `crates/aegis-common/src/win32_watch.rs`: `parse_notify` fails closed to `WatchSignal::Overflow` on empty/truncated/bad-offset/zero-name/unknown/non-progressing buffers; zero-bytes overflow cited. Tests: `parse_notify_*` (7).
 - `crates/aegis-quarantine/src/lib.rs`: added `path_is_within` (reuses existing M2 `normalized_components`/`starts_with_components`/`canonicalize_lenient` only; `is_protected` unchanged).
@@ -140,6 +146,8 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - `crates/aegis-common/src/config.rs`: removed `ipc_max_body_bytes`/`ipc_max_frame_bytes` config knobs (single source = `codec::MAX_FRAME_BYTES`); kept/validated enforced knobs (`ipc_max_connections`, `ipc_max_requests_per_connection`, `ipc_rate_limit_window_ms`, `ipc_read_timeout_ms`, `ipc_connection_deadline_ms`).
 - `apps/aegis-service/src/ipc/{codec,server,mod}.rs` + `main.rs`: one frame/body limit constant; PipeServerConfig defaults derived from ServiceConfig; host wires enforced limits. Tests: `pipe_config_defaults_match_service_config`, `rate_limit_max_requests_behavior_changes_with_config`, `rate_limit_window_behavior_changes_with_config`, `connection_deadline_behavior_changes_with_config`, `replay_window_request_id_behavior_changes`. Real-pipe config behavior tests (CI ignored, run in --ignored): `real_pipe_stalled_client_times_out_no_lingering_reader` (two configured read timeouts, asserts different observed timeout) and `real_pipe_max_instances_config_changes_behavior` (max_instances=1 refuses 2nd concurrent client; max_instances=2 accepts).
 - `scripts/check_unsafe_inventory.py` + `.github/workflows/ci.yml`: fail-closed unsafe allowlist/inventory checker (required function/source-token presence; nonzero on parse/unknown) + CI self-test step. Inventory: `docs/development/unsafe-inventory.md` function-name based.
+
+- **REVIEW-M3-SLICE1-RE blocker 1 (`service_control_mask_by_state`) neutered** (`accepted_controls_for_state` returned only `SERVICE_ACCEPT_STOP` for RUNNING): FAILED as expected (`left: 1 right: 5`, exit 101). Restored: passes.
 
 ## Residual risks / known gaps
 - F3 (recorded): stalled-client unblock is disconnect-after-timeout (CancelIoEx best-effort on sync read). 

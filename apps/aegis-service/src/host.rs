@@ -367,6 +367,36 @@ mod tests {
         assert!(res.is_err(), "untrusted config path must be refused");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn host_watcher_denied_prefixes_resolves_user_supplied_trailing_dot_alias() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-m3-hostdot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let logs = base.join("logs");
+        std::fs::create_dir_all(&logs).expect("create temp dir");
+        // User-supplied alias spelling with trailing dot on data_dir component.
+        let alias_base = PathBuf::from(format!("{}.", base.display()));
+        let cfg = Config {
+            data_dir: alias_base,
+            log_file: Some(logs.join("service.log")),
+            ..Config::default()
+        };
+        // Must resolve (canonicalize) or fail closed; must not silently guard nothing.
+        let prefixes = watcher_denied_prefixes(&cfg).expect("trailing-dot alias root must resolve");
+        let canon = std::fs::canonicalize(&base).unwrap();
+        assert!(
+            prefixes.iter().any(|p| p == &canon),
+            "resolved canonical root must be guarded"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn host_watcher_denied_prefixes_exclude_aliases_and_not_siblings() {
         let base = std::env::temp_dir().join(format!(

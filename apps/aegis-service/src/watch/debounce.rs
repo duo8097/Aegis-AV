@@ -320,6 +320,26 @@ mod tests {
             tick_ms: 0,
         });
         assert_eq!(w.pending_len(), 2);
+
+        // (b) literal different directory names (possible via \\?\ paths) must NOT be excluded.
+        let _ = w.push(WatchEvent {
+            path: PathBuf::from(r"\\?\C:\ProgramData\Aegis.\config.json"),
+            tick_ms: 0,
+        });
+        assert_eq!(
+            w.pending_len(),
+            3,
+            "Aegis. is a different literal name; must not be excluded"
+        );
+        let _ = w.push(WatchEvent {
+            path: PathBuf::from(r"\\?\C:\ProgramData\Aegis \config.json"),
+            tick_ms: 0,
+        });
+        assert_eq!(
+            w.pending_len(),
+            4,
+            "Aegis<space> is a different literal name; must not be excluded"
+        );
     }
 
     #[cfg(windows)]

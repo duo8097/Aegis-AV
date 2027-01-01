@@ -14,9 +14,10 @@ pub mod windows {
     use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, ACL};
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
     };
 
     type Handler = Box<dyn Fn() + Send + Sync + 'static>;
@@ -38,19 +39,38 @@ pub mod windows {
             .collect()
     }
 
+    /// Controls we accept in each service state. PRESHUTDOWN is intentionally not advertised
+    /// because we do not implement preshutdown checkpoints/wait-hint extension.
+    fn accepted_controls_for_state(current_state: u32) -> u32 {
+        match current_state {
+            SERVICE_RUNNING => SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            _ => 0,
+        }
+    }
+
+    fn is_stop_control(control: u32) -> bool {
+        matches!(control, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN)
+    }
+
+    fn status_for_state(current_state: u32, checkpoint: u32, wait_hint_ms: u32) -> SERVICE_STATUS {
+        SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: current_state,
+            dwControlsAccepted: accepted_controls_for_state(current_state),
+            dwWin32ExitCode: NO_ERROR,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: checkpoint,
+            dwWaitHint: wait_hint_ms,
+        }
+    }
+
     unsafe extern "system" fn ctrl_handler(
         control: u32,
         _event_type: u32,
         _event_data: *mut core::ffi::c_void,
         _context: *mut core::ffi::c_void,
     ) -> u32 {
-        // Handle STOP/SHUTDOWN for clean flush; PRESHUTDOWN not advertised but treated same if received.
-        const SERVICE_CONTROL_SHUTDOWN: u32 = 0x00000005;
-        const SERVICE_CONTROL_PRESHUTDOWN: u32 = 0x0000000F;
-        if control == SERVICE_CONTROL_STOP
-            || control == SERVICE_CONTROL_SHUTDOWN
-            || control == SERVICE_CONTROL_PRESHUTDOWN
-        {
+        if is_stop_control(control) {
             report_stop_pending();
             STOP_REQUESTED.store(true, Ordering::SeqCst);
             if let Some(h) = STOP_HANDLER.get() {
@@ -68,15 +88,7 @@ pub mod windows {
 
     pub fn report_stop_pending() {
         if let Some(&h) = STATUS_HANDLE.get() {
-            let status = SERVICE_STATUS {
-                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-                dwCurrentState: SERVICE_STOP_PENDING,
-                dwControlsAccepted: 0,
-                dwWin32ExitCode: NO_ERROR,
-                dwServiceSpecificExitCode: 0,
-                dwCheckPoint: 1,
-                dwWaitHint: 15_000,
-            };
+            let status = status_for_state(SERVICE_STOP_PENDING, 1, 15_000);
             unsafe {
                 let _ = SetServiceStatus(h as SERVICE_STATUS_HANDLE, &status);
             }
@@ -92,26 +104,10 @@ pub mod windows {
         }
         let _ = STATUS_HANDLE.set(handle as usize);
 
-        let start_pending = SERVICE_STATUS {
-            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-            dwCurrentState: SERVICE_START_PENDING,
-            dwControlsAccepted: 0,
-            dwWin32ExitCode: NO_ERROR,
-            dwServiceSpecificExitCode: 0,
-            dwCheckPoint: 1,
-            dwWaitHint: 10_000,
-        };
+        let start_pending = status_for_state(SERVICE_START_PENDING, 1, 10_000);
         let _ = SetServiceStatus(handle, &start_pending);
 
-        let running = SERVICE_STATUS {
-            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-            dwCurrentState: SERVICE_RUNNING,
-            dwControlsAccepted: SERVICE_ACCEPT_STOP,
-            dwWin32ExitCode: NO_ERROR,
-            dwServiceSpecificExitCode: 0,
-            dwCheckPoint: 0,
-            dwWaitHint: 0,
-        };
+        let running = status_for_state(SERVICE_RUNNING, 0, 0);
         let _ = SetServiceStatus(handle, &running);
 
         // Run host loop if registered; it must return when stop is requested.
@@ -131,15 +127,7 @@ pub mod windows {
 
     pub fn report_stopped() {
         if let Some(&h) = STATUS_HANDLE.get() {
-            let status = SERVICE_STATUS {
-                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-                dwCurrentState: SERVICE_STOPPED,
-                dwControlsAccepted: 0,
-                dwWin32ExitCode: NO_ERROR,
-                dwServiceSpecificExitCode: 0,
-                dwCheckPoint: 0,
-                dwWaitHint: 0,
-            };
+            let status = status_for_state(SERVICE_STOPPED, 0, 0);
             unsafe {
                 let _ = SetServiceStatus(h as SERVICE_STATUS_HANDLE, &status);
             }
@@ -234,6 +222,41 @@ pub mod windows {
             };
             let _ = LocalFree(sd as HLOCAL);
             result
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn service_control_mask_by_state() {
+            let start = status_for_state(SERVICE_START_PENDING, 1, 10_000);
+            assert_eq!(start.dwCurrentState, SERVICE_START_PENDING);
+            assert_eq!(start.dwControlsAccepted, 0);
+
+            let running = status_for_state(SERVICE_RUNNING, 0, 0);
+            assert_eq!(running.dwCurrentState, SERVICE_RUNNING);
+            assert_eq!(
+                running.dwControlsAccepted,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            );
+
+            let stop_pending = status_for_state(SERVICE_STOP_PENDING, 1, 15_000);
+            assert_eq!(stop_pending.dwCurrentState, SERVICE_STOP_PENDING);
+            assert_eq!(stop_pending.dwControlsAccepted, 0);
+
+            let stopped = status_for_state(SERVICE_STOPPED, 0, 0);
+            assert_eq!(stopped.dwCurrentState, SERVICE_STOPPED);
+            assert_eq!(stopped.dwControlsAccepted, 0);
+        }
+
+        #[test]
+        fn stop_control_mapping_accepts_stop_and_shutdown_only() {
+            assert!(is_stop_control(SERVICE_CONTROL_STOP));
+            assert!(is_stop_control(SERVICE_CONTROL_SHUTDOWN));
+            assert!(!is_stop_control(0x0000000F)); // PRESHUTDOWN not advertised/handled
+            assert!(!is_stop_control(9999));
         }
     }
 }
