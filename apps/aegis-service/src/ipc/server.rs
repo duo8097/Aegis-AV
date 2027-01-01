@@ -34,14 +34,15 @@ pub struct PipeServerConfig {
 
 impl Default for PipeServerConfig {
     fn default() -> Self {
+        let svc = aegis_common::config::ServiceConfig::default();
         Self {
             pipe_name: PIPE_NAME.to_owned(),
-            max_instances: MAX_INSTANCES,
-            max_frame_bytes: crate::ipc::codec::MAX_FRAME_BYTES,
-            max_requests_per_connection: 64,
-            rate_window_ms: 10_000,
-            connection_deadline_ms: 30_000,
-            read_timeout_ms: 5_000,
+            max_instances: svc.ipc_max_connections.max(1) as u32,
+            max_frame_bytes: svc.ipc_max_frame_bytes,
+            max_requests_per_connection: svc.ipc_max_requests_per_connection,
+            rate_window_ms: svc.ipc_rate_limit_window_ms,
+            connection_deadline_ms: svc.ipc_connection_deadline_ms,
+            read_timeout_ms: svc.ipc_read_timeout_ms,
         }
     }
 }

@@ -174,6 +174,10 @@ fn run_host(control: Arc<ServiceControl>, config_path: PathBuf) {
     let pipe_cfg = PipeServerConfig {
         max_instances: config.service.ipc_max_connections.max(1) as u32,
         max_frame_bytes: config.service.ipc_max_frame_bytes,
+        max_requests_per_connection: config.service.ipc_max_requests_per_connection,
+        rate_window_ms: config.service.ipc_rate_limit_window_ms,
+        read_timeout_ms: config.service.ipc_read_timeout_ms,
+        connection_deadline_ms: config.service.ipc_connection_deadline_ms,
         ..PipeServerConfig::default()
     };
     let pipe_result = server::run_named_pipe_server_concurrent(host, pipe_cfg, stop);

@@ -147,6 +147,14 @@ pub struct ServiceConfig {
     pub ipc_max_frame_bytes: usize,
     /// Maximum IPC request body in bytes.
     pub ipc_max_body_bytes: usize,
+    /// Maximum requests per connection within the rate-limit window.
+    pub ipc_max_requests_per_connection: u32,
+    /// IPC per-connection rate-limit window (ms).
+    pub ipc_rate_limit_window_ms: u64,
+    /// IPC read timeout per frame (ms).
+    pub ipc_read_timeout_ms: u64,
+    /// Maximum total lifetime for one IPC connection (ms).
+    pub ipc_connection_deadline_ms: u64,
 }
 
 impl Default for ServiceConfig {
@@ -161,6 +169,10 @@ impl Default for ServiceConfig {
             ipc_max_connections: 4,
             ipc_max_frame_bytes: 1024 * 1024,
             ipc_max_body_bytes: 256 * 1024,
+            ipc_max_requests_per_connection: 64,
+            ipc_rate_limit_window_ms: 10_000,
+            ipc_read_timeout_ms: 5_000,
+            ipc_connection_deadline_ms: 30_000,
         }
     }
 }
@@ -201,6 +213,26 @@ impl ServiceConfig {
             return Err(ConfigError::Invalid(
                 "service.ipc_max_body_bytes must be > 0 and <= service.ipc_max_frame_bytes"
                     .to_owned(),
+            ));
+        }
+        if self.ipc_max_requests_per_connection == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_max_requests_per_connection must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_rate_limit_window_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_rate_limit_window_ms must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_read_timeout_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_read_timeout_ms must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_connection_deadline_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_connection_deadline_ms must be greater than zero".to_owned(),
             ));
         }
         Ok(())
