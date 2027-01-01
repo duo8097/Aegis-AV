@@ -74,6 +74,12 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - Deadline enforcement: CancelIoEx+disconnect+reader-thread-join (not full OVERLAPPED) — reason documented.
 - No service/driver/ETW/registry/Defender changes on dev machine; lifecycle tests CI-only guarded.
 
+## Proposed workflow change (NOT applied; WORKFLOW_CHANGE_APPROVED: NO)
+- Add a fast `lint` job (cargo fmt --check + clippy --workspace --all-targets -D warnings) that heavy jobs depend on via `needs:` so lint errors fail in ~1 minute.
+- Add a `workflow_dispatch` job that runs only `aegis-service --test pipe_security`.
+- Keep every existing check; no removals/weakening. Pin any new third-party action by full commit SHA.
+(Not implemented in workflow files.)
+
 ## Merge recommendation
 **Do not merge. PR #5 remains draft/WIP. M3 is NOT complete and NOT ready to merge.**
 - Step 1 gate (a/b/c + lifecycle) not yet proven by green CI log naming the required tests (latest run 52874254995 pending at report time).

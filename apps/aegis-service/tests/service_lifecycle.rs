@@ -112,13 +112,18 @@ fn service_lifecycle_install_start_stop_delete() {
     );
 }
 
-/// Checks that the DACL portion of an SDDL string grants nothing to WD/BU/AU.
-/// SDDL format: O:...G:...D:...S:...  Only DACL is checked; SACL may legitimately
-/// contain audit ACEs for these principals.
+/// Structurally checks that the service DACL grants nothing to Everyone (S-1-1-0),
+/// BUILTIN\Users (S-1-5-32-545), or Authenticated Users (S-1-5-11).
+/// Parses the SDDL into a security descriptor and iterates ACEs comparing SIDs.
+/// Null DACL and empty DACL are refused (fail closed).
 fn assert_dacl_has_no_unprivileged_grants(sdout: &str) {
-    let dacl = sdout.split("S:").next().unwrap_or(sdout);
+    let has_unpriv =
+        aegis_common::win32_service::windows::sddl_dacl_has_unprivileged_allow_ace(sdout)
+            .unwrap_or_else(|e| {
+                panic!("service DACL must be parseable and not null/empty: {e}; sd={sdout}")
+            });
     assert!(
-        !dacl.contains(";;;WD") && !dacl.contains(";;;BU") && !dacl.contains(";;;AU"),
+        !has_unpriv,
         "service DACL must not grant Everyone/Users/Authenticated Users: {sdout}"
     );
 }
@@ -137,6 +142,35 @@ fn dacl_check_rejects_wd_bu_au_grants() {
     let au = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;AU)";
     let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(au));
     assert!(r.is_err(), "AU grant in DACL must be rejected");
+}
+
+#[test]
+fn dacl_check_rejects_raw_sid_unprivileged_grants() {
+    // Raw SID spellings must also be rejected (not just SDDL aliases).
+    let everyone = "D:(A;;GA;;;S-1-1-0)";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(everyone));
+    assert!(r.is_err(), "raw Everyone SID grant must be rejected");
+    let users = "D:(A;;GA;;;S-1-5-32-545)";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(users));
+    assert!(r.is_err(), "raw BUILTIN\\Users SID grant must be rejected");
+    let auth_users = "D:(A;;GA;;;S-1-5-11)";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(auth_users));
+    assert!(
+        r.is_err(),
+        "raw Authenticated Users SID grant must be rejected"
+    );
+}
+
+#[test]
+fn dacl_check_refuses_null_and_empty_dacl() {
+    // Null DACL (D:NO_ACCESS_CONTROL) means everyone access - must be refused.
+    let null_dacl = "D:NO_ACCESS_CONTROL";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(null_dacl));
+    assert!(r.is_err(), "null DACL must be refused");
+    // Empty DACL (present but no ACEs) - must be refused/fail closed.
+    let empty_dacl = "D:";
+    let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(empty_dacl));
+    assert!(r.is_err(), "empty DACL must be refused");
 }
 
 #[test]
@@ -159,6 +193,7 @@ fn dacl_check_rejects_when_dacl_has_wd_even_if_sacl_also_present() {
         "WD in DACL must be rejected even with SACL present"
     );
 }
+
 #[cfg(not(windows))]
 #[test]
 #[ignore = "CI-only Windows SCM lifecycle test"]

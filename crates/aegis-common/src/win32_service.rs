@@ -6,7 +6,18 @@ pub mod windows {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
 
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
     use windows_sys::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, NO_ERROR};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid,
+    };
+    use windows_sys::Win32::Security::{
+        GetAce, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    };
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
         SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
@@ -176,6 +187,113 @@ pub mod windows {
                 return Ok(false);
             }
             return Err(err);
+        }
+
+        /// Structurally inspects a service security descriptor SDDL and returns Ok(true)
+        /// when the DACL grants any access-allowed ACE to Everyone (S-1-1-0),
+        /// BUILTIN\\Users (S-1-5-32-545), or Authenticated Users (S-1-5-11).
+        /// Null DACL / empty DACL / parse errors are refused as Err.
+        pub fn sddl_dacl_has_unprivileged_allow_ace(sddl: &str) -> Result<bool, String> {
+            unsafe {
+                let wide = to_wide(sddl);
+                let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+                let mut sd_len: u32 = 0;
+                let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd as *mut *mut core::ffi::c_void as *mut _,
+                    &mut sd_len,
+                );
+                if ok == 0 {
+                    return Err(format!(
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let result = sd_dacl_has_unprivileged_allow_ace(sd as *const _);
+                let _ = LocalFree(sd as HLOCAL);
+                result
+            }
+        }
+
+        unsafe fn sd_dacl_has_unprivileged_allow_ace(
+            sd: *const core::ffi::c_void,
+        ) -> Result<bool, String> {
+            let mut present: i32 = 0;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut defaulted: i32 = 0;
+            let ok =
+                GetSecurityDescriptorDacl(sd as *const _, &mut present, &mut dacl, &mut defaulted);
+            if ok == 0 {
+                return Err(format!(
+                    "GetSecurityDescriptorDacl failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if present == 0 || dacl.is_null() {
+                return Err("null DACL (refused)".to_owned());
+            }
+            let ace_count = (*dacl).AceCount as usize;
+            if ace_count == 0 {
+                return Err("empty DACL (refused)".to_owned());
+            }
+
+            let unpriv = well_known_unprivileged_sids()?;
+            for i in 0..ace_count {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                let ok = GetAce(dacl as *const _, i as u32, &mut ace);
+                if ok == 0 || ace.is_null() {
+                    return Err(format!(
+                        "GetAce({i}) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let header = &*(ace as *const ACE_HEADER);
+                if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE {
+                    continue;
+                }
+                // ACCESS_ALLOWED_ACE layout: ACE_HEADER + ACCESS_MASK + SID
+                let sid_ptr = (ace as *const u8)
+                    .add(std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>())
+                    as *const core::ffi::c_void;
+                for sid in &unpriv {
+                    if EqualSid(sid_ptr, sid.as_ptr() as *const _) != 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        unsafe fn well_known_unprivileged_sids() -> Result<Vec<Vec<u8>>, String> {
+            let mut out = Vec::new();
+            for kind in [WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+                let mut size: u32 = 0;
+                let _ =
+                    CreateWellKnownSid(kind, std::ptr::null_mut(), std::ptr::null_mut(), &mut size);
+                if size == 0 {
+                    return Err(format!(
+                        "CreateWellKnownSid size query failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let mut buf = vec![0u8; size as usize];
+                let ok = CreateWellKnownSid(
+                    kind,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr() as *mut _,
+                    &mut size,
+                );
+                if ok == 0 {
+                    return Err(format!(
+                        "CreateWellKnownSid failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                buf.truncate(size as usize);
+                out.push(buf);
+            }
+            Ok(out)
         }
         Ok(true)
     }
