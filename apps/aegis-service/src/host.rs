@@ -63,6 +63,105 @@ pub fn crash_state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("service_state.json")
 }
 
+#[cfg(windows)]
+fn read_verified_private_file(
+    path: &Path,
+    expected_data_dir: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    if !path.is_absolute() {
+        return Err("path must be absolute".to_owned());
+    }
+    if !expected_data_dir.is_absolute() {
+        return Err("data_dir must be absolute".to_owned());
+    }
+    // Verify data dir trust first (defense in depth).
+    aegis_common::win32::verify_private_directory(expected_data_dir)
+        .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+
+    let file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("metadata failed: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("path is not a regular file".to_owned());
+    }
+
+    // Bind to the opened handle: final path comes from the handle, not a re-read path.
+    let final_path =
+        aegis_common::win32::final_path(&file).map_err(|e| format!("final_path failed: {e}"))?;
+    let canon_dir = expected_data_dir
+        .canonicalize()
+        .map_err(|e| format!("canonicalize data_dir failed: {e}"))?;
+    if !final_path.starts_with(&canon_dir) {
+        return Err("path is outside trusted data_dir".to_owned());
+    }
+
+    // Verify ACL/owner on the bound path (handle is held; content read comes from this handle).
+    aegis_common::win32::verify_private_path(&final_path)
+        .map_err(|e| format!("path not trusted/private: {e}"))?;
+
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!("file exceeds {max_bytes} byte limit"));
+    }
+    Ok(buf)
+}
+
+#[cfg(windows)]
+fn write_private_file_atomic(
+    path: &Path,
+    expected_data_dir: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+
+    aegis_common::win32::verify_private_directory(expected_data_dir)
+        .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+    let canon_dir = expected_data_dir
+        .canonicalize()
+        .map_err(|e| format!("canonicalize data_dir failed: {e}"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "path has no parent".to_owned())?;
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("canonicalize parent failed: {e}"))?;
+    if !canon_parent.starts_with(&canon_dir) {
+        return Err("path is outside trusted data_dir".to_owned());
+    }
+
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| format!("write temp failed: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write temp failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync temp failed: {e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))?;
+
+    // Best-effort dir fsync on Windows: open directory handle and sync.
+    if let Ok(dir) = std::fs::File::open(&canon_parent) {
+        let _ = dir.sync_all();
+    }
+
+    // Post-write verification: tampered/inherited-bad ACL must not be trusted.
+    aegis_common::win32::verify_private_path(path)
+        .map_err(|e| format!("persisted file not trusted/private after write: {e}"))?;
+    Ok(())
+}
+
 /// Load persisted crash-loop state from a M2-private data dir.
 /// Fails closed: any trust/ACL/parse error => Err (caller must enter safe mode / refuse start).
 pub fn load_persisted_crash_state(
@@ -72,17 +171,17 @@ pub fn load_persisted_crash_state(
 ) -> Result<CrashLoopState, String> {
     #[cfg(windows)]
     {
-        aegis_common::win32::verify_private_directory(data_dir)
-            .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
         let path = crash_state_path(data_dir);
         if !path.exists() {
+            // Data dir must still be trusted before creating initial state.
+            aegis_common::win32::verify_private_directory(data_dir)
+                .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
             let mut st = CrashLoopState::default();
             st.record_start(now_ms, policy);
             return Ok(st);
         }
-        aegis_common::win32::verify_private_path(&path)
-            .map_err(|e| format!("crash-state file not trusted/private: {e}"))?;
-        let bytes = std::fs::read(&path).map_err(|e| format!("read crash-state failed: {e}"))?;
+        // F6: open+verify+read same handle to prevent verify-then-read swap/TOCTOU.
+        let bytes = read_verified_private_file(&path, data_dir, 1024 * 1024)?;
         let mut st: CrashLoopState =
             serde_json::from_slice(&bytes).map_err(|e| format!("crash-state parse failed: {e}"))?;
         st.record_start(now_ms, policy);
@@ -99,17 +198,10 @@ pub fn load_persisted_crash_state(
 pub fn persist_crash_state(data_dir: &Path, state: &CrashLoopState) -> Result<(), String> {
     #[cfg(windows)]
     {
-        aegis_common::win32::verify_private_directory(data_dir)
-            .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
         let path = crash_state_path(data_dir);
-        let tmp = data_dir.join("service_state.json.tmp");
         let bytes = serde_json::to_vec(state).map_err(|e| format!("serialize crash-state: {e}"))?;
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("write temp crash-state: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("rename crash-state: {e}"))?;
-        // Post-write verification: tampered/inherited-bad ACL must not be trusted.
-        aegis_common::win32::verify_private_path(&path)
-            .map_err(|e| format!("persisted crash-state not trusted/private after write: {e}"))?;
-        Ok(())
+        // F6: fsync temp, rename, fsync dir, post-verify.
+        write_private_file_atomic(&path, data_dir, &bytes)
     }
     #[cfg(not(windows))]
     {
@@ -177,21 +269,13 @@ pub fn load_trusted_config(config_path: &Path, expected_data_dir: &Path) -> Resu
         if !expected_data_dir.is_absolute() {
             return Err("data_dir must be absolute".to_owned());
         }
-        aegis_common::win32::verify_private_directory(expected_data_dir)
-            .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
-        aegis_common::win32::verify_private_path(config_path)
-            .map_err(|e| format!("config path not trusted/private: {e}"))?;
-        // Also require config to live under the trusted data dir (no cwd/user-writable).
-        let canon_cfg = config_path
-            .canonicalize()
-            .map_err(|e| format!("canonicalize config failed: {e}"))?;
-        let canon_dir = expected_data_dir
-            .canonicalize()
-            .map_err(|e| format!("canonicalize data_dir failed: {e}"))?;
-        if !canon_cfg.starts_with(&canon_dir) {
-            return Err("config path is outside trusted data_dir".to_owned());
-        }
-        let cfg = Config::load(&canon_cfg).map_err(|e| format!("config load failed: {e}"))?;
+        // F6: open+verify+read same handle to prevent verify-then-read swap/TOCTOU.
+        let bytes = read_verified_private_file(config_path, expected_data_dir, 1024 * 1024)?;
+        let contents = String::from_utf8(bytes).map_err(|e| format!("config is not utf-8: {e}"))?;
+        let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let cfg: Config =
+            serde_json::from_str(contents).map_err(|e| format!("config parse failed: {e}"))?;
+        cfg.validate().map_err(|e| format!("config invalid: {e}"))?;
         if cfg.data_dir != expected_data_dir {
             return Err("config data_dir does not match trusted expected data_dir".to_owned());
         }
@@ -464,5 +548,104 @@ mod tests {
         assert_eq!(w.pending_len(), 1, "sibling must not be excluded");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn handle_read_unaffected_by_path_replacement() {
+        use std::io::{Read, Write};
+        let base = std::env::temp_dir().join(format!(
+            "aegis-f6-swap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let target = base.join("state.json");
+        let mut f = std::fs::File::create(&target).expect("create");
+        f.write_all(b"ORIGINAL").expect("write");
+        f.sync_all().expect("sync");
+        drop(f);
+
+        // Open handle first (this is the handle we would read after verification).
+        let mut handle = std::fs::File::open(&target).expect("open handle");
+        // Replace the path contents after the open/verify point by swapping in a different file.
+        let replacement = base.join("state.json.replacement");
+        std::fs::write(&replacement, b"REPLACED").expect("write replacement");
+        let backup = base.join("state.json.backup");
+        std::fs::rename(&target, &backup).expect("rename original aside");
+        std::fs::rename(&replacement, &target).expect("rename replacement into place");
+
+        let mut buf = String::new();
+        handle
+            .read_to_string(&mut buf)
+            .expect("read from original handle");
+        assert_eq!(
+            buf, "ORIGINAL",
+            "handle read must not observe swapped path content"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_verified_private_file_fails_closed_on_untrusted_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-f6-untrusted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let target = base.join("service_state.json");
+        std::fs::write(
+            &target,
+            br#"{"unclean_starts":0,"last_start_ms":0,"safe_mode":false}"#,
+        )
+        .expect("write");
+        let res = super::read_verified_private_file(&target, &base, 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(res.is_err(), "untrusted dir must fail closed: {res:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_crash_state_fails_closed_on_untrusted_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-f6-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let st = CrashLoopState::default();
+        let res = persist_crash_state(&base, &st);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(res.is_err(), "untrusted dir must fail closed: {res:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_trusted_config_fails_closed_on_untrusted_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-f6-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let cfg_path = base.join("config.json");
+        std::fs::write(&cfg_path, b"{}").expect("write");
+        let res = load_trusted_config(&cfg_path, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(res.is_err(), "untrusted config must fail closed: {res:?}");
     }
 }
