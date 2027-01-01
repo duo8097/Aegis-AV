@@ -536,7 +536,9 @@ mod impersonation_guard_tests {
 
     #[test]
     fn revert_guard_reverts_on_early_return() {
-        unsafe { let _ = RevertToSelf(); }
+        unsafe {
+            let _ = RevertToSelf();
+        }
         fn early() -> Result<(), &'static str> {
             let ok = unsafe { ImpersonateSelf(SecurityImpersonation) };
             assert_ne!(ok, 0);
@@ -544,7 +546,10 @@ mod impersonation_guard_tests {
             Err("early")
         }
         let _ = early();
-        assert!(!thread_has_impersonation_token(), "must revert on early return");
+        assert!(
+            !thread_has_impersonation_token(),
+            "must revert on early return"
+        );
     }
 
     #[test]
