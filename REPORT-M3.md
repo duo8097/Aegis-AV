@@ -113,7 +113,7 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 ## Neuter proofs (this pass)
 - **Blocker 2 (`denied_prefix_blocks_aliases_and_not_siblings`) neutered** (replaced `aegis_quarantine::path_is_within` with raw `starts_with`): FAILED as expected (`denied path should be excluded: C:\PROGRAMDATA\AEGIS\config.json`, left=1 right=0, exit 101). Restored: passes.
 - **Blocker 3 (`dacl_check_rejects_other_unprivileged_and_unknown_sids`) neutered** (checker returned Ok(false) for all DACLs): FAILED as expected (`BUILTIN Guests must be rejected: D:(A;;GA;;;BG)`, exit 101). Restored: passes.
-- **Blocker 4:** no per-limit behavior-change tests added yet (partial wiring only) — neuter proof not produced. Follow-up required.
+- **Blocker 4 (`rate_limit_max_requests_behavior_changes_with_config`) neutered** (`ConnectionState::check_rate` returned `Ok(())`): FAILED as expected (`max=1 rejects 2nd`, exit 101). Restored: passes. Window/deadline tests use the same guard logic (window reset / deadline compare) and were added as behavior-change tests; read_timeout/max_instances runtime behavior tests still missing (see gaps).
 
 ## Fix pass (blocking review items) - partial
 - **Blocker 1 (done):** `win32_watch::parse_notify` now returns `WatchSignal::Overflow` for unparseable shapes (empty buffer, truncated header/name, bad NextEntryOffset, no parseable records). Zero-bytes overflow is handled in `poll()` with Win32 doc citation in comment. Added tests: `parse_notify_empty_buffer_is_overflow`, `parse_notify_truncated_header_is_overflow`, `parse_notify_truncated_name_is_overflow`, `parse_notify_bad_next_offset_is_overflow`, `parse_notify_zero_name_len_is_overflow`, `parse_notify_nonzero_bytes_but_no_actionable_records_is_not_silent`, `parse_notify_valid_record_parses`. Neuter proof (local, targeted): with end-guard removed, `parse_notify_truncated_header_is_overflow` failed with `left: [] right: [Overflow]` (EXIT 101); restored fix passes.
@@ -129,6 +129,24 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - **Unaligned ACE mask read in win32.rs (pre-existing):** follow-up small patch. Use `read_unaligned`; add targeted test. Not an M3 regression.
 - **Dead CallerIdentity fields (`session_id`/`is_service`):** follow-up. Populate from token or remove; no current authz bypass (DACL + is_admin/is_system checks).
 - **Config body-limit knob vs codec constant:** follow-up/hardening. Validate/reject mismatches and/or thread body limit through decoder; currently frame cap wired from config.
+
+## What changed since 7647c93 (for second fresh reviewer)
+- `crates/aegis-common/src/win32_watch.rs`: `parse_notify` fails closed to `WatchSignal::Overflow` on empty/truncated/bad-offset/zero-name/unknown/non-progressing buffers; zero-bytes overflow cited. Tests: `parse_notify_*` (7).
+- `crates/aegis-quarantine/src/lib.rs`: added `path_is_within` (reuses existing M2 `normalized_components`/`starts_with_components`/`canonicalize_lenient` only; `is_protected` unchanged).
+- `apps/aegis-service/src/watch/debounce.rs`: denied-prefix guard uses `path_is_within`; ignores 8.3/junction tests added (`denied_prefix_blocks_8_3_short_name_alias`, `denied_prefix_blocks_junction_into_dir`, #[ignore], fail on setup denial). Unit alias/sibling test: `denied_prefix_blocks_aliases_and_not_siblings`.
+- `apps/aegis-service/src/host.rs`: `watcher_denied_prefixes()` computes canonicalized roots once at startup; fails closed when data_dir cannot be canonicalized; main wires it into `_watcher_config`. Test: `host_watcher_denied_prefixes_exclude_aliases_and_not_siblings`.
+- `crates/aegis-common/src/win32_service.rs`: DACL checker delegates to M2 allowlist `crate::win32::platform::verify_dacl` (SYSTEM + BUILTIN\\Administrators only; null/empty/unknown/other trustees refused). Test: `dacl_check_rejects_other_unprivileged_and_unknown_sids`.
+- `crates/aegis-common/src/config.rs`: removed `ipc_max_body_bytes`/`ipc_max_frame_bytes` config knobs (single source = `codec::MAX_FRAME_BYTES`); kept/validated enforced knobs (`ipc_max_connections`, `ipc_max_requests_per_connection`, `ipc_rate_limit_window_ms`, `ipc_read_timeout_ms`, `ipc_connection_deadline_ms`).
+- `apps/aegis-service/src/ipc/{codec,server,mod}.rs` + `main.rs`: one frame/body limit constant; PipeServerConfig defaults derived from ServiceConfig; host wires enforced limits. Tests: `pipe_config_defaults_match_service_config`, `rate_limit_max_requests_behavior_changes_with_config`, `rate_limit_window_behavior_changes_with_config`, `connection_deadline_behavior_changes_with_config`, `replay_window_request_id_behavior_changes`.
+- `scripts/check_unsafe_inventory.py` + `.github/workflows/ci.yml`: fail-closed unsafe allowlist/inventory checker (required function/source-token presence; nonzero on parse/unknown) + CI self-test step. Inventory: `docs/development/unsafe-inventory.md` function-name based.
+
+## Residual risks / known gaps
+- F3 (recorded): stalled-client unblock is disconnect-after-timeout (CancelIoEx best-effort on sync read). 
+- F6 (recorded): path-based verify-then-read TOCTOU remains.
+- Remote SMB client untested in CI.
+- Watcher not started in slice 1 (real-time protection NOT active); roots/config wiring is ready.
+- No runtime behavior-change tests for `max_connections`/`read_timeout` (config-wired; defaults-source test exists) and no neuter proof for those two.
+- Unsafe inventory is allowlist+required-name based, not full AST proof of every unsafe block.
 
 ## Final-head CI (read from logs)
 - **53097233251 (dfe9f97, HEAD) GREEN:** Lint (fmt + clippy) ✅ (includes `python scripts/check_unsafe_inventory.py` => `unsafe inventory check: OK`); Build and test (Windows, MSVC) ✅; M3 service tests (Windows) ✅; Fuzz smoke (Ubuntu, nightly) ✅; MSRV (Rust 1.95) ✅; Pipe security tests (manual dispatch) skipped (workflow_dispatch-only).
