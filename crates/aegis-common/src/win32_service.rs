@@ -340,9 +340,9 @@ pub mod windows {
             if sid_offset >= ace_size {
                 return Err(format!("ACE SID offset out of bounds (type=0x{ace_type:x}, off={sid_offset}, size={ace_size})"));
             }
-            let sid_ptr = (ace as *const u8).add(sid_offset) as *const core::ffi::c_void;
+            let sid_ptr = (ace as *const u8).add(sid_offset) as *mut core::ffi::c_void;
             for sid in &unpriv {
-                if EqualSid(sid_ptr, sid.as_ptr() as *const core::ffi::c_void) != 0 {
+                if EqualSid(sid_ptr, sid.as_ptr() as *mut core::ffi::c_void) != 0 {
                     return Ok(true);
                 }
             }
