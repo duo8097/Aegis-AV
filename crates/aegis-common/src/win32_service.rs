@@ -15,7 +15,9 @@ pub mod windows {
     };
 
     type Handler = Box<dyn Fn() + Send + Sync + 'static>;
+    type Runner = Box<dyn Fn() + Send + Sync + 'static>;
     static STOP_HANDLER: OnceLock<Handler> = OnceLock::new();
+    static HOST_RUNNER: OnceLock<Runner> = OnceLock::new();
     static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static STOP_CVAR: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
@@ -101,12 +103,16 @@ pub mod windows {
         };
         let _ = SetServiceStatus(handle, &running);
 
-        // Block until SCM requests stop. The host main is responsible for setting the stop
-        // handler to trigger graceful shutdown of IPC/scheduler/watchers before notifying.
-        let (lock, cv) = stop_cvar();
-        if let Ok(mut g) = lock.lock() {
-            while !*g && !STOP_REQUESTED.load(Ordering::SeqCst) {
-                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        // Run host loop if registered; it must return when stop is requested.
+        if let Some(run) = HOST_RUNNER.get() {
+            run();
+        } else {
+            // Fallback: block until SCM requests stop.
+            let (lock, cv) = stop_cvar();
+            if let Ok(mut g) = lock.lock() {
+                while !*g && !STOP_REQUESTED.load(Ordering::SeqCst) {
+                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
             }
         }
         report_stopped();
@@ -131,6 +137,10 @@ pub mod windows {
 
     pub fn set_stop_handler(handler: impl Fn() + Send + Sync + 'static) {
         let _ = STOP_HANDLER.set(Box::new(handler));
+    }
+
+    pub fn set_host_runner(runner: impl Fn() + Send + Sync + 'static) {
+        let _ = HOST_RUNNER.set(Box::new(runner));
     }
 
     pub fn request_stop() {

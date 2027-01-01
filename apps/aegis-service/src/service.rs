@@ -88,6 +88,7 @@ pub struct ServiceHost<D, Q> {
     quarantine: Q,
     status: ServiceStatus,
     config: ServiceConfig,
+    reload_hook: Option<Box<dyn FnMut() -> Result<String, String> + Send>>,
 }
 
 impl<D, Q> ServiceHost<D, Q> {
@@ -97,11 +98,20 @@ impl<D, Q> ServiceHost<D, Q> {
             quarantine,
             status: ServiceStatus::default(),
             config: ServiceConfig::default(),
+            reload_hook: None,
         }
     }
 
     pub fn with_config(mut self, config: ServiceConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_reload_hook(
+        mut self,
+        hook: impl FnMut() -> Result<String, String> + Send + 'static,
+    ) -> Self {
+        self.reload_hook = Some(Box::new(hook));
         self
     }
 
@@ -176,7 +186,20 @@ where
             }
             RequestOp::Restore { item_id } => self.handle_restore(req.request_id, item_id),
             RequestOp::Purge { item_id } => self.handle_purge(req.request_id, item_id),
-            RequestOp::ReloadConfig => Response::ok(req.request_id, "config reload requested"),
+            RequestOp::ReloadConfig => {
+                if let Some(hook) = &mut self.reload_hook {
+                    match hook() {
+                        Ok(msg) => Response::ok(req.request_id, msg),
+                        Err(err) => Response::error(req.request_id, ResponseStatus::Error, err),
+                    }
+                } else {
+                    Response::error(
+                        req.request_id,
+                        ResponseStatus::Error,
+                        "reload not configured",
+                    )
+                }
+            }
             RequestOp::SetSchedule { enabled } => {
                 self.status.schedule_enabled = *enabled;
                 Response::ok(req.request_id, format!("schedule_enabled={enabled}"))

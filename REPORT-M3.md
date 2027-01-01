@@ -52,6 +52,10 @@
 
 Do not push to main. Do not merge. Remaining steps above are the exact continuation plan.
 
+## Before-step-2 verifications (required)
+1. **Impersonation (done):** `ipc/server.rs` reads frame first (`read_frame_with_timeout`) then calls `pipe_client_identity` then dispatches; no FS/quarantine action occurs in impersonated scope. `win32_pipe::pipe_client_identity` uses RAII `RevertImpersonationGuard` (Drop => `RevertToSelf`) so revert happens on success/error/panic/early return. Local tests pass: `win32_pipe::impersonation_guard_tests::{revert_guard_reverts_on_normal_drop,revert_guard_reverts_on_panic,revert_guard_reverts_on_early_return,revert_guard_reverts_on_error_path}` (assert no impersonation token remains = reverted to self/process token). CI 53081888310 (5db32d0): M3 service tests job GREEN (named gate tests + DACL negative tests all ok) but Build/test (Windows, MSVC) failed at `cargo fmt -- --check` before workspace tests ran (impersonation guard tests not executed on that run). Fmt fixed in 1300a15; CI 53083904894 pending.
+2. **Lifecycle DACL assertion (c9cce23) proof (done):** before=`assert!(!sdout.contains(";;;WD")...)` (whole SDDL) after=check DACL only (`sdout.split("S:").next()...`). Reason: CI 52914452860 sdshow returned `D:(...BA)(...SY)S:(AU;FA;...;;;WD)` where WD was in SACL audit ACE, not DACL grant (false positive). Not weaker: DACL still rejects WD/BU/AU. Negative tests added and passed on CI 53081888310 M3 service tests job: `dacl_check_rejects_wd_bu_au_grants`, `dacl_check_ignores_sacl_and_accepts_restricted_dacl` (SACL-only WD/BU/AU accepted), `dacl_check_rejects_when_dacl_has_wd_even_if_sacl_also_present`.
+
 ## Unsafe inventory
 - `docs/development/unsafe-inventory.md` (M3 additions + win32.rs lines). No unsafe outside ADR-016 allowlisted win32 modules.
 
