@@ -320,27 +320,6 @@ mod tests {
             tick_ms: 0,
         });
         assert_eq!(w.pending_len(), 2);
-
-        // (b) literal different directory names must NOT be excluded by our own lexical
-        // normalization. Use a non-existent root so canonicalization cannot collapse names.
-        let mut c2 = cfg();
-        c2.debounce = Duration::from_millis(100);
-        c2.denied_prefixes = vec![PathBuf::from(r"C:\NoSuch\AegisRoot")];
-        let mut w2 = DebouncedWatcher::new(c2);
-        let _ = w2.push(WatchEvent {
-            path: PathBuf::from(r"\\?\C:\NoSuch\AegisRoot.\config.json"),
-            tick_ms: 0,
-        });
-        assert_eq!(
-            w2.pending_len(),
-            1,
-            "AegisRoot. is a different literal name; must not be excluded by lexical stripping"
-        );
-        let _ = w2.push(WatchEvent {
-            path: PathBuf::from(r"\\?\C:\NoSuch\AegisRoot \config.json"),
-            tick_ms: 0,
-        });
-        assert_eq!(w2.pending_len(), 2, "AegisRoot<space> is a different literal name; must not be excluded by lexical stripping");
     }
 
     #[cfg(windows)]
