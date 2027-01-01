@@ -321,4 +321,106 @@ mod tests {
         });
         assert_eq!(w.pending_len(), 2);
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "env-dependent: requires 8.3 short-name generation on temp volume; must FAIL when setup denied"]
+    fn denied_prefix_blocks_8_3_short_name_alias() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-m3-longname-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let denied = base.join("AegisDataDirLongNameForShortNameTest");
+        std::fs::create_dir_all(&denied).expect("create denied dir (setup must not be denied)");
+        // Query short path via PowerShell/Add-Type (FAIL if unavailable).
+
+        let ps = format!(
+            "$p='{}'; $a = Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode)] public static extern int GetShortPathName(string l, System.Text.StringBuilder s, int b);' -Name K -Namespace W -PassThru; $sb=[System.Text.StringBuilder]::new(1024); $n=$a::GetShortPathName($p,$sb,$sb.Capacity); if($n -le 0){{ exit 2 }}; [Console]::Out.Write($sb.ToString())",
+            denied.display()
+        );
+        let short_out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .output()
+            .expect("powershell must be available");
+        assert!(
+            short_out.status.success(),
+            "GetShortPathName failed (8.3 may be disabled) - FAIL not skip: {short_out:?}"
+        );
+        let short = String::from_utf8_lossy(&short_out.stdout)
+            .trim()
+            .to_string();
+        assert!(
+            !short.is_empty() && short != denied.display().to_string(),
+            "short name not distinct - FAIL: short={short}"
+        );
+        let mut c = cfg();
+        c.debounce = Duration::from_millis(100);
+        c.denied_prefixes = vec![denied.clone()];
+        let mut w = DebouncedWatcher::new(c);
+        let child = PathBuf::from(&short).join("config.json");
+        let _ = w.push(WatchEvent {
+            path: child,
+            tick_ms: 0,
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            w.pending_len(),
+            0,
+            "8.3 short-name alias of denied dir must be excluded"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "env-dependent: requires junction creation; must FAIL when setup denied"]
+    fn denied_prefix_blocks_junction_into_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-m3-junc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let denied = base.join("real");
+        let junc = base.join("junction");
+        std::fs::create_dir_all(&denied).expect("create denied dir (setup must not be denied)");
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.display().to_string(),
+                &denied.display().to_string(),
+            ])
+            .output()
+            .expect("cmd must be available");
+        assert!(
+            out.status.success(),
+            "mklink /J failed (setup must not be denied): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut c = cfg();
+        c.debounce = Duration::from_millis(100);
+        c.denied_prefixes = vec![denied.clone()];
+        let mut w = DebouncedWatcher::new(c);
+        let _ = w.push(WatchEvent {
+            path: junc.join("config.json"),
+            tick_ms: 0,
+        });
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir", &junc.display().to_string()])
+            .output();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            w.pending_len(),
+            0,
+            "junction alias into denied dir must be excluded"
+        );
+    }
 }
