@@ -158,13 +158,17 @@ mod windows_impl {
         }
     }
 
-    fn parse_notify(buf: &[u8], base: &Path) -> Vec<WatchSignal> {
+    pub(crate) fn parse_notify(buf: &[u8], base: &Path) -> Vec<WatchSignal> {
         let mut out = Vec::new();
         let mut offset = 0usize;
+        if buf.is_empty() {
+            // Should be handled by caller, but never silently drop.
+            return vec![WatchSignal::Overflow];
+        }
         loop {
             // Need at least NextEntryOffset(u32)+Action(u32)+FileNameLength(u32).
             if offset + 12 > buf.len() {
-                break;
+                return vec![WatchSignal::Overflow];
             }
             // SAFETY: bounds checked above; read_unaligned avoids unaligned-reference UB on u8 buffer.
             let base_ptr = unsafe { buf.as_ptr().add(offset) };
@@ -174,38 +178,46 @@ mod windows_impl {
             let name_len =
                 unsafe { std::ptr::read_unaligned(base_ptr.add(8).cast::<u32>()) } as usize;
             let name_off = offset + 12;
-            if name_off + name_len <= buf.len() && name_len > 0 {
-                let name_bytes = &buf[name_off..name_off + name_len];
-                let mut u16s = Vec::with_capacity(name_len / 2);
-                let (chunks, _rem) = name_bytes.as_chunks::<2>();
-                for chunk in chunks {
-                    u16s.push(u16::from_le_bytes(*chunk));
-                }
-                let name = String::from_utf16_lossy(&u16s);
-                let path = base.join(name);
-                if matches!(
-                    action,
-                    FILE_ACTION_ADDED
-                        | FILE_ACTION_MODIFIED
-                        | FILE_ACTION_REMOVED
-                        | FILE_ACTION_RENAMED_NEW_NAME
-                        | FILE_ACTION_RENAMED_OLD_NAME
-                ) {
-                    out.push(WatchSignal::Changed(path));
-                }
+            if name_len == 0 || name_off + name_len > buf.len() {
+                // Truncated/malformed record: rescan dirty scope.
+                return vec![WatchSignal::Overflow];
+            }
+            let name_bytes = &buf[name_off..name_off + name_len];
+            let mut u16s = Vec::with_capacity(name_len / 2);
+            let (chunks, rem) = name_bytes.as_chunks::<2>();
+            if !rem.is_empty() {
+                return vec![WatchSignal::Overflow];
+            }
+            for chunk in chunks {
+                u16s.push(u16::from_le_bytes(*chunk));
+            }
+            let name = String::from_utf16_lossy(&u16s);
+            let path = base.join(name);
+            if matches!(
+                action,
+                FILE_ACTION_ADDED
+                    | FILE_ACTION_MODIFIED
+                    | FILE_ACTION_REMOVED
+                    | FILE_ACTION_RENAMED_NEW_NAME
+                    | FILE_ACTION_RENAMED_OLD_NAME
+            ) {
+                out.push(WatchSignal::Changed(path));
+            } else {
+                // Unknown action but structurally parseable: treat conservatively as changed.
+                out.push(WatchSignal::Changed(path));
             }
             if next_entry_offset == 0 {
                 break;
             }
             // Prevent infinite loop / out-of-bounds from malformed offset.
             if next_entry_offset < 12 || offset.saturating_add(next_entry_offset) > buf.len() {
-                break;
+                return vec![WatchSignal::Overflow];
             }
             offset += next_entry_offset;
         }
         if out.is_empty() {
-            // No parseable records but bytes returned - treat conservatively as overflow/rescan marker.
-            // (Better noisy than silent miss.)
+            // Non-zero bytes but no parseable records => overflow/rescan (never silently drop).
+            return vec![WatchSignal::Overflow];
         }
         out
     }
@@ -237,5 +249,88 @@ impl DirWatcher {
             std::io::ErrorKind::Unsupported,
             "Windows-only",
         ))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows_impl::{parse_notify, WatchSignal};
+    use std::path::PathBuf;
+
+    fn make_record(next: u32, action: u32, name: &str) -> Vec<u8> {
+        let name_u16: Vec<u16> = name.encode_utf16().collect();
+        let name_len = (name_u16.len() * 2) as u32;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&next.to_le_bytes());
+        buf.extend_from_slice(&action.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        for c in name_u16 {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_notify_empty_buffer_is_overflow() {
+        let out = parse_notify(&[], &PathBuf::from("C:\\root"));
+        assert_eq!(out, vec![WatchSignal::Overflow]);
+    }
+
+    #[test]
+    fn parse_notify_truncated_header_is_overflow() {
+        let out = parse_notify(&[1, 2, 3], &PathBuf::from("C:\\root"));
+        assert_eq!(out, vec![WatchSignal::Overflow]);
+    }
+
+    #[test]
+    fn parse_notify_truncated_name_is_overflow() {
+        // name_len says 10 bytes but only 2 bytes present
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next
+        buf.extend_from_slice(&3u32.to_le_bytes()); // action FILE_ACTION_MODIFIED
+        buf.extend_from_slice(&10u32.to_le_bytes()); // name_len
+        buf.extend_from_slice(&b"ab"[..]); // truncated
+        let out = parse_notify(&buf, &PathBuf::from("C:\\root"));
+        assert_eq!(out, vec![WatchSignal::Overflow]);
+    }
+
+    #[test]
+    fn parse_notify_bad_next_offset_is_overflow() {
+        let mut buf = make_record(1, 3, "a.txt"); // next=1 is invalid (<12)
+                                                  // pad to look like there could be more
+        buf.extend_from_slice(&[0u8; 16]);
+        let out = parse_notify(&buf, &PathBuf::from("C:\\root"));
+        assert_eq!(out, vec![WatchSignal::Overflow]);
+    }
+
+    #[test]
+    fn parse_notify_zero_name_len_is_overflow() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // zero name len
+        let out = parse_notify(&buf, &PathBuf::from("C:\\root"));
+        assert_eq!(out, vec![WatchSignal::Overflow]);
+    }
+
+    #[test]
+    fn parse_notify_nonzero_bytes_but_no_actionable_records_is_not_silent() {
+        // Structurally parseable unknown-action record is treated conservatively as Changed (not silent drop).
+        let buf = make_record(0, 0xDEAD_BEEF, "x.txt");
+        let out = parse_notify(&buf, &PathBuf::from("C:\\root"));
+        assert_eq!(
+            out,
+            vec![WatchSignal::Changed(PathBuf::from("C:\\root\\x.txt"))]
+        );
+    }
+
+    #[test]
+    fn parse_notify_valid_record_parses() {
+        let buf = make_record(0, 3 /* FILE_ACTION_MODIFIED */, "a.txt");
+        let out = parse_notify(&buf, &PathBuf::from("C:\\root"));
+        assert_eq!(
+            out,
+            vec![WatchSignal::Changed(PathBuf::from("C:\\root\\a.txt"))]
+        );
     }
 }

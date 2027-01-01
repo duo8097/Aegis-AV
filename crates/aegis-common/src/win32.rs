@@ -39,7 +39,7 @@ pub struct RegistryValue {
 }
 
 #[cfg(windows)]
-mod platform {
+pub(crate) mod platform {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
@@ -1546,7 +1546,7 @@ mod platform {
     ///
     /// `dacl` is null or a valid ACL: the descriptor from
     /// `GetNamedSecurityInfoW`, or a buffer built by the tests.
-    pub(super) fn verify_dacl(dacl: *const ACL) -> io::Result<()> {
+    pub(crate) fn verify_dacl(dacl: *const ACL) -> io::Result<()> {
         if dacl.is_null() {
             // A null DACL grants everyone full access.
             return Err(io::Error::new(

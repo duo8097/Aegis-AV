@@ -97,7 +97,13 @@ fn service_lifecycle_install_start_stop_delete() {
         panic!("sc sdshow missing restricted DACL: {}", sdout);
     }
     // No WD/AU/BU grants (unprivileged) should appear in the DACL.
-    assert_dacl_has_no_unprivileged_grants(&sdout);
+    // sc sdshow may include extra lines; extract the SDDL line.
+    let sddl = sdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("D:") || l.starts_with("O:"))
+        .unwrap_or(sdout.trim());
+    assert_dacl_has_no_unprivileged_grants(sddl);
 
     // Do not actually start the service here (it would require a real SCM service binary behaving as service).
     // We only validate create/query/delete lifecycle to prove SCM install/remove works. Starting is covered when
@@ -173,6 +179,34 @@ fn dacl_check_rejects_callback_allow_ace_unprivileged_grants() {
     let cb_users = "D:(XA;;GA;;;BU)";
     let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(cb_users));
     assert!(r.is_err(), "callback allow ACE for BU must be rejected");
+}
+
+#[test]
+fn dacl_check_rejects_other_unprivileged_and_unknown_sids() {
+    // Allowlist is SYSTEM (SY) + Administrators (BA) only. Everything else refused.
+    let cases = [
+        ("D:(A;;GA;;;BG)", "BUILTIN Guests"),
+        ("D:(A;;GA;;;S-1-5-32-546)", "Guests raw SID"),
+        ("D:(A;;GA;;;AN)", "Anonymous Logon"),
+        ("D:(A;;GA;;;S-1-5-7)", "Anonymous raw SID"),
+        ("D:(A;;GA;;;NU)", "Network"),
+        ("D:(A;;GA;;;S-1-5-2)", "Network raw SID"),
+        ("D:(A;;GA;;;IU)", "Interactive"),
+        ("D:(A;;GA;;;S-1-5-4)", "Interactive raw SID"),
+        ("D:(A;;GA;;;S-1-5-21-1-2-3-1000)", "domain SID"),
+        ("D:(A;;GA;;;S-1-5-99-0-0)", "unknown SID"),
+        (
+            "D:(A;;GA;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)",
+            "mixed trusted+untrusted",
+        ),
+    ];
+    for (sddl, name) in cases {
+        let r = std::panic::catch_unwind(|| assert_dacl_has_no_unprivileged_grants(sddl));
+        assert!(r.is_err(), "{name} must be rejected: {sddl}");
+    }
+    // Positive: allowlist-only DACL is accepted.
+    let ok = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)";
+    assert_dacl_has_no_unprivileged_grants(ok);
 }
 
 #[test]

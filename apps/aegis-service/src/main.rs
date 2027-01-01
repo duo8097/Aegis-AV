@@ -91,7 +91,11 @@ fn run_console(control: Arc<ServiceControl>) {
         InMemoryDetectionStore::new(),
         ConsoleQuarantineStore,
     )));
-    let cfg = PipeServerConfig::default();
+    // Dev-only: never bind production pipe name.
+    let cfg = PipeServerConfig {
+        pipe_name: r"\\.\pipe\aegis-av-console".to_owned(),
+        ..PipeServerConfig::default()
+    };
     let _ = server::run_named_pipe_server_concurrent(host, cfg, stop);
     control.set_state(ServiceRunState::Stopped);
 }
@@ -166,7 +170,12 @@ fn run_host(control: Arc<ServiceControl>, config_path: PathBuf) {
             },
         ),
     ));
-    let pipe_cfg = PipeServerConfig::default();
+    // One source of truth: derive enforced pipe limits from validated ServiceConfig.
+    let pipe_cfg = PipeServerConfig {
+        max_instances: config.service.ipc_max_connections.max(1) as u32,
+        max_frame_bytes: config.service.ipc_max_frame_bytes,
+        ..PipeServerConfig::default()
+    };
     let pipe_result = server::run_named_pipe_server_concurrent(host, pipe_cfg, stop);
 
     match pipe_result {
