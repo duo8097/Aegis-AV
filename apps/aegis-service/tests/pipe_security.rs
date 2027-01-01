@@ -37,38 +37,55 @@ fn real_pipe_rejects_unauthorized_and_accepts_admin() {
 #[ignore = "CI-only: real named pipe stalled-client timeout test; requires Windows admin runner"]
 fn real_pipe_stalled_client_times_out_no_lingering_reader() {
     use std::time::{Duration, Instant};
-    let name = format!(r"\\.\pipe\aegis-m3-stall-{}", std::process::id());
-    let server = aegis_common::win32_pipe::create_pipe_server(&name, 1, 64 * 1024, 64 * 1024)
-        .expect("create pipe");
-    let name2 = name.clone();
-    // Client connects but sends nothing.
-    let client = std::thread::spawn(move || {
-        let _c = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&name2)
-            .expect("connect");
-        std::thread::sleep(Duration::from_millis(1500));
-        // drop closes
-    });
-    aegis_common::win32_pipe::connect_pipe(&server).expect("server connect");
-    let start = Instant::now();
-    let err = aegis_service::ipc::server::read_frame_with_timeout(
-        &server,
-        1024 * 1024,
-        Duration::from_millis(200),
-    )
-    .expect_err("stalled client must timeout");
-    let elapsed = start.elapsed();
-    assert!(err.contains("timeout"), "expected timeout, got: {err}");
+
+    fn run_case(read_timeout_ms: u64, label: &str) -> Duration {
+        let name = format!(r"\\.\pipe\aegis-m3-stall-{label}-{}", std::process::id());
+        let server = aegis_common::win32_pipe::create_pipe_server(&name, 1, 64 * 1024, 64 * 1024)
+            .expect("create pipe");
+        let name2 = name.clone();
+        // Client connects but sends nothing.
+        let client = std::thread::spawn(move || {
+            let _c = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&name2)
+                .expect("connect");
+            std::thread::sleep(Duration::from_millis(1500));
+            // drop closes
+        });
+        aegis_common::win32_pipe::connect_pipe(&server).expect("server connect");
+        let start = Instant::now();
+        let err = aegis_service::ipc::server::read_frame_with_timeout(
+            &server,
+            1024 * 1024,
+            Duration::from_millis(read_timeout_ms),
+        )
+        .expect_err("stalled client must timeout");
+        let elapsed = start.elapsed();
+        assert!(err.contains("timeout"), "expected timeout, got: {err}");
+        assert!(
+            elapsed >= Duration::from_millis(read_timeout_ms.saturating_sub(20)),
+            "timeout returned too early for configured value {read_timeout_ms}ms: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout took too long: {elapsed:?}"
+        );
+        let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
+        let _ = client.join();
+        elapsed
+    }
+
+    // Config-driven behavior change: different configured read timeout changes observed timeout.
+    let short = run_case(150, "short");
+    let long = run_case(450, "long");
     assert!(
-        elapsed < Duration::from_secs(5),
-        "timeout took too long: {elapsed:?}"
+        long > short,
+        "configured read_timeout must change behavior: short={short:?} long={long:?}"
     );
-    let _ = aegis_common::win32_pipe::disconnect_pipe(&server);
-    let _ = client.join();
 
     // Half-frame case: send length prefix indicating body but send no body.
+    let half_timeout_ms: u64 = 200;
     let name = format!(r"\\.\pipe\aegis-m3-half-{}", std::process::id());
     let server = aegis_common::win32_pipe::create_pipe_server(&name, 1, 64 * 1024, 64 * 1024)
         .expect("create pipe");
@@ -90,11 +107,12 @@ fn real_pipe_stalled_client_times_out_no_lingering_reader() {
     let err = aegis_service::ipc::server::read_frame_with_timeout(
         &server,
         1024 * 1024,
-        Duration::from_millis(200),
+        Duration::from_millis(half_timeout_ms),
     )
     .expect_err("half frame must timeout");
     let elapsed = start.elapsed();
     assert!(err.contains("timeout"), "expected timeout, got: {err}");
+    assert!(elapsed >= Duration::from_millis(half_timeout_ms.saturating_sub(20)));
     assert!(
         elapsed < Duration::from_secs(5),
         "timeout took too long: {elapsed:?}"
@@ -389,6 +407,128 @@ fn real_pipe_squatted_name_refused_at_startup() {
         "expected squatted-name refusal (access denied/already exists), got os_error={code} kind={:?} err={err}",
         err.kind()
     );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "CI-only: real named pipe max_instances config behavior test; requires Windows admin runner"]
+fn real_pipe_max_instances_config_changes_behavior() {
+    use aegis_service::ipc::server::{
+        run_named_pipe_server_concurrent_with_ready, PipeServerConfig,
+    };
+    use aegis_service::service::{InMemoryDetectionStore, ServiceHost};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Default)]
+    struct Noop;
+    impl aegis_service::service::QuarantineStoreApi for Noop {
+        fn quarantine_candidate(
+            &mut self,
+            _candidate: &aegis_quarantine::QuarantineCandidate,
+        ) -> Result<String, aegis_quarantine::QuarantineError> {
+            Err(aegis_quarantine::QuarantineError::NotEligible(
+                "noop".to_owned(),
+            ))
+        }
+        fn restore_item(
+            &mut self,
+            item_id: &aegis_service::ipc::QuarantineItemId,
+        ) -> Result<String, aegis_quarantine::QuarantineError> {
+            Err(aegis_quarantine::QuarantineError::NotFound(
+                item_id.0.clone(),
+            ))
+        }
+        fn purge_item(
+            &mut self,
+            item_id: &aegis_service::ipc::QuarantineItemId,
+        ) -> Result<(), aegis_quarantine::QuarantineError> {
+            Err(aegis_quarantine::QuarantineError::NotFound(
+                item_id.0.clone(),
+            ))
+        }
+    }
+
+    fn try_connect(name: &str) -> Result<std::fs::File, i32> {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+        {
+            Ok(f) => Ok(f),
+            Err(e) => Err(e.raw_os_error().unwrap_or(-1)),
+        }
+    }
+
+    fn run_case(max_instances: u32) -> (bool, bool) {
+        let name = format!(
+            r"\\.\pipe\aegis-m3-maxinst-{max_instances}-{}",
+            std::process::id()
+        );
+        let host = Arc::new(Mutex::new(ServiceHost::new(
+            InMemoryDetectionStore::new(),
+            Noop,
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let cfg = PipeServerConfig {
+            pipe_name: name.clone(),
+            max_instances,
+            max_frame_bytes: 1024 * 1024,
+            max_requests_per_connection: 8,
+            rate_window_ms: 10_000,
+            connection_deadline_ms: 2_000,
+            read_timeout_ms: 500,
+        };
+        let stop2 = stop.clone();
+        let host2 = host.clone();
+        let ready2 = ready.clone();
+        let srv = std::thread::spawn(move || {
+            run_named_pipe_server_concurrent_with_ready(host2, cfg, stop2, Some(ready2))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ready.load(Ordering::SeqCst) < max_instances as usize {
+            assert!(Instant::now() < deadline, "server not ready");
+            if srv.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // first connect should succeed
+        let c1 = try_connect(&name);
+        let c1_ok = c1.is_ok();
+        // second connect attempt: with max_instances=1 should get pipe busy/unavailable; with 2 should succeed.
+        let c2 = try_connect(&name);
+        let c2_ok = c2.is_ok();
+        drop(c1);
+        drop(c2);
+        stop.store(true, Ordering::SeqCst);
+        // Unblock server: connect a dummy client if needed
+        let _ = try_connect(&name);
+        let _ = srv.join();
+        (c1_ok, c2_ok)
+    }
+
+    let (one_c1, one_c2) = run_case(1);
+    let (two_c1, two_c2) = run_case(2);
+    assert!(one_c1, "max_instances=1 must accept first client");
+    assert!(
+        !one_c2,
+        "max_instances=1 must refuse/block second concurrent client"
+    );
+    assert!(two_c1, "max_instances=2 must accept first client");
+    assert!(
+        two_c2,
+        "max_instances=2 must accept second concurrent client"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "CI-only: Windows named pipe test"]
+fn real_pipe_max_instances_config_changes_behavior() {
+    eprintln!("windows-only");
 }
 
 #[cfg(not(windows))]
