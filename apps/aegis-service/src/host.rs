@@ -379,9 +379,11 @@ mod tests {
         ));
         let logs = base.join("logs");
         std::fs::create_dir_all(&logs).expect("create temp dir");
-        let mut cfg = Config::default();
-        cfg.data_dir = base.clone();
-        cfg.log_file = Some(logs.join("service.log"));
+        let cfg = Config {
+            data_dir: base.clone(),
+            log_file: Some(logs.join("service.log")),
+            ..Config::default()
+        };
 
         let prefixes = watcher_denied_prefixes(&cfg).expect("roots must resolve");
         let canon = std::fs::canonicalize(&base).unwrap();
