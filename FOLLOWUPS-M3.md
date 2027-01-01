@@ -1,5 +1,11 @@
 # FOLLOWUPS-M3
 
+## SLICE-2 GATES (MUST be done, with tests, before watcher/scanner wiring or any real-time protection is enabled)
+1. **Direction (b) real-name test (CI-only, ignored; MUST FAIL not skip when setup is denied):** create real on-disk sibling directories named `Aegis.` and `Aegis ` (via `\\?\` path) next to the data dir and prove the watcher deny guard does **not** exclude them. Reason prior unit case was removed: non-verbatim trailing-dot/space spellings are collapsed by Win32/canonicalize on Windows, making the unit assertion OS-unstable; this gate requires a real-FS/CI proof.
+2. **Event-derived path identity:** open event-derived paths in verbatim form (`\\?\`) or by file ID, and verify the opened handle's final path or file ID matches the event before scanning. Add regression test with an `x.`-style name (CI-only ignored; FAIL not skip when setup is denied).
+3. **Watcher exclusion-root wiring:** wire canonicalized exclusion roots into the running watcher/scanner path, computed once at startup; fail closed if a required root cannot be resolved (no unguarded watcher start).
+4. **Real-time-operation follow-ups already listed below:** drain decode removal, F6 verify-then-read + fsync, safe-mode read-only diagnostics (must be addressed before/with real-time wiring as applicable).
+
 Non-blocking items from `C:\Users\duo8097\AppData\Local\Temp\opencode\REVIEW-M3-SLICE1-RE.md` (second slice-1 review). No GitHub issues opened.
 
 | Severity | File | Item | Proposed fix |
