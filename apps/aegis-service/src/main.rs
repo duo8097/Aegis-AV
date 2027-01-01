@@ -121,6 +121,26 @@ fn run_host(control: Arc<ServiceControl>, config_path: PathBuf) {
     };
 
     let config_cell = Arc::new(ConfigCell::new(config.clone()));
+
+    // Compute watcher exclusion roots once at startup. Fail closed if unresolved.
+    let watcher_denied_prefixes = match aegis_service::host::watcher_denied_prefixes(&config) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("aegis-service: watcher exclusion roots unresolved (fail closed): {e}");
+            control.set_state(ServiceRunState::SafeMode);
+            wait_for_stop(&control);
+            control.set_state(ServiceRunState::Stopped);
+            return;
+        }
+    };
+    // Wired for watcher/scheduler consumers (slice 2 starts watcher; roots are precomputed here).
+    let _watcher_config = aegis_service::watch::debounce::WatcherConfig {
+        debounce: std::time::Duration::from_millis(config.service.watcher_debounce_ms),
+        max_items: config.service.watcher_queue_max_items,
+        max_bytes: config.service.watcher_queue_max_bytes,
+        denied_prefixes: watcher_denied_prefixes,
+    };
+
     if crash_state.safe_mode {
         control.set_state(ServiceRunState::SafeMode);
         eprintln!("aegis-service: safe mode (crash-loop detected)");
@@ -171,9 +191,10 @@ fn run_host(control: Arc<ServiceControl>, config_path: PathBuf) {
         ),
     ));
     // One source of truth: derive enforced pipe limits from validated ServiceConfig.
+    // Frame/body size is a single constant (codec::MAX_FRAME_BYTES), not a config knob.
     let pipe_cfg = PipeServerConfig {
         max_instances: config.service.ipc_max_connections.max(1) as u32,
-        max_frame_bytes: config.service.ipc_max_frame_bytes,
+        max_frame_bytes: aegis_service::ipc::codec::MAX_FRAME_BYTES,
         max_requests_per_connection: config.service.ipc_max_requests_per_connection,
         rate_window_ms: config.service.ipc_rate_limit_window_ms,
         read_timeout_ms: config.service.ipc_read_timeout_ms,

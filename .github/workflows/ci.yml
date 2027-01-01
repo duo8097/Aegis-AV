@@ -40,6 +40,9 @@ jobs:
       - name: Check unsafe inventory / allowlist
         run: python scripts/check_unsafe_inventory.py
 
+      - name: Unsafe inventory self-test
+        run: python scripts/check_unsafe_inventory.py --self-test
+
   ci:
     name: Build and test (Windows, MSVC)
     needs: [lint]
@@ -64,6 +67,9 @@ jobs:
 
       - name: Check unsafe inventory / allowlist
         run: python scripts/check_unsafe_inventory.py
+
+      - name: Unsafe inventory self-test
+        run: python scripts/check_unsafe_inventory.py --self-test
 
       - name: Run tests
         run: cargo test --workspace --locked

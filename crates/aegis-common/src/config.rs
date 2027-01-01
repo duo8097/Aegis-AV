@@ -143,10 +143,6 @@ pub struct ServiceConfig {
     pub watcher_queue_max_bytes: usize,
     /// Maximum concurrent connections to the control pipe.
     pub ipc_max_connections: usize,
-    /// Maximum IPC frame size in bytes.
-    pub ipc_max_frame_bytes: usize,
-    /// Maximum IPC request body in bytes.
-    pub ipc_max_body_bytes: usize,
     /// Maximum requests per connection within the rate-limit window.
     pub ipc_max_requests_per_connection: u32,
     /// IPC per-connection rate-limit window (ms).
@@ -167,8 +163,6 @@ impl Default for ServiceConfig {
             watcher_queue_max_items: 10_000,
             watcher_queue_max_bytes: 16 * 1024 * 1024,
             ipc_max_connections: 4,
-            ipc_max_frame_bytes: 1024 * 1024,
-            ipc_max_body_bytes: 256 * 1024,
             ipc_max_requests_per_connection: 64,
             ipc_rate_limit_window_ms: 10_000,
             ipc_read_timeout_ms: 5_000,
@@ -204,17 +198,7 @@ impl ServiceConfig {
                 "service.ipc_max_connections must be greater than zero".to_owned(),
             ));
         }
-        if self.ipc_max_frame_bytes == 0 {
-            return Err(ConfigError::Invalid(
-                "service.ipc_max_frame_bytes must be greater than zero".to_owned(),
-            ));
-        }
-        if self.ipc_max_body_bytes == 0 || self.ipc_max_body_bytes > self.ipc_max_frame_bytes {
-            return Err(ConfigError::Invalid(
-                "service.ipc_max_body_bytes must be > 0 and <= service.ipc_max_frame_bytes"
-                    .to_owned(),
-            ));
-        }
+
         if self.ipc_max_requests_per_connection == 0 {
             return Err(ConfigError::Invalid(
                 "service.ipc_max_requests_per_connection must be greater than zero".to_owned(),

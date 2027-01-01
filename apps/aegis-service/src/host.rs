@@ -118,6 +118,53 @@ pub fn persist_crash_state(data_dir: &Path, state: &CrashLoopState) -> Result<()
     }
 }
 
+/// Compute watcher exclusion roots once at startup. Fail closed if a configured root
+/// cannot be resolved/canonicalized (refuse to start watcher with an unguarded root).
+pub fn watcher_denied_prefixes(cfg: &Config) -> Result<Vec<PathBuf>, String> {
+    let mut roots = vec![cfg.data_dir.clone()];
+    if let Some(log) = &cfg.log_file {
+        roots.push(log.clone());
+        if let Some(parent) = log.parent() {
+            if !parent.as_os_str().is_empty() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    // Quarantine dir lives under data_dir; denying data_dir covers it.
+    let mut out = Vec::new();
+    for p in roots {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        // Fail closed for data_dir: must resolve at startup. Optional log roots: best-effort.
+        match std::fs::canonicalize(&p) {
+            Ok(canon) => {
+                for cand in [p.clone(), canon] {
+                    if !out.iter().any(|x| x == &cand) {
+                        out.push(cand);
+                    }
+                }
+            }
+            Err(e) => {
+                if p == cfg.data_dir {
+                    return Err(format!(
+                        "watcher exclusion root unresolved (fail closed): {}: {e}",
+                        p.display()
+                    ));
+                }
+                // Optional root missing: keep lexical form; do not silently drop data_dir.
+                if !out.iter().any(|x| x == &p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no watcher exclusion roots resolved (fail closed)".to_owned());
+    }
+    Ok(out)
+}
+
 /// Load config from disk only through trusted-source verification.
 /// The config file and its parent data dir must pass M2 private-path verification.
 /// Never reads cwd/user-writable untrusted paths.
@@ -318,5 +365,72 @@ mod tests {
         let _ = std::fs::remove_file(&cfg_path);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "untrusted config path must be refused");
+    }
+
+    #[test]
+    fn host_watcher_denied_prefixes_exclude_aliases_and_not_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-m3-host-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let logs = base.join("logs");
+        std::fs::create_dir_all(&logs).expect("create temp dir");
+        let mut cfg = Config::default();
+        cfg.data_dir = base.clone();
+        cfg.log_file = Some(logs.join("service.log"));
+
+        let prefixes = watcher_denied_prefixes(&cfg).expect("roots must resolve");
+        let canon = std::fs::canonicalize(&base).unwrap();
+        assert!(
+            prefixes.iter().any(|p| p == &canon),
+            "canonicalized root must be cached"
+        );
+
+        let mut w =
+            crate::watch::debounce::DebouncedWatcher::new(crate::watch::debounce::WatcherConfig {
+                debounce: std::time::Duration::from_millis(100),
+                max_items: 10,
+                max_bytes: 1024,
+                denied_prefixes: prefixes,
+            });
+
+        // alias forms
+        let _ = w.push(crate::watch::debounce::WatchEvent {
+            path: base.join("sub").join("..").join("config.json"),
+            tick_ms: 0,
+        });
+        assert_eq!(w.pending_len(), 0, "dotdot alias must be excluded");
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(format!(r"\\?\{}", base.display()));
+            let _ = w.push(crate::watch::debounce::WatchEvent {
+                path: verbatim.join("config.json"),
+                tick_ms: 0,
+            });
+            assert_eq!(w.pending_len(), 0, "verbatim prefix alias must be excluded");
+            let upper = PathBuf::from(base.display().to_string().to_uppercase());
+            let _ = w.push(crate::watch::debounce::WatchEvent {
+                path: upper.join("config.json"),
+                tick_ms: 0,
+            });
+            assert_eq!(w.pending_len(), 0, "case alias must be excluded");
+        }
+
+        // sibling must NOT be excluded
+        let sibling = base.parent().unwrap().join(format!(
+            "{}-sibling",
+            base.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = w.push(crate::watch::debounce::WatchEvent {
+            path: sibling.join("x.txt"),
+            tick_ms: 0,
+        });
+        assert_eq!(w.pending_len(), 1, "sibling must not be excluded");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

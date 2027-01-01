@@ -2,14 +2,13 @@ use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
-pub const MAX_BODY_BYTES: usize = 256 * 1024; // 256 KiB
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB (single source of truth for frame/body limit)
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FrameError {
     #[error("frame too large: {0} bytes (max {MAX_FRAME_BYTES})")]
     TooLarge(usize),
-    #[error("frame length {0} exceeds body limit {MAX_BODY_BYTES}")]
+    #[error("frame length {0} exceeds body limit {MAX_FRAME_BYTES}")]
     BodyTooLarge(usize),
     #[error("frame is empty")]
     Empty,
@@ -27,7 +26,7 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     if body.is_empty() {
         return Err(FrameError::Empty);
     }
-    if body.len() > MAX_BODY_BYTES {
+    if body.len() > MAX_FRAME_BYTES {
         return Err(FrameError::BodyTooLarge(body.len()));
     }
     if body.len() > MAX_FRAME_BYTES {
@@ -52,7 +51,7 @@ pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), Fra
     if len == 0 {
         return Err(FrameError::Empty);
     }
-    if len > MAX_BODY_BYTES {
+    if len > MAX_FRAME_BYTES {
         return Err(FrameError::BodyTooLarge(len));
     }
     if len > MAX_FRAME_BYTES {
@@ -99,7 +98,7 @@ mod tests {
     #[test]
     fn rejects_oversized_len() {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&((MAX_BODY_BYTES as u32) + 1).to_le_bytes());
+        bytes.extend_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
         bytes.extend_from_slice(&[0u8; 8]);
         let err = decode_frame::<Request>(&bytes).unwrap_err();
         assert!(matches!(err, FrameError::BodyTooLarge(_)));
@@ -124,7 +123,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_body() {
-        let big = vec![b'a'; MAX_BODY_BYTES + 1];
+        let big = vec![b'a'; MAX_FRAME_BYTES + 1];
         let mut frame = Vec::new();
         frame.extend_from_slice(&(big.len() as u32).to_le_bytes());
         frame.extend_from_slice(&big);

@@ -10,8 +10,8 @@ pub mod server;
 
 pub use authz::{authorize, operation_for, CallerIdentity, Operation};
 pub use codec::{
-    decode_frame, decode_message, encode_frame, encode_message, FrameError, MAX_BODY_BYTES,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    decode_frame, decode_message, encode_frame, encode_message, FrameError, MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
 };
 
 use serde::{Deserialize, Serialize};

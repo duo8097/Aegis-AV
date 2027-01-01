@@ -38,7 +38,7 @@ impl Default for PipeServerConfig {
         Self {
             pipe_name: PIPE_NAME.to_owned(),
             max_instances: svc.ipc_max_connections.max(1) as u32,
-            max_frame_bytes: svc.ipc_max_frame_bytes,
+            max_frame_bytes: crate::ipc::codec::MAX_FRAME_BYTES,
             max_requests_per_connection: svc.ipc_max_requests_per_connection,
             rate_window_ms: svc.ipc_rate_limit_window_ms,
             connection_deadline_ms: svc.ipc_connection_deadline_ms,
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn oversized_frame_rejected_by_decoder() {
-        let big = vec![b'a'; crate::ipc::codec::MAX_BODY_BYTES + 1];
+        let big = vec![b'a'; crate::ipc::codec::MAX_FRAME_BYTES + 1];
         let mut frame = Vec::new();
         frame.extend_from_slice(&(big.len() as u32).to_le_bytes());
         frame.extend_from_slice(&big);
@@ -630,5 +630,79 @@ mod tests {
         ));
         assert_eq!(r3.status, ResponseStatus::InvalidRequest);
         assert!(r3.message.contains("rate limit"));
+    }
+
+    #[test]
+    fn pipe_config_defaults_match_service_config() {
+        let svc = aegis_common::config::ServiceConfig::default();
+        let pipe = PipeServerConfig::default();
+        assert_eq!(pipe.max_instances, svc.ipc_max_connections as u32);
+        assert_eq!(
+            pipe.max_requests_per_connection,
+            svc.ipc_max_requests_per_connection
+        );
+        assert_eq!(pipe.rate_window_ms, svc.ipc_rate_limit_window_ms);
+        assert_eq!(pipe.read_timeout_ms, svc.ipc_read_timeout_ms);
+        assert_eq!(pipe.connection_deadline_ms, svc.ipc_connection_deadline_ms);
+        assert_eq!(pipe.max_frame_bytes, crate::ipc::codec::MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn rate_limit_max_requests_behavior_changes_with_config() {
+        let mut s = ConnectionState::new();
+        assert!(s.check_rate(1, Duration::from_secs(10)).is_ok());
+        assert!(
+            s.check_rate(1, Duration::from_secs(10)).is_err(),
+            "max=1 rejects 2nd"
+        );
+        let mut s2 = ConnectionState::new();
+        assert!(s2.check_rate(2, Duration::from_secs(10)).is_ok());
+        assert!(
+            s2.check_rate(2, Duration::from_secs(10)).is_ok(),
+            "max=2 allows 2nd"
+        );
+    }
+
+    #[test]
+    fn rate_limit_window_behavior_changes_with_config() {
+        let mut s = ConnectionState::new();
+        s.window_started = std::time::Instant::now() - Duration::from_millis(100);
+        s.request_count = 5;
+        assert!(
+            s.check_rate(5, Duration::from_millis(50)).is_ok(),
+            "expired window resets"
+        );
+        let mut s2 = ConnectionState::new();
+        s2.window_started = std::time::Instant::now() - Duration::from_millis(100);
+        s2.request_count = 5;
+        assert!(
+            s2.check_rate(5, Duration::from_millis(10_000)).is_err(),
+            "active window enforces"
+        );
+    }
+
+    #[test]
+    fn connection_deadline_behavior_changes_with_config() {
+        let mut s = ConnectionState::new();
+        s.connected_at = std::time::Instant::now() - Duration::from_millis(100);
+        assert!(
+            s.check_deadline(Duration::from_millis(50)).is_err(),
+            "short deadline rejects"
+        );
+        let mut s2 = ConnectionState::new();
+        s2.connected_at = std::time::Instant::now() - Duration::from_millis(100);
+        assert!(
+            s2.check_deadline(Duration::from_millis(10_000)).is_ok(),
+            "larger deadline allows"
+        );
+    }
+
+    #[test]
+    fn replay_window_request_id_behavior_changes() {
+        let mut s = ConnectionState::new();
+        assert!(s.check_request_id(1).is_ok());
+        assert!(s.check_request_id(1).is_err(), "replay rejected");
+        assert!(s.check_request_id(0).is_err(), "non-monotonic rejected");
+        assert!(s.check_request_id(2).is_ok(), "next monotonic accepted");
     }
 }
