@@ -60,28 +60,25 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - `docs/development/unsafe-inventory.md` (M3 additions + win32.rs lines). No unsafe outside ADR-016 allowlisted win32 modules.
 
 ## Unverified / risks
-- Step 1 gate tests not yet CI-green on this commit.
-- Remote-client rejection not directly integration-tested (flag set; residual risk documented).
-- Synchronous-read + CancelIoEx approach relies on CancelIoEx canceling pending ReadFile on same handle; CI test (a) will confirm no hang/linger.
-- SCM service host skeletal; no service install/start/stop performed on this machine.
-- No real ReadDirectoryChangesW backend / no real scan-worker JobObject process yet.
-- No end-to-end integration harness / no adversarial review pass yet.
+- CI 53086050744 (7d03937, structural DACL check + hook + report) is the latest run; confirm green and name new DACL tests from logs before further feature work.
+- Remote-client rejection not directly integration-tested (PIPE_REJECT_REMOTE_CLIENTS set; residual risk documented in `docs/threat-model/ipc.md`; not implied tested).
+- SCM service host is partially wired (trusted config+crash-state load/persist, safe-mode gate, stop bridge, IPC server, reload hook). Missing: real QuarantineStore wiring, audit writer, watcher/scheduler runtime wiring, flush-on-stop for all components.
+- No ReadDirectoryChangesW wired to scheduler/dispatch in host (step 3 not complete). No JobObject scan-worker runtime (step 4). No EICAR integration harness (step 5).
+- Step 6 adversarial fresh-session review launched (subagent ses_d30921f5bffe6RSUMt30SMQ4LS) over current pushed state; findings/fixes/re-review not complete.
+- Tampered crash-state/config tests exist (`host.rs`, ignored) but are not named in CI workflow (workflow change not approved).
 
-## Decisions made
-- D-1 LocalSystem + compensating controls (M3).
-- D-2 admin-only IPC. D-4 no auto-quarantine on access. D-8 polling process monitor.
-- Mutating IPC ops require server-issued opaque IDs only; server revalidates with `QuarantineCandidate::try_new` on own record.
-- Deadline enforcement: CancelIoEx+disconnect+reader-thread-join (not full OVERLAPPED) — reason documented.
-- No service/driver/ETW/registry/Defender changes on dev machine; lifecycle tests CI-only guarded.
+## Decisions made (this session)
+- Used GitHub Actions CI for verification; no local clippy/tests/builds (only `cargo fmt --all`).
+- WORKFLOW_CHANGE_APPROVED=NO respected: no workflow edits; proposed lint-needs gate + workflow_dispatch pipe_security job in this report only.
+- Replaced SDDL string-split DACL check with structural SD/DACL/ACE SID comparison (`win32_service::windows::sddl_dacl_has_unprivileged_allow_ace`): converts SDDL->SD, reads DACL, iterates ACEs, compares SIDs via EqualSid for Everyone/BU Users/Authenticated Users; null/empty DACL refused. Added raw-SID and null/empty DACL negative tests.
+- Impersonation uses RAII `RevertImpersonationGuard` (Drop RevertToSelf) so revert occurs on all exit paths; no FS/quarantine action inside impersonated scope.
+- Added `.githooks/pre-commit` running `cargo fmt --all -- --check` (local hook path configured).
 
-## Proposed workflow change (NOT applied; WORKFLOW_CHANGE_APPROVED: NO)
-- Add a fast `lint` job (cargo fmt --check + clippy --workspace --all-targets -D warnings) that heavy jobs depend on via `needs:` so lint errors fail in ~1 minute.
-- Add a `workflow_dispatch` job that runs only `aegis-service --test pipe_security`.
-- Keep every existing check; no removals/weakening. Pin any new third-party action by full commit SHA.
-(Not implemented in workflow files.)
+## Cut line / honest budget
+- **Done:** baseline CI confirmation (53084190558 green, named tests), step-1 gate preserved, before-step-2 verifications (impersonation RAII tests + DACL proof/tests), structural DACL check hardening, pre-commit fmt hook, partial step-2 host wiring (trusted config/crash-state/reload hook/stop bridge/pipe server/safe-mode).
+- **Not done (exact remaining):** (1) confirm CI 53086050744 green and name new DACL tests; (2) finish 5a: wire real QuarantineStore + audit writer + watcher/scheduler into host, flush-on-stop, ensure SCM transitions/status complete, add/run tamper tests in CI-visible way only if workflow approved later; (3) 5b ReadDirectoryChangesW wired to scheduler with overflow/dirty/rescan, self-path/data_dir/quarantine guards, no auto-quarantine; (4) 5c restricted-token JobObject scan worker + supervisor; (5) 5d EICAR integration harness (CI-only SCM/ACL tests, throwaway names, cleanup); (6) complete step 6 adversarial review from subagent ses_d30921f5bffe6RSUMt30SMQ4LS, fix real findings with regression tests, re-review clean; (7) final CI green + report.
+- **May cut:** features in 5b-5d if budget requires, but not step 6 and not anything that weakens security.
 
 ## Merge recommendation
 **Do not merge. PR #5 remains draft/WIP. M3 is NOT complete and NOT ready to merge.**
-- Step 1 gate (a/b/c + lifecycle) not yet proven by green CI log naming the required tests (latest run 52874254995 pending at report time).
-- Step 2/3/4/5 incomplete (SCM host loop not fully wired, watcher not fully wired to scheduler/dispatch, no JobObject scan-worker runtime, no full integration harness).
-- Step 6 adversarial fresh-session review NOT performed. No claim of completion/readiness is made.
+- Step 2 not fully wired (no real quarantine store/audit/watcher/scheduler orchestration in host). Steps 3-5 incomplete. Step 6 adversarial review not complete/re-reviewed clean. CI 53086050744 pending.

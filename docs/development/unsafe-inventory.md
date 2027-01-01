@@ -10,29 +10,45 @@ Workspace lint remains `unsafe_code = "deny"`; these modules carry explicit `#![
 
 ## M3 additions (review focus)
 
+### win32_pipe.rs (named pipe, ADR-016 extension)
 | File:line | Reason | SAFETY / invariant |
 |---|---|---|
-| crates/aegis-common/src/win32_pipe.rs:3 | module-level ADR-016 extension | Only this module contains pipe unsafe; callers use safe API. |
-| crates/aegis-common/src/win32_pipe.rs:20 | Send for handle wrapper | Raw HANDLE is process-owned and only used via synchronized OS calls; no aliasing mutable Rust state. |
-| crates/aegis-common/src/win32_pipe.rs:24-26 | CloseHandle on drop | Handle is valid and uniquely owned by PipeServer. |
-| crates/aegis-common/src/win32_pipe.rs:63-70 | ConvertStringSecurityDescriptorToSecurityDescriptorW | SDDL is a static valid string; out pointer receives local-alloc SD freed below. |
-| crates/aegis-common/src/win32_pipe.rs:78-90 | CreateNamedPipeW | Wide name is NUL-terminated; SA points to valid SD for duration of call; returns handle or INVALID_HANDLE_VALUE. |
-| crates/aegis-common/src/win32_pipe.rs:92-96 | LocalFree SD / CloseHandle on error | SD non-null checked; handle valid on error path. |
-| crates/aegis-common/src/win32_pipe.rs:101-108 | GetLastError / CloseHandle / OwnedHandle::from_raw_handle | Handle is a live Win32 handle on success; ownership transferred to OwnedHandle exactly once. |
-| crates/aegis-common/src/win32_pipe.rs:119-125 | ConnectNamedPipe + raw handle | Handle is valid for PipeServer lifetime; overlapped is null for synchronous connect. |
-| crates/aegis-common/src/win32_pipe.rs:133-136 | DisconnectNamedPipe | Handle is valid server endpoint. |
-| crates/aegis-common/src/win32_pipe.rs:143-151 | DuplicateHandle for read | Duplicates process handle with SAME_ACCESS; out handle checked; original remains owned by PipeServer. |
-| crates/aegis-common/src/win32_pipe.rs:165-174 | DuplicateHandle for write | Same as read. |
-| crates/aegis-common/src/win32_pipe.rs:193-208 | GetNamedPipeClientProcessId/OpenProcess/OpenProcessToken/CloseHandle | Handles checked for null/zero; each opened handle closed on all paths; no impersonation. |
-| crates/aegis-common/src/win32_pipe.rs:214-233 | AllocateAndInitializeSid/CheckTokenMembership/FreeSid | SID authority/value valid for NT authority; sid freed on all paths; token handle borrowed. |
-| crates/aegis-common/src/win32_pipe.rs:245-270 | read_pipe_frame_from_handle DuplicateHandle/read | Raw handle value is duplicated into owned handle before use; no close of original; bounds checked before allocation. |
-| crates/aegis-common/src/win32_service.rs:30-56 | SCM ctrl handler / SetServiceStatus | Handler uses only atomic/OnceLock state and Win32 status calls; status handle stored once; no Rust aliasing. |
-| crates/aegis-common/src/win32_service.rs:61-100 | service_main / RegisterServiceCtrlHandlerExW / SetServiceStatus | NUL-terminated name pointer valid for call; handle checked for null; status structs are plain POD. |
-| crates/aegis-common/src/win32_service.rs:108-121 | report_stopped / SetServiceStatus | Uses stored handle only after registration. |
-| crates/aegis-common/src/win32_service.rs:133-149 | StartServiceCtrlDispatcherW | Service table has NUL name/proc terminator; pointers valid for duration of call. |
+| crates/aegis-common/src/win32_pipe.rs:60 | ConvertStringSecurityDescriptorToSecurityDescriptorW | Static valid SDDL; out SD is LocalFree'd on all paths. |
+| crates/aegis-common/src/win32_pipe.rs:80 | CreateNamedPipeW | NUL-terminated wide name; SA points to valid SD for call; invalid handle checked. |
+| crates/aegis-common/src/win32_pipe.rs:92 | LocalFree SD | SD non-null checked before free. |
+| crates/aegis-common/src/win32_pipe.rs:100 | GetLastError | No pointers; reads thread-local error. |
+| crates/aegis-common/src/win32_pipe.rs:107 | CloseHandle on create error | Handle is valid Win32 handle. |
+| crates/aegis-common/src/win32_pipe.rs:115 | OwnedHandle::from_raw_handle | Live handle ownership transferred exactly once. |
+| crates/aegis-common/src/win32_pipe.rs:129 | ConnectNamedPipe | Valid server handle; no overlapped. |
+| crates/aegis-common/src/win32_pipe.rs:144 | FlushFileBuffers | Valid server handle. |
+| crates/aegis-common/src/win32_pipe.rs:155 | DisconnectNamedPipe | Valid server handle. |
+| crates/aegis-common/src/win32_pipe.rs:165,186 | DuplicateHandle wrapper for read/write File | Duplicated handle owned by File; original remains owned. |
+| crates/aegis-common/src/win32_pipe.rs:193-227 | duplicate_handle (DuplicateHandle) | Source/dest handles checked; out handle returned owned. |
+| crates/aegis-common/src/win32_pipe.rs:239,246,253,258 | GetNamedPipeClientProcessId / ImpersonateNamedPipeClient / OpenThreadToken / CloseHandle(token) | All handles checked; token closed on all paths; impersonation reverted by RAII guard. |
+| crates/aegis-common/src/win32_pipe.rs:271-324 | check_sid / AllocateAndInitializeSid / CheckTokenMembership / FreeSid | SID params valid NT authority; SID freed on all paths. |
+| crates/aegis-common/src/win32_pipe.rs:293-294 | check_sid calls (SYSTEM/Administrators) | Token handle borrowed, valid. |
+| crates/aegis-common/src/win32_pipe.rs:327-370 | read_pipe_frame_from_handle DuplicateHandle/read | Raw handle duplicated into owned handle; no close of original; bounds checked before alloc. |
+| crates/aegis-common/src/win32_pipe.rs:375 | CancelIoEx | Valid handle; used only for timeout cancellation. |
+| crates/aegis-common/src/win32_pipe.rs:394,407,416,426,439,445 | restricted token creation (GetCurrentProcessToken/GetTokenInformation/CreateRestrictedToken/CloseHandle/from_raw_handle) | Handles checked; buffers sized by queried length; restricted token ownership transferred once. |
+| crates/aegis-common/src/win32_pipe.rs:452,462 | ImpersonateLoggedOnUser / RevertToSelf | Token/impersonation state validated by caller; used in tests only. |
+| crates/aegis-common/src/win32_pipe.rs:478 | WaitNamedPipeW | NUL-terminated wide name. |
+| crates/aegis-common/src/win32_pipe.rs:496-565 | impersonation_guard_tests (ImpersonateSelf/OpenThreadToken/RevertToSelf) | Test-only; validates RAII revert on all exit paths. |
 
-| crates/aegis-common/src/win32_watch.rs:1 | module-level ADR-016 extension | Only this module contains watcher unsafe; callers use safe API. |
-| crates/aegis-common/src/win32_watch.rs:* | CreateFileW/ReadDirectoryChangesW/OVERLAPPED/WaitForSingleObject/GetOverlappedResult/CancelIoEx | Handles are owned by OwnedHandle; OVERLAPPED lives on stack for duration of call; buffer is valid and sized; cancel+drain on timeout prevents use-after-free of overlapped/buffer. |
+### win32_service.rs (SCM host, ADR-016 extension)
+| File:line | Reason | SAFETY / invariant |
+|---|---|---|
+| crates/aegis-common/src/win32_service.rs:47-84 | ctrl_handler / SetServiceStatus | Handler touches only atomic/OnceLock state and Win32 status calls; no Rust aliasing. |
+| crates/aegis-common/src/win32_service.rs:86-178 | service_main / RegisterServiceCtrlHandlerExW / SetServiceStatus | NUL-terminated name; handle checked; POD status structs. |
+| crates/aegis-common/src/win32_service.rs:183-194 | StartServiceCtrlDispatcherW | Service table has NUL name/proc terminator; valid for call duration. |
+| crates/aegis-common/src/win32_service.rs:197-266 | sddl_dacl_has_unprivileged_allow_ace / ConvertStringSecurityDescriptorToSecurityDescriptorW / GetSecurityDescriptorDacl / GetAce / EqualSid / LocalFree | SDDL converted to SD owned locally and freed; DACL/ACE pointers validated; null/empty DACL refused; SID buffers from CreateWellKnownSid sized/owned. |
+| crates/aegis-common/src/win32_service.rs:268-295 | well_known_unprivileged_sids / CreateWellKnownSid | Size queried then allocated; SID buffers owned by Vec. |
+
+### win32_watch.rs (ReadDirectoryChangesW, ADR-016 extension)
+| File:line | Reason | SAFETY / invariant |
+|---|---|---|
+| crates/aegis-common/src/win32_watch.rs:44-72 | CreateFileW/CreateEventW/from_raw_handle | Handles checked; ownership transferred to OwnedHandle once. |
+| crates/aegis-common/src/win32_watch.rs:76-147 | ReadDirectoryChangesW/OVERLAPPED/WaitForSingleObject/GetOverlappedResult/CancelIoEx/ResetEvent | OVERLAPPED and buffer live on stack for full async call; timeout path cancels and drains before returning (prevents UAF). |
+| crates/aegis-common/src/win32_watch.rs:169-191 | FILE_NOTIFY_INFORMATION pointer walk | Bounds checked against bytes returned by GetOverlappedResult; next_entry_offset validated to avoid infinite loop. |
 
 ## Pre-existing win32.rs unsafe inventory (M0-M2, unchanged by M3 except module export)
 
