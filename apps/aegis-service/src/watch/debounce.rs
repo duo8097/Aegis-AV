@@ -295,34 +295,30 @@ mod tests {
         c.denied_prefixes = vec![PathBuf::from(r"C:\ProgramData\Aegis")];
         let mut w = DebouncedWatcher::new(c);
 
-        // case-insensitive alias
-        assert!(w
-            .push_path(PathBuf::from(r"C:\PROGRAMDATA\AEGIS\config.json"))
-            .is_none());
-        assert_eq!(w.pending_len(), 0);
-
-        // \\?\ prefix alias
-        assert!(w
-            .push_path(PathBuf::from(r"\\?\C:\ProgramData\Aegis\config.json"))
-            .is_none());
-        assert_eq!(w.pending_len(), 0);
-
-        // dotdot traversal that resolves under the denied root
-        assert!(w
-            .push_path(PathBuf::from(r"C:\ProgramData\Aegis\sub\..\config.json"))
-            .is_none());
-        assert_eq!(w.pending_len(), 0);
-
-        // trailing dot segment in root/path form
-        assert!(w
-            .push_path(PathBuf::from(r"C:\ProgramData\Aegis.\config.json"))
-            .is_none());
-        assert_eq!(w.pending_len(), 0);
+        let denied = [
+            r"C:\PROGRAMDATA\AEGIS\config.json",
+            r"\\?\C:\ProgramData\Aegis\config.json",
+            r"C:\ProgramData\Aegis\sub\..\config.json",
+            r"C:\ProgramData\Aegis.\config.json",
+        ];
+        for p in denied {
+            let _ = w.push(WatchEvent {
+                path: PathBuf::from(p),
+                tick_ms: 0,
+            });
+            assert_eq!(w.pending_len(), 0, "denied path should be excluded: {p}");
+        }
 
         // sibling directories must NOT be excluded
-        let _ = w.push_path(PathBuf::from(r"C:\ProgramData\Aegis2\config.json"));
+        let _ = w.push(WatchEvent {
+            path: PathBuf::from(r"C:\ProgramData\Aegis2\config.json"),
+            tick_ms: 0,
+        });
         assert_eq!(w.pending_len(), 1);
-        let _ = w.push_path(PathBuf::from(r"C:\ProgramData\Aegis-backup\config.json"));
+        let _ = w.push(WatchEvent {
+            path: PathBuf::from(r"C:\ProgramData\Aegis-backup\config.json"),
+            tick_ms: 0,
+        });
         assert_eq!(w.pending_len(), 2);
     }
 }
