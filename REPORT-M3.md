@@ -74,23 +74,41 @@ Do not push to main. Do not merge. Remaining steps above are the exact continuat
 - Impersonation uses RAII `RevertImpersonationGuard` (Drop RevertToSelf) so revert occurs on all exit paths; no FS/quarantine action inside impersonated scope.
 - Added `.githooks/pre-commit` running `cargo fmt --all -- --check` (local hook path configured).
 
-## Cut line / honest budget
-- **Done:** baseline CI confirmation (53084190558 green, named tests), step-1 gate preserved, before-step-2 verifications (impersonation RAII tests + DACL proof/tests), structural DACL check hardening, pre-commit fmt hook, partial step-2 host wiring (trusted config/crash-state/reload hook/stop bridge/pipe server/safe-mode).
-- **Not done (exact remaining):** (1) confirm CI 53086050744 green and name new DACL tests; (2) finish 5a: wire real QuarantineStore + audit writer + watcher/scheduler into host, flush-on-stop, ensure SCM transitions/status complete, add/run tamper tests in CI-visible way only if workflow approved later; (3) 5b ReadDirectoryChangesW wired to scheduler with overflow/dirty/rescan, self-path/data_dir/quarantine guards, no auto-quarantine; (4) 5c restricted-token JobObject scan worker + supervisor; (5) 5d EICAR integration harness (CI-only SCM/ACL tests, throwaway names, cleanup); (6) complete step 6 adversarial review from subagent ses_d30921f5bffe6RSUMt30SMQ4LS, fix real findings with regression tests, re-review clean; (7) final CI green + report.
-- **May cut:** features in 5b-5d if budget requires, but not step 6 and not anything that weakens security.
+## CI (latest, per job)
+- **53084190558 (7647c93) GREEN (baseline confirmed):** Build and test (Windows, MSVC) ✅; M3 service tests (Windows) ✅; Fuzz smoke (Ubuntu, nightly) ✅; MSRV (Rust 1.95) ✅. Named log tests: `real_pipe_stalled_client_times_out_no_lingering_reader ... ok` (a), `real_pipe_bounded_concurrent_connections_and_flood ... ok` (b), `real_pipe_dacl_denies_non_admin_token ... ok` (c), `real_pipe_rejects_unauthorized_and_accepts_admin ... ok`, `real_pipe_squatted_name_refused_at_startup ... ok`, `win32_pipe::impersonation_guard_tests::{revert_guard_reverts_on_normal_drop,revert_guard_reverts_on_panic,revert_guard_reverts_on_early_return,revert_guard_reverts_on_error_path} ... ok`, `dacl_check_rejects_wd_bu_au_grants/ignores_sacl_and_accepts_restricted_dacl/rejects_when_dacl_has_wd_even_if_sacl_also_present ... ok`, `service_lifecycle_install_start_stop_delete ... ok`.
+- **53086050744 (7d03937) cancelled/superseded.**
+- **53086498201 (72e9e03) FAILED:** Build and test (Windows, MSVC) ❌; M3 service tests (Windows) ❌; Fuzz smoke (Ubuntu, nightly) ✅; MSRV (Rust 1.95) ❌. Root cause: compile errors in structural DACL checker (`ACCESS_ALLOWED_ACE_TYPE` unresolved import; `GetSecurityDescriptorDacl`/`EqualSid` pointer type mismatch) plus F1 scope bug (checker nested inside `run_service_dispatcher`). Fixed in e6a9b5e/e51379f.
+- **53087869261 (e6a9b5e) in progress at check time** but expected compile-fail (same import/type root cause; fix landed in 37180d6).
+- **53088094074 (e51379f) FAILED:** Build and test (Windows, MSVC) ❌; M3 service tests (Windows) ❌; Fuzz smoke (Ubuntu, nightly) ✅; MSRV (Rust 1.95) ❌. Root cause: unused `FILE_NOTIFY_INFORMATION` import in `win32_watch.rs` and `EqualSid` arg pointer mutability mismatch (`*const c_void` vs expected `*mut c_void`). Fixed in 37180d6.
+- **New DACL tests (raw SID / null-empty DACL / callback ACE):** present in code (`dacl_check_rejects_raw_sid_unprivileged_grants`, `dacl_check_refuses_null_and_empty_dacl`, `dacl_check_rejects_callback_allow_ace_unprivileged_grants`) but **not yet named in a green CI log** because 53086498201/53088094074 failed before tests. Must be confirmed in the next green run.
 
-## Step 6 adversarial review (fresh subagent ses_d30921f5bffe6RSUMt30SMQ4LS, read-only) — findings/fixes
-- **F1 High (fixed):** structural DACL checker was accidentally nested inside `run_service_dispatcher()` (not module-callable). Moved to module scope in `win32_service.rs`; lifecycle tests target the module path. (Compile-blocking; CI 53086050744 likely red on this.)
-- **F2 High (fixed):** DACL checker only inspected `ACCESS_ALLOWED_ACE_TYPE` and skipped other allow ACE types (callback/object) and unknown types. Fixed to structurally handle ACCESS_ALLOWED / ACCESS_ALLOWED_CALLBACK / ACCESS_ALLOWED_OBJECT / ACCESS_ALLOWED_CALLBACK_OBJECT (correct SID offsets), treat known non-allow ACEs as non-grants, and fail closed on unknown/compound ACE types. Added regression test `dacl_check_rejects_callback_allow_ace_unprivileged_grants`.
-- **F3 Medium (documented/mitigated):** timeout path used `CancelIoEx` with NULL overlapped from caller thread (does not cancel reader thread's synchronous ReadFile). Code now documents disconnect as effective unblock + join; comment corrected in `ipc/server.rs`. (Full OVERLAPPED deferred.)
-- **F4 Medium (fixed):** `run_host` ignored pipe-server startup failure and recorded clean shutdown. Now logs + enters SafeMode and does not persist clean shutdown on pipe-server error.
-- **F5 Medium (fixed):** `win32_watch.rs::parse_notify` created potentially unaligned `FILE_NOTIFY_INFORMATION` reference (UB). Replaced with `read_unaligned` field reads and validated `NextEntryOffset` (>=12, within bounds).
-- **F6 Low (open/residual):** TOCTOU remains between path-based private-dir/file verification and subsequent read/load in config/crash-state paths (`host.rs`). Mitigated by private-dir requirement and post-write verification; handle-based open+verify+read preferred follow-up.
-- **Inventory:** updated `docs/development/unsafe-inventory.md` for M3 modules; still needs line refresh after these fixes.
+## Workflow change (approved/applied)
+- WORKFLOW_CHANGE_APPROVED=YES applied: added `lint` job (fmt + clippy) and `needs: [lint]` for heavy jobs; added `workflow_dispatch` + manual `pipe-security-dispatch` job running `cargo test -p aegis-service --test pipe_security --locked`. Existing checks kept; no new third-party actions added.
 
-## Re-review status
-- No final clean re-review yet after fixes. Step 6 NOT complete.
+## Slice proposal (mergeable slices)
+- **Slice 1 (target now): IPC + service host skeleton + watcher backend, reviewed and green, with docs stating real-time protection is NOT active yet.** Includes: bounded admin-only pipe IPC (codec/authz/server/dispatcher), safe-mode/crash-loop/trusted-config-reload skeleton, win32 watcher backend module, structural DACL check/tests, impersonation RAII, CI gates. Must be security-clean/green before merge consideration.
+- **Slice 2:** watcher/scheduler/component orchestration (wire ReadDirectoryChangesW to scheduler, audit writer, real QuarantineStore wiring, flush-on-stop completeness), no auto-quarantine on access.
+- **Slice 3 (M3.1):** restricted-token scan worker + JobObject limits + supervisor + EICAR integration harness.
 
-## Merge recommendation
-**Do not merge. PR #5 remains draft/WIP. M3 is NOT complete and NOT ready to merge.**
-- Step 2 not fully wired (no real quarantine store/audit/watcher/scheduler orchestration in host). Steps 3-5 incomplete. Step 6 fixes pushed but final adversarial re-review not done. CI for fix commit pending.
+## Slice 1 status / remaining for slice 1
+- Done: IPC gate tests (a/b/c/admin/squatter) previously green (53084190558); impersonation RAII + tests; structural DACL checker + negative tests (raw SID/null/empty/callback ACE); crash-loop/trusted config load/persist with M2-private verifiers; safe mode on trust/crash-loop failure; config reload via trusted verifier + atomic swap; SCM stop bridge; watcher backend (`win32_watch`) exists; README states real-time protection NOT active.
+- Missing/unverified for slice 1 cleanliness: next CI run green with new DACL tests named; final fresh-session adversarial re-review + fixes; F6 handle-based follow-up not implemented (documented residual risk); workflow lint/dispatch CI behavior not yet observed on a green run; full 5a orchestration (real QuarantineStore/audit/watcher/scheduler wiring, flush-on-stop for all components) is partially incomplete (acceptable only if slice 1 remains explicitly “skeleton/not active”; still needs honest docs).
+- Not in slice 1: scan-worker JobObject runtime (slice 3), EICAR harness (slice 3), full real-time orchestration (slice 2).
+
+## Decisions made (without user)
+- Used CI for heavy checks; ran only `cargo fmt --all` and low-priority `cargo check -p aegis-common -j 1` / `cargo check -p aegis-service -j 1` (BELOW_NORMAL) locally before pushes.
+- Applied WORKFLOW_CHANGE_APPROVED=YES (lint gate + workflow_dispatch pipe_security job) without weakening existing checks.
+- Kept F3 as deliberate residual risk (disconnect-unblock) and documented evidence/follow-up; did not switch to overlapped I/O in this slice.
+- Kept F6 as documented follow-up (handle-based verify/read) to avoid risky rushed refactor.
+- Did not run final review myself; wrote `docs/development/m3-final-review-prompt.md` for a fresh read-only reviewer.
+
+## Residual risks / unverified
+- F3 (deliberate): timeout guarantee depends on DisconnectNamedPipe unblocking synchronous ReadFile; CancelIoEx is best-effort. Evidence: test (a) `real_pipe_stalled_client_times_out_no_lingering_reader` passed in 53084190558; join-before-reuse in code. Follow-up: overlapped I/O / thread-targeted cancellation.
+- F6 (follow-up): path-based verify-then-read TOCTOU in config/crash-state (`host.rs`). Follow-up: handle-based open+verify+read.
+- New DACL tests not yet seen green in CI logs (compile failures blocked runs). 
+- 37180d6 CI not yet confirmed green.
+- Step 6 final clean re-review not done.
+- Real-time protection NOT active; service host is skeleton.
+
+## Merge recommendation (slice 1)
+**Do not merge yet.** Slice 1 is close in scope (IPC + host skeleton + watcher backend + docs stating not active) but not mergeable until: (1) CI is green on 37180d6+ with the new DACL tests named in logs, (2) a fresh-session adversarial review (use `docs/development/m3-final-review-prompt.md`) is completed and any real findings are fixed with regression tests, and (3) report is updated with that green CI/review evidence. **M3 is not complete.**

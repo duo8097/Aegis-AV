@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,8 +16,30 @@ permissions:
 # actions/checkout v6.0.3+ is required: this repository uses SHA-256 object
 # IDs, and older checkout versions initialize the runner repository as SHA-1.
 jobs:
+  lint:
+    name: Lint (fmt + clippy)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   ci:
     name: Build and test (Windows, MSVC)
+    needs: [lint]
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -79,6 +102,7 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.95)
+    needs: [lint]
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -97,6 +121,7 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz smoke (Ubuntu, nightly)
+    needs: [lint]
     runs-on: ubuntu-latest
     # A smoke run must never hang the CI queue: every fuzz invocation is
     # bounded below and the job itself has a hard ceiling.
@@ -157,6 +182,7 @@ jobs:
 
   m3-service-tests:
     name: M3 service tests (Windows)
+    needs: [lint]
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -185,3 +211,19 @@ jobs:
         env:
           AEGIS_ALLOW_SERVICE_LIFECYCLE_TEST: "1"
         run: cargo test -p aegis-service --locked -- --ignored service_lifecycle
+  pipe-security-dispatch:
+    name: Pipe security tests (manual dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run pipe security tests
+        run: cargo test -p aegis-service --test pipe_security --locked
