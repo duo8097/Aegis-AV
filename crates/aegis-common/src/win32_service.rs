@@ -14,10 +14,7 @@ pub mod windows {
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid,
     };
-    use windows_sys::Win32::Security::{
-        GetAce, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL,
-        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    };
+    use windows_sys::Win32::Security::{GetAce, GetSecurityDescriptorDacl, ACE_HEADER, ACL};
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
         SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
@@ -225,7 +222,7 @@ pub mod windows {
         let mut present: i32 = 0;
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut defaulted: i32 = 0;
-        let ok = GetSecurityDescriptorDacl(sd as *const _, &mut present, &mut dacl, &mut defaulted);
+        let ok = GetSecurityDescriptorDacl(sd as *mut _, &mut present, &mut dacl, &mut defaulted);
         if ok == 0 {
             return Err(format!(
                 "GetSecurityDescriptorDacl failed: {}",
@@ -345,7 +342,7 @@ pub mod windows {
             }
             let sid_ptr = (ace as *const u8).add(sid_offset) as *const core::ffi::c_void;
             for sid in &unpriv {
-                if EqualSid(sid_ptr, sid.as_ptr() as *const _) != 0 {
+                if EqualSid(sid_ptr, sid.as_ptr() as *const core::ffi::c_void) != 0 {
                     return Ok(true);
                 }
             }
