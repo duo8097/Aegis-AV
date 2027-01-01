@@ -214,10 +214,22 @@ unsafe fn duplicate_handle(
 }
 
 #[cfg(windows)]
+struct RevertImpersonationGuard;
+#[cfg(windows)]
+impl Drop for RevertImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: RevertToSelf reverts thread impersonation token; called on every exit path.
+        unsafe {
+            let _ = windows_sys::Win32::Security::RevertToSelf();
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn pipe_client_identity(server: &PipeServer) -> io::Result<PipeClientIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Pipes::{
         GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
     };
@@ -229,25 +241,17 @@ pub fn pipe_client_identity(server: &PipeServer) -> io::Result<PipeClientIdentit
         return Err(io::Error::last_os_error());
     }
 
-    // Impersonate only to read the client token, then revert immediately.
+    // Impersonate only to read the client token. RAII guard guarantees RevertToSelf on
+    // every exit path (success, error, panic/early return).
     let ok = unsafe { ImpersonateNamedPipeClient(server.handle.as_raw_handle() as _) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    let _revert = RevertImpersonationGuard;
+
     let mut token: HANDLE = std::ptr::null_mut();
     let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
-    let revert_ok = unsafe { RevertToSelf() };
     if ok == 0 {
-        let err = io::Error::last_os_error();
-        if revert_ok == 0 {
-            let _ = unsafe { RevertToSelf() };
-        }
-        return Err(err);
-    }
-    if revert_ok == 0 {
-        unsafe {
-            let _ = CloseHandle(token);
-        }
         return Err(io::Error::last_os_error());
     }
     let ident = identify_token(token);
@@ -476,4 +480,91 @@ pub fn wait_named_pipe(name: &str, timeout_ms: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod impersonation_guard_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        ImpersonateSelf, RevertToSelf, SecurityImpersonation, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    fn thread_has_impersonation_token() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+        if ok == 0 {
+            return false;
+        }
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        true
+    }
+
+    #[test]
+    fn revert_guard_reverts_on_normal_drop() {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+        assert!(!thread_has_impersonation_token(), "clean start");
+        let ok = unsafe { ImpersonateSelf(SecurityImpersonation) };
+        assert_ne!(ok, 0);
+        assert!(thread_has_impersonation_token());
+        {
+            let _guard = RevertImpersonationGuard;
+            assert!(thread_has_impersonation_token());
+        }
+        assert!(!thread_has_impersonation_token(), "must revert on drop");
+    }
+
+    #[test]
+    fn revert_guard_reverts_on_panic() {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+        let r = std::panic::catch_unwind(|| {
+            let ok = unsafe { ImpersonateSelf(SecurityImpersonation) };
+            assert_ne!(ok, 0);
+            let _guard = RevertImpersonationGuard;
+            panic!("boom");
+        });
+        assert!(r.is_err());
+        assert!(!thread_has_impersonation_token(), "must revert on panic");
+    }
+
+    #[test]
+    fn revert_guard_reverts_on_early_return() {
+        unsafe { let _ = RevertToSelf(); }
+        fn early() -> Result<(), &'static str> {
+            let ok = unsafe { ImpersonateSelf(SecurityImpersonation) };
+            assert_ne!(ok, 0);
+            let _guard = RevertImpersonationGuard;
+            Err("early")
+        }
+        let _ = early();
+        assert!(!thread_has_impersonation_token(), "must revert on early return");
+    }
+
+    #[test]
+    fn revert_guard_reverts_on_error_path() {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+        fn fallible() -> io::Result<()> {
+            let ok = unsafe { ImpersonateSelf(SecurityImpersonation) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _guard = RevertImpersonationGuard;
+            Err(io::Error::other("simulated error"))
+        }
+        let r = fallible();
+        assert!(r.is_err());
+        assert!(
+            !thread_has_impersonation_token(),
+            "must revert on error return"
+        );
+    }
 }
