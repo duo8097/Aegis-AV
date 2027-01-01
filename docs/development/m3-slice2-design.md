@@ -76,7 +76,11 @@ Order (service mode / SCM):
 Safe mode (crash-loop or trust failure): do **not** start watcher, do **not** start
 scheduler scans, do **not** start scan dispatcher workers. Start only minimal
 authenticated admin-only read-only diagnostics IPC (Gate 4 / follow-up) and wait for
-stop. Mutating ops return `Unavailable/SafeMode` (typed). No file scan actions.
+stop **only when authentication/pipe DACL/identity verification setup succeeded and is trusted**.
+If authentication or ACL setup is what failed, or the pipe cannot be created with the required
+security descriptor, do **not** open IPC at all (fail closed); rely on SCM state, Windows event log,
+and local audit/state files for diagnostics. Mutating ops return `Unavailable/SafeMode` (typed). No file
+scan actions.
 
 ### 1.3 Shutdown / SCM STOP / SHUTDOWN / PRESHUTDOWN (clean, bounded)
 
@@ -96,6 +100,22 @@ win32_service control handler):
 7. Flush/close quarantine/store/DB handles.
 8. Persist clean crash-loop shutdown (`persist_clean_shutdown`) only after clean drain.
 9. Report `Stopped`.
+
+### 1.4 Status visibility (required)
+
+Status (IPC read-only, and any local diagnostic surface) must expose, at minimum:
+- `service_state` (`Starting/Running/StopPending/Stopped/SafeMode/Degraded` as applicable)
+- `watcher_enabled_config` (schema/config value; actual default is `true`)
+- `realtime_protection_active` (runtime fact; `false` until watcher+dispatch actually started; must not be
+  inferred from config alone)
+- `safe_mode` + reason (trust failure / crash loop / unresolved roots / audit failure / etc.)
+- `overflow_dirty_roots_pending` (count/list summary) and last overflow timestamp/counter
+- `deferred_scan_count` / locked-retry deferred count
+- `audit_write_degraded` (true when audit append/flush failed)
+- `last_error` / health counters (bounded)
+
+Overflow, deferred scans, and safe mode must all be visible in status. Detections already recorded remain
+visible even when audit append fails (read-only visibility; no new mutating action).
 
 On unexpected pipe-server failure (existing behavior): do **not** record clean shutdown;
 enter safe/stopped failure path (keeps crash-loop signal). This remains.
@@ -139,6 +159,11 @@ ReadDirectoryChangesSource (OS events)
 Dirty roots from overflow are scheduled as bounded "rescan root" jobs (rate-limited),
 not immediate full-volume scans. The rescan walks only the dirty root with existing
 walker/scanner rules and exclusions.
+
+**D3 condition (coverage persistence):** dirty-root state survives restart (persisted in service-owned
+state under the M2-private data_dir, protected by the same trust checks) OR startup triggers a conservative
+rescan for previously-dirty roots. Startup must not silently forget an overflow/dropped-coverage condition.
+Persisted dirty-root records are cleared only after a successful bounded rescan completes and is audited.
 
 ### 2.2 Scan-after-close / stability
 
@@ -259,7 +284,7 @@ Measurement plan (VM/CI runner only, not this machine):
 |---|---|---|
 | IPC auth/DACL/token identity failure | **Fail closed** | No privileged action for unauthorized caller. |
 | Config/ACL/data_dir/audit-log trust failure at startup | **Fail closed** (safe mode / refuse start) | Privileged service must not run untrusted. |
-| Audit log cannot be opened/appended/flushed for a privileged action | **Fail closed for the action** | No privileged action without durable audit record path; return error. |
+| Audit log cannot be opened/appended/flushed for a privileged action | **Fail closed for the action** | No privileged action without durable audit record path; return error. Detections already produced/stored remain visible via read-only status/query; disk-full/append-failure test required (D5). |
 | Watcher exclusion root unresolved | **Fail closed** (no watcher start / safe mode) | Unguarded watcher risks self-scan loop. |
 | Event path identity mismatch / cannot verify handle | **Fail closed for that scan** | Do not scan wrong file; audit `Incomplete`. |
 | Scan/parser/timeout/read error | **Fail closed for verdict** (`Incomplete/Error`), **fail open for availability** | Never mark clean; never hang system. |
@@ -284,7 +309,12 @@ Measurement plan (VM/CI runner only, not this machine):
 - Host orchestration state machine: startup fail-closed when roots unresolved/audit open
   fails; reload keeps old config on invalid/trust failure.
 - IPC: post-response does not decode second frame (drain-decode removal) regression test.
-- Safe-mode dispatch: mutating ops rejected; read-only status allowed (admin-only).
+- Safe-mode dispatch: mutating ops rejected; read-only status allowed (admin-only) only when auth/ACL setup
+  succeeded; when auth/ACL setup fails, no IPC is opened (D4) — tested by startup/orchestration unit test.
+- Status surface: overflow, deferred scans, safe mode, `realtime_protection_active=false` (config default
+  true) are visible in status.
+- Audit failure (D5): disk-full/append-failure injection test proves privileged action is refused when audit
+  cannot be appended; detections already stored remain visible via read-only status/query.
 
 ### 7.2 Integration (CI Windows job, no SCM install unless guarded)
 
@@ -318,15 +348,19 @@ Runs in the dedicated M3/Windows CI job (admin/service-capable runner context) u
 ## 8. Threat-model additions (for slice 2 implementation PRs)
 
 - IPC: add/extend note for safe-mode read-only diagnostics endpoint (admin-only,
-  unauthenticated callers still denied; mutating ops rejected). Document drain-decode
-  removal rationale (no second-frame decode).
+  unauthenticated callers still denied; mutating ops rejected). If auth/ACL setup failed, no IPC is
+  opened at all (D4). Document drain-decode removal rationale (no second-frame decode).
 - Foundation/watcher: confirm CFG-18 (overflow marks dirty + rescan, never silent) as
   implemented; add self-scan feedback-loop guard (canonicalized denied roots, fail closed).
 - Quarantine/detection: reinforce Q-19 (no auto-quarantine on access) and D-9 policy in
   runtime wiring; audit+notify only.
 - Parsers/IPC: F6 handle-based verify/read/fsync follow-up (residual risk reduced).
+- Availability / D2 residual risk: **until Slice 3 isolation lands, a parser/scan-engine crash or
+  memory-corruption panic can take down the whole service process** (availability loss). Crash-loop guard
+  enters safe mode; no auto-quarantine; user file access remains unaffected (user-mode). This is an
+  explicit residual risk and Slice-3 blocker.
 - Updates/ops: audit-disk-growth handling (warn/cap/health signal; fail closed on audit
-  write failure for privileged actions).
+  write failure for privileged actions; detections remain visible read-only).
 
 ## 9. New dependencies
 
@@ -356,49 +390,59 @@ If implementation needs one:
 
 ## 11. PR breakdown (small, reviewable, disjoint file ownership)
 
-All PRs target `main` (or stacked as owner prefers) after this design is approved. No
-implementation in this session. Each PR keeps real-time protection disabled until the
-final wiring PR is reviewed and explicitly enabled by config/owner decision.
+All PRs target `main` after this design is approved. Each PR keeps real-time protection disabled until
+the final wiring PR is reviewed and explicitly enabled by config/owner decision. **D10 condition:** F6 is
+the first implementation PR and lands before any wiring.
 
 | PR | Scope | Files (exclusive ownership) | Depends on |
 |---|---|---|---|
 | S2-PR0 | Design doc only (this) | `docs/development/m3-slice2-design.md` | none |
-| S2-PR1 | Host orchestration skeleton: real audit/store handles, startup/shutdown sequencing, safe-mode read-only IPC status, fail-closed audit open | `apps/aegis-service/src/main.rs`, `apps/aegis-service/src/host.rs`, `apps/aegis-service/src/service.rs` (status fields only), `apps/aegis-service/tests/*host*` | PR0 |
-| S2-PR2 | IPC hardening follow-ups: remove post-response drain decode; safe-mode read-only diagnostics op; tests | `apps/aegis-service/src/ipc/{server,mod,authz,codec}.rs`, `apps/aegis-service/tests/pipe_security.rs` | PR0 (can parallel with PR1 after interface agreement) |
-| S2-PR3 | Watcher runtime wiring: start/stop `ReadDirectoryChangesSource` + `DebouncedWatcher` with canonicalized denied roots; overflow dirty-root handling; no scan dispatch yet | `apps/aegis-service/src/watch/{mod,source,debounce,windows_source}.rs`, `apps/aegis-service/tests/watcher_gate.rs` | PR1 |
-| S2-PR4 | Scan dispatch (in-process): scan-after-close, verbatim/file-ID identity verification, bounded retries, audit+notify, NO auto-quarantine; dirty-root rescan scheduling | `apps/aegis-service/src/scheduler.rs`, `apps/aegis-service/src/scan_worker.rs` (interface only), new `apps/aegis-service/src/dispatch.rs` (or similar, single owner), `crates/aegis-scanner` only if needed via narrow interface | PR3 |
-| S2-PR5 | F6 handle-based verify/read+fsync for config/crash-state | `crates/aegis-common/src/win32.rs` (isolated functions) + `apps/aegis-service/src/host.rs` tests | PR1 |
-| S2-PR6 | Threat-model/ADR/README updates for what became active | `docs/threat-model/*`, `docs/development/adr/*`, `README.md`, `REPORT-M3.md` | PR4 |
+| S2-PR1 (F6, FIRST) | Handle-based verify+read+fsync for config/crash-state (open+verify+read same handle; fsync temp + rename + fsync dir; fail closed). Tests incl. swap/replace between verify and read, and failure paths. No watcher/scheduler/pipe wiring. | `crates/aegis-common/src/win32.rs` (isolated F6 functions only) + `crates/aegis-common/src/lib.rs` exports as needed + `apps/aegis-service/src/host.rs` + host tests | PR0 |
+| S2-PR2 | Host orchestration skeleton: real audit/store handles, startup/shutdown sequencing, safe-mode read-only IPC status (only when auth/ACL setup trusted), fail-closed audit open; status exposes overflow/deferred/safe-mode/realtime-active. | `apps/aegis-service/src/main.rs`, `apps/aegis-service/src/host.rs` (orchestration, not F6 primitives), `apps/aegis-service/src/service.rs`, `apps/aegis-service/tests/*host*` | PR1 |
+| S2-PR3 | IPC hardening: remove post-response drain decode; safe-mode read-only diagnostics op; D4 rule (no IPC when auth/ACL setup failed). | `apps/aegis-service/src/ipc/{server,mod,authz,codec}.rs`, `apps/aegis-service/tests/pipe_security.rs` | PR1 |
+| S2-PR4 | Watcher runtime wiring: start/stop source + debounced watcher with canonicalized denied roots; overflow dirty-root handling; dirty-root persistence/restart rescan; no scan dispatch yet. | `apps/aegis-service/src/watch/{mod,source,debounce,windows_source}.rs`, `apps/aegis-service/tests/watcher_gate.rs` | PR2 |
+| S2-PR5 | Scan dispatch (in-process): scan-after-close, verbatim/file-ID identity verification, bounded retries, audit+notify, NO auto-quarantine; dirty-root rescan scheduling; disk-full/audit-fail tests. | `apps/aegis-service/src/scheduler.rs`, `apps/aegis-service/src/scan_worker.rs`, new `apps/aegis-service/src/dispatch.rs` (single owner), narrow scanner interface only if needed | PR4 |
+| S2-PR6 | Threat-model/ADR/README updates for what became active (incl. D2 parser-crash-takes-down-service residual risk). | `docs/threat-model/*`, `docs/development/adr/*`, `README.md`, `REPORT-M3.md` | PR5 |
 
-Rules: no two PRs edit the same file concurrently; shared interfaces land first; each PR has
-its own CI green run read per job before review.
+Rules: no two PRs edit the same file concurrently; shared interfaces land first; each PR has its own CI
+green run read per job before review. PR1 (F6) lands before any wiring PR.
 
-## 12. Decisions for owner approval (numbered)
+## 12. Decisions for owner approval (numbered) — APPROVED (with conditions)
 
-1. **Watcher enable default in Slice 2:** keep `service.watcher_enabled` default `true` in
-   config schema but require explicit host wiring + CI evidence before claiming real-time
-   protection active; README remains "NOT active" until PR4 lands and is reviewed.
-   *Recommended default:* accept.
-2. **Scan dispatch execution model (Slice 2):** in-process scan call on bounded worker
-   threads behind `ScanExecutor` trait; no JobObject yet (D-11 remains Slice 3).
-   *Recommended default:* accept (limits scope/risk).
-3. **Dirty-root rescan:** bounded background rescan of dirty root (rate-limited), not full
-   fixed-volume immediate rescan. *Recommended default:* accept.
-4. **Safe-mode IPC:** expose minimal authenticated admin-only read-only status endpoint in
-   safe mode; reject all mutating ops. *Recommended default:* accept.
-5. **Audit on failure:** if audit append/flush fails, refuse the privileged action / mark
-   service degraded-safe (no new mutating actions). *Recommended default:* accept (fail
-   closed).
-6. **Process monitor in Slice 2:** do not start process polling loop yet (keep placeholder);
-   focus on file watcher wiring. *Recommended default:* accept.
-7. **Config reload behavior for watcher roots:** recompute denied roots on reload; if
-   unresolved, enter safe mode rather than continue unguarded. *Recommended default:* accept.
-8. **Locked-file retry budget:** 5 attempts / 30s max total, then `Incomplete/Deferred`
-   audit event (no busy loop). *Recommended default:* accept.
-9. **Drain decode follow-up:** remove second-frame decode; wait for EOF/disconnect with
-   bounded small read. *Recommended default:* accept.
-10. **F6 scope:** handle-based verify+read+fsync for config/crash-state in Slice 2 (before
-    real-time wiring considered complete). *Recommended default:* accept.
+All 10 approved by owner. Conditions below are binding for implementation.
+
+1. **D1 (Watcher enable default) — APPROVED:** Actual schema default is
+   `service.watcher_enabled = true` (`crates/aegis-common/src/config.rs`, `ServiceConfig::default()`).
+   Even with this schema default, host status/README must clearly show **real-time protection is NOT active**
+   until watcher/scheduler wiring lands and is reviewed. Status must expose both fields separately:
+   `watcher_enabled_config` (schema/config) and `realtime_protection_active` (actual runtime state, false
+   until wired+started). No "enabled" claim without active runtime.
+2. **D2 (Scan dispatch execution model, Slice 2) — APPROVED:** in-process scan call on bounded worker
+   threads behind `ScanExecutor` trait; no JobObject yet (D-11 remains Slice 3). **Threat-model addition
+   required:** until Slice 3 isolation, a parser/scan-engine crash or memory-corruption panic can take down
+   the whole service process (availability loss; crash-loop safe mode applies). Record as explicit residual
+   risk and Slice-3 blocker.
+3. **D3 (Dirty-root rescan) — APPROVED:** bounded/rate-limited background rescan of dirty root, not
+   immediate full-volume rescan. **Condition:** dirty-root state survives restart (persisted in
+   service-owned state under private data_dir) OR startup triggers a conservative rescan for previously-dirty
+   roots. Startup must not silently forget an overflow/dropped-coverage condition.
+4. **D4 (Safe-mode IPC) — APPROVED:** expose minimal authenticated admin-only read-only status endpoint in
+   safe mode; reject all mutating ops. **Condition:** if authentication or ACL setup is what failed (pipe
+   DACL/identity verification cannot be trusted, or pipe cannot be created with required security), do **not**
+   open IPC at all; fail closed and rely on SCM/event-log/audit-file diagnostics only.
+5. **D5 (Audit on failure) — APPROVED:** audit append/flush failure => refuse the privileged action /
+   degraded-safe (fail closed). **Condition:** add a disk-full (or append-failure) test; detections already
+   produced/stored remain visible via read-only status/query even when audit append fails. No new privileged
+   mutating action proceeds without durable audit.
+6. **D6 (Process monitor in Slice 2) — APPROVED:** do not start process polling loop in Slice 2.
+7. **D7 (Config reload behavior for watcher roots) — APPROVED:** recompute denied roots on reload; if
+   unresolved, enter safe mode rather than continue unguarded.
+8. **D8 (Locked-file retry budget) — APPROVED:** 5 attempts / 30s max total, then `Incomplete/Deferred`
+   audit event (no busy loop).
+9. **D9 (Drain decode follow-up) — APPROVED:** remove post-response drain decode; wait for EOF/disconnect
+   with bounded small read.
+10. **D10 (F6 scope/order) — APPROVED:** handle-based verify+read+fsync for config/crash-state is the
+    **first PR** and lands before any wiring. No watcher/scheduler/pipe wiring PR starts before F6 lands.
 
 ## 13. What can go wrong (summary)
 
