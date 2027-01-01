@@ -70,7 +70,10 @@ impl DebouncedWatcher {
     }
 
     fn is_denied(&self, path: &Path) -> bool {
-        self.cfg.denied_prefixes.iter().any(|p| path.starts_with(p))
+        self.cfg
+            .denied_prefixes
+            .iter()
+            .any(|p| aegis_quarantine::path_is_within(path, p))
     }
 
     fn path_bytes(path: &Path) -> usize {
@@ -283,5 +286,43 @@ mod tests {
         assert_eq!(d.root, PathBuf::from("C:\\"));
         let out = w.poll(0);
         assert!(out.overflow.is_some());
+    }
+
+    #[test]
+    fn denied_prefix_blocks_aliases_and_not_siblings() {
+        let mut c = cfg();
+        c.debounce = Duration::from_millis(100);
+        c.denied_prefixes = vec![PathBuf::from(r"C:\ProgramData\Aegis")];
+        let mut w = DebouncedWatcher::new(c);
+
+        // case-insensitive alias
+        assert!(w
+            .push_path(PathBuf::from(r"C:\PROGRAMDATA\AEGIS\config.json"))
+            .is_none());
+        assert_eq!(w.pending_len(), 0);
+
+        // \\?\ prefix alias
+        assert!(w
+            .push_path(PathBuf::from(r"\\?\C:\ProgramData\Aegis\config.json"))
+            .is_none());
+        assert_eq!(w.pending_len(), 0);
+
+        // dotdot traversal that resolves under the denied root
+        assert!(w
+            .push_path(PathBuf::from(r"C:\ProgramData\Aegis\sub\..\config.json"))
+            .is_none());
+        assert_eq!(w.pending_len(), 0);
+
+        // trailing dot segment in root/path form
+        assert!(w
+            .push_path(PathBuf::from(r"C:\ProgramData\Aegis.\config.json"))
+            .is_none());
+        assert_eq!(w.pending_len(), 0);
+
+        // sibling directories must NOT be excluded
+        let _ = w.push_path(PathBuf::from(r"C:\ProgramData\Aegis2\config.json"));
+        assert_eq!(w.pending_len(), 1);
+        let _ = w.push_path(PathBuf::from(r"C:\ProgramData\Aegis-backup\config.json"));
+        assert_eq!(w.pending_len(), 2);
     }
 }
