@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,8 +16,8 @@ permissions:
 # actions/checkout v6.0.3+ is required: this repository uses SHA-256 object
 # IDs, and older checkout versions initialize the runner repository as SHA-1.
 jobs:
-  ci:
-    name: Build and test (Windows, MSVC)
+  lint:
+    name: Lint (fmt + clippy)
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -36,6 +37,40 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Check unsafe inventory / allowlist
+        run: python scripts/check_unsafe_inventory.py
+
+      - name: Unsafe inventory self-test
+        run: python scripts/check_unsafe_inventory.py --self-test
+
+  ci:
+    name: Build and test (Windows, MSVC)
+    needs: [lint]
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check unsafe inventory / allowlist
+        run: python scripts/check_unsafe_inventory.py
+
+      - name: Unsafe inventory self-test
+        run: python scripts/check_unsafe_inventory.py --self-test
+
       - name: Run tests
         run: cargo test --workspace --locked
 
@@ -44,7 +79,8 @@ jobs:
         # deny the setup; running them here turns such a denial into a failure.
         # --no-fail-fast reports every admin-only test instead of hiding the
         # rest behind the first failure.
-        run: cargo test --workspace --locked --no-fail-fast -- --ignored
+        # Excludes service_lifecycle (real SCM install/start/stop), which runs only in the guarded M3 job.
+        run: cargo test --workspace --locked --no-fail-fast -- --ignored --skip service_lifecycle
 
       - name: Verify the insecure-directory bypass is absent from release builds
         # The bypass is gated by cfg!(debug_assertions) in source. This step
@@ -78,6 +114,7 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.95)
+    needs: [lint]
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -96,6 +133,7 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz smoke (Ubuntu, nightly)
+    needs: [lint]
     runs-on: ubuntu-latest
     # A smoke run must never hang the CI queue: every fuzz invocation is
     # bounded below and the job itself has a hard ceiling.
@@ -148,8 +186,56 @@ jobs:
         working-directory: fuzz
         shell: bash
         run: |
-          for target in config_parse pe_parse manifest_parse yara_compile yara_scan exclusion_pattern registry_path quarantine_metadata audit_record restore_path; do
+          for target in config_parse pe_parse manifest_parse yara_compile yara_scan exclusion_pattern registry_path quarantine_metadata audit_record restore_path ipc_message scan_worker_message; do
             echo "::group::fuzz $target"
             cargo fuzz run "$target" -- -runs=2000 -max_total_time=60 -timeout=25 -rss_limit_mb=2048
             echo "::endgroup::"
           done
+
+  m3-service-tests:
+    name: M3 service tests (Windows)
+    needs: [lint]
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run aegis-service tests
+        run: cargo test -p aegis-service --locked
+
+      - name: Run ignored aegis-service tests (safe)
+        # Excludes service_lifecycle (real SCM install/start/stop), which has a dedicated guarded step.
+        run: cargo test -p aegis-service --locked -- --ignored --skip service_lifecycle
+
+      - name: Build service binary for lifecycle test
+        run: cargo build -p aegis-service --locked --bin aegis-service
+
+      - name: Run service lifecycle test (guarded, CI-only)
+        # CI-only: intended for a disposable Windows runner. The test itself must use a unique
+        # throwaway service name and guarantee cleanup. Do NOT run on developer machines.
+        continue-on-error: false
+        env:
+          AEGIS_ALLOW_SERVICE_LIFECYCLE_TEST: "1"
+        run: cargo test -p aegis-service --locked -- --ignored service_lifecycle
+  pipe-security-dispatch:
+    name: Pipe security tests (manual dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run pipe security tests
+        run: cargo test -p aegis-service --test pipe_security --locked

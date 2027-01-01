@@ -8,19 +8,15 @@ See [PLAN.md](PLAN.md) for the full architecture and roadmap.
 
 ## Status
 
-**M2 (Scanner and Quarantine) in progress, not yet verified by CI. Not production ready.**
+**M0-M2 complete (merged to `main`, CI green). M3 (Background Protection) in design/implementation on branch `m3` (PR #5 draft). Not production ready. Real-time/background protection is NOT active yet (slice 1: IPC/service skeleton/watcher backend only; watcher/scanner NOT wired; no auto-quarantine on access).**
 
-M1 delivered local, on-demand file detection. M2 adds the scanner and remediation layer: quick, full and custom scan modes, exclusions, an identity-based scan cache, opt-in encrypted quarantine with restore and purge, and an HMAC-chained audit log. The M2 design is approved and the phase-0 interfaces (configuration fields, shared types, stubs) are in the tree; the storage, restore, audit, cache, exclusion matching and CLI command implementations are landing in parallel.
+- **M0 (Foundation):** Rust workspace, module architecture, configuration, logging, CLI foundation, CI, threat model.
+- **M1 (Detection Engine):** local on-demand file detection — SHA-256 hashing, manifest-verified signature database, YARA-X rules, bounded PE metadata/heuristics, detection aggregation.
+- **M2 (Scanner and Quarantine):** quick/full/custom scan modes, exclusions, identity-based scan cache, encrypted quarantine with restore/purge (admin-only, M2 eligibility gate), and an HMAC-chained audit log. `aegis scan`, `aegis quarantine ...`, and `aegis audit ...` are implemented; see the command reference below.
 
-As of this writing:
-
-- `aegis scan <path>` is implemented end to end for custom scans: directory walking, bounded reading and hashing, hash signatures, optional YARA rules, PE heuristics, aggregation, per-file reports and the documented exit codes (`0`/`1`/`2`/`3`/`4`/`5`; `3` is reserved for a recognized but unimplemented command).
-- The M2 configuration fields are accepted and validated, and the M2 modules have their interfaces and shared types. The `aegis quarantine ...` and `aegis audit ...` command surface described below is the intended M2 interface and may not be wired in every build yet.
-- CI has not run against this M2 state, so treat it as implemented-in-progress and unverified until the pipeline is green.
+M3 (Windows service, file/process monitoring, scheduling, IPC) is being designed/implemented on `m3` per `docs/development/m3-design.md` (decisions D-1..D-11 approved). The service/driver/dashboard are not shipped.
 
 Do not rely on Aegis AV to protect a machine today.
-
-The Windows service, kernel driver and dashboard described in PLAN.md are planned, not implemented.
 
 ## Repository layout
 
@@ -92,7 +88,7 @@ M1 commands:
 | `aegis config check` | Loads and validates the JSON configuration and reports the result. With no `--config`, a missing `aegis.json` falls back to built-in defaults; with `--config <PATH>`, a missing file is an error even if it is named `aegis.json`. It also initializes logging, so a configured log sink must be usable. |
 | `aegis scan <path>` | Scans a file or directory and prints a per-file report plus a summary, then exits with the scan status (see below). A signature database and its sidecar manifest must be provisioned: a missing or invalid database is a runtime error (exit `1`), not a scan without hash detection. |
 
-M2 command surface (scanner and quarantine; see the caveat in [Status](#status)):
+M2 commands (scanner and quarantine):
 
 | Command | Behavior |
 |---|---|
@@ -107,7 +103,7 @@ M2 command surface (scanner and quarantine; see the caveat in [Status](#status))
 | `aegis quarantine purge <id> [--yes]` | Permanently deletes an item after confirmation. This is the secure erase and cannot be undone. |
 | `aegis audit verify` | Recomputes the audit log's HMAC chain and reports the verified record count or the first broken sequence. |
 
-Flag spelling follows the M2 design and may change while the commands are being wired. Quarantine is opt-in and only eligible for `Malicious` verdicts from a Hash or YARA detection with severity `High` or higher and confidence at least 70. Heuristic-only, `Suspicious`, `Unknown` and `Clean` results are never quarantined. Restore and purge always require explicit confirmation.
+Quarantine is opt-in and only eligible for `Malicious` verdicts from a Hash or YARA detection with severity `High` or higher and confidence at least 70. Heuristic-only, `Suspicious`, `Unknown` and `Clean` results are never quarantined. Restore and purge always require explicit confirmation.
 
 Exit codes (unchanged in M2):
 

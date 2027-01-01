@@ -117,6 +117,110 @@ pub struct Config {
     pub cache_ttl_days: u64,
     /// Warn when the quarantine store exceeds this size, in bytes.
     pub quarantine_warn_bytes: u64,
+    /// Background-service settings (M3). Ignored by the standalone CLI except
+    /// as validated configuration.
+    #[serde(default)]
+    pub service: ServiceConfig,
+}
+
+/// Settings for the M3 background service.
+///
+/// All fields have safe defaults; unknown fields are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Enable the file watcher (on-access notification).
+    pub watcher_enabled: bool,
+    /// Enable polling process monitoring.
+    pub process_monitor_enabled: bool,
+    /// Process polling interval in milliseconds.
+    pub process_poll_interval_ms: u64,
+    /// Debounce quiet window for watcher events, in milliseconds.
+    pub watcher_debounce_ms: u64,
+    /// Maximum queued watcher events before overflow handling.
+    pub watcher_queue_max_items: usize,
+    /// Maximum total bytes of queued watcher path names.
+    pub watcher_queue_max_bytes: usize,
+    /// Maximum concurrent connections to the control pipe.
+    pub ipc_max_connections: usize,
+    /// Maximum requests per connection within the rate-limit window.
+    pub ipc_max_requests_per_connection: u32,
+    /// IPC per-connection rate-limit window (ms).
+    pub ipc_rate_limit_window_ms: u64,
+    /// IPC read timeout per frame (ms).
+    pub ipc_read_timeout_ms: u64,
+    /// Maximum total lifetime for one IPC connection (ms).
+    pub ipc_connection_deadline_ms: u64,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            watcher_enabled: true,
+            process_monitor_enabled: true,
+            process_poll_interval_ms: 10_000,
+            watcher_debounce_ms: 1_500,
+            watcher_queue_max_items: 10_000,
+            watcher_queue_max_bytes: 16 * 1024 * 1024,
+            ipc_max_connections: 4,
+            ipc_max_requests_per_connection: 64,
+            ipc_rate_limit_window_ms: 10_000,
+            ipc_read_timeout_ms: 5_000,
+            ipc_connection_deadline_ms: 30_000,
+        }
+    }
+}
+
+impl ServiceConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.process_poll_interval_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.process_poll_interval_ms must be greater than zero".to_owned(),
+            ));
+        }
+        if self.watcher_debounce_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.watcher_debounce_ms must be greater than zero".to_owned(),
+            ));
+        }
+        if self.watcher_queue_max_items == 0 {
+            return Err(ConfigError::Invalid(
+                "service.watcher_queue_max_items must be greater than zero".to_owned(),
+            ));
+        }
+        if self.watcher_queue_max_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "service.watcher_queue_max_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_max_connections == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_max_connections must be greater than zero".to_owned(),
+            ));
+        }
+
+        if self.ipc_max_requests_per_connection == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_max_requests_per_connection must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_rate_limit_window_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_rate_limit_window_ms must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_read_timeout_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_read_timeout_ms must be greater than zero".to_owned(),
+            ));
+        }
+        if self.ipc_connection_deadline_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "service.ipc_connection_deadline_ms must be greater than zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Config {
@@ -138,6 +242,7 @@ impl Default for Config {
             quarantine_on_detect: false,
             cache_ttl_days: 7,
             quarantine_warn_bytes: 1024 * 1024 * 1024,
+            service: ServiceConfig::default(),
         }
     }
 }
@@ -385,6 +490,8 @@ impl Config {
                 "quarantine_warn_bytes must be greater than zero".to_owned(),
             ));
         }
+
+        self.service.validate()?;
 
         Ok(())
     }

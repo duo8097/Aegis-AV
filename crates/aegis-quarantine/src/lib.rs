@@ -235,6 +235,41 @@ impl ProtectedPaths {
     }
 }
 
+/// Whether `path` is inside `root` (same path or a descendant), component-wise.
+///
+/// Compares lexical normalized forms and canonicalized forms (resolves 8.3 short
+/// names, junctions, case) when available. If a path does not exist, lexical
+/// comparison is still performed so deleted/missing event paths are not missed.
+#[must_use]
+pub fn path_is_within(path: &Path, root: &Path) -> bool {
+    let root_norm = normalized_components(root);
+    let path_norm = normalized_components(path);
+    if starts_with_components(&path_norm, &root_norm) {
+        return true;
+    }
+
+    let root_canon_norm = canonicalize_lenient(root).map(|p| normalized_components(&p));
+    if let Some(ref rc) = root_canon_norm {
+        if starts_with_components(&path_norm, rc) {
+            return true;
+        }
+    }
+
+    if let Some(path_canon) = canonicalize_lenient(path) {
+        let path_canon_norm = normalized_components(&path_canon);
+        if starts_with_components(&path_canon_norm, &root_norm) {
+            return true;
+        }
+        if let Some(ref rc) = root_canon_norm {
+            if starts_with_components(&path_canon_norm, rc) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Normalize a path into lowercase components.
 ///
 /// Rewrites local aliases first (verbatim and device-namespace prefixes,
