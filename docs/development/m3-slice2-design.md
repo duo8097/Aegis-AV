@@ -105,7 +105,7 @@ win32_service control handler):
 
 Status (IPC read-only, and any local diagnostic surface) must expose, at minimum:
 - `service_state` (`Starting/Running/StopPending/Stopped/SafeMode/Degraded` as applicable)
-- `watcher_enabled_config` (schema/config value; actual default is `true`)
+- `watcher_enabled_config` (schema/config value; owner-approved Slice-2 default is `false` — opt-in, documented as experimental; reconsider the default only after Slice 3 worker isolation is reviewed. `crates/aegis-common/src/config.rs` currently still defaults to `true` and will be updated to `false` in a separate tiny PR)
 - `realtime_protection_active` (runtime fact; `false` until watcher+dispatch actually started; must not be
   inferred from config alone)
 - `safe_mode` + reason (trust failure / crash loop / unresolved roots / audit failure / etc.)
@@ -311,8 +311,8 @@ Measurement plan (VM/CI runner only, not this machine):
 - IPC: post-response does not decode second frame (drain-decode removal) regression test.
 - Safe-mode dispatch: mutating ops rejected; read-only status allowed (admin-only) only when auth/ACL setup
   succeeded; when auth/ACL setup fails, no IPC is opened (D4) — tested by startup/orchestration unit test.
-- Status surface: overflow, deferred scans, safe mode, `realtime_protection_active=false` (config default
-  true) are visible in status.
+- Status surface: overflow, deferred scans, safe mode, `realtime_protection_active=false` (owner-approved
+  default `false`, opt-in/experimental; `config.rs` update lands in a separate PR) are visible in status.
 - Audit failure (D5): disk-full/append-failure injection test proves privileged action is refused when audit
   cannot be appended; detections already stored remain visible via read-only status/query.
 
@@ -394,6 +394,13 @@ All PRs target `main` after this design is approved. Each PR keeps real-time pro
 the final wiring PR is reviewed and explicitly enabled by config/owner decision. **D10 condition:** F6 is
 the first implementation PR and lands before any wiring.
 
+**D1/default (reconciled with Section 12):** `service.watcher_enabled` defaults to `false` (opt-in,
+experimental) because Slice 2 scans untrusted files in-process under `LocalSystem` without worker
+isolation. Changing the default to `true` will only be reconsidered after Slice 3 (scan-worker JobObject
+isolation) is reviewed. A separate tiny PR will change `ServiceConfig::default().watcher_enabled` in
+`crates/aegis-common/src/config.rs` from `true` to `false`; until that lands, the code default remains
+`true` but the owner-approved/slice-2 design default is `false`.
+
 | PR | Scope | Files (exclusive ownership) | Depends on |
 |---|---|---|---|
 | S2-PR0 | Design doc only (this) | `docs/development/m3-slice2-design.md` | none |
@@ -411,12 +418,14 @@ green run read per job before review. PR1 (F6) lands before any wiring PR.
 
 All 10 approved by owner. Conditions below are binding for implementation.
 
-1. **D1 (Watcher enable default) — APPROVED:** Actual schema default is
-   `service.watcher_enabled = true` (`crates/aegis-common/src/config.rs`, `ServiceConfig::default()`).
-   Even with this schema default, host status/README must clearly show **real-time protection is NOT active**
-   until watcher/scheduler wiring lands and is reviewed. Status must expose both fields separately:
-   `watcher_enabled_config` (schema/config) and `realtime_protection_active` (actual runtime state, false
-   until wired+started). No "enabled" claim without active runtime.
+1. **D1 (Watcher enable default) — APPROVED / CHANGED:** Owner-approved Slice-2 default is
+   `service.watcher_enabled = false` (opt-in, documented as experimental) because Slice 2 scans untrusted
+   files in-process under `SYSTEM` without worker isolation. Reconsider changing the default to `true` only
+   after Slice 3 (worker isolation) is reviewed. Status must expose `watcher_enabled_config` and
+   `realtime_protection_active` separately. **Note:** `crates/aegis-common/src/config.rs` currently still
+   has `true` in `ServiceConfig::default()` and will be updated to `false` in a separate tiny PR; until then
+   the code default and the approved design default are intentionally out of sync and must not be claimed as
+   active real-time protection.
 2. **D2 (Scan dispatch execution model, Slice 2) — APPROVED:** in-process scan call on bounded worker
    threads behind `ScanExecutor` trait; no JobObject yet (D-11 remains Slice 3). **Threat-model addition
    required:** until Slice 3 isolation, a parser/scan-engine crash or memory-corruption panic can take down
@@ -430,15 +439,16 @@ All 10 approved by owner. Conditions below are binding for implementation.
    safe mode; reject all mutating ops. **Condition:** if authentication or ACL setup is what failed (pipe
    DACL/identity verification cannot be trusted, or pipe cannot be created with required security), do **not**
    open IPC at all; fail closed and rely on SCM/event-log/audit-file diagnostics only.
-5. **D5 (Audit on failure) — APPROVED:** audit append/flush failure => refuse the privileged action /
-   degraded-safe (fail closed). **Condition:** add a disk-full (or append-failure) test; detections already
-   produced/stored remain visible via read-only status/query even when audit append fails. No new privileged
-   mutating action proceeds without durable audit.
+5. **D5 (Audit on failure) — APPROVED:** audit append/flush failure => refuse the privileged/mutating action
+   and mark degraded-safe (fail closed). **Condition:** on audit failure, never lose detection results: buffer
+   them in a bounded buffer, retry append with backoff, keep them visible in status, and never hang. Add a
+   disk-full (or append-failure) test; detections already produced/stored remain visible via read-only
+   status/query even when audit append fails. No new privileged mutating action proceeds without durable audit.
 6. **D6 (Process monitor in Slice 2) — APPROVED:** do not start process polling loop in Slice 2.
 7. **D7 (Config reload behavior for watcher roots) — APPROVED:** recompute denied roots on reload; if
    unresolved, enter safe mode rather than continue unguarded.
-8. **D8 (Locked-file retry budget) — APPROVED:** 5 attempts / 30s max total, then `Incomplete/Deferred`
-   audit event (no busy loop).
+8. **D8 (Locked-file retry budget) — APPROVED:** 5 attempts / 30 s max total, then an `Incomplete/Deferred`
+   audit event **and mark the scope dirty for a later rescan** (no busy loop).
 9. **D9 (Drain decode follow-up) — APPROVED:** remove post-response drain decode; wait for EOF/disconnect
    with bounded small read.
 10. **D10 (F6 scope/order) — APPROVED:** handle-based verify+read+fsync for config/crash-state is the
