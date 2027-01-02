@@ -8,13 +8,13 @@ See [PLAN.md](PLAN.md) for the full architecture and roadmap.
 
 ## Status
 
-**M0-M2 complete (merged to `main`, CI green). M3 (Background Protection) is in progress. Not production ready. M3 slice 1 (IPC/service host skeleton/watcher backend) is merged into `main` (PR #5 merged at `14263b8`, CI green). The slice 2 design is on branch `m3-slice2`. Real-time/background protection is NOT active, there is no auto-quarantine on access, and `service.watcher_enabled` will default to `false` (opt-in, experimental until Slice 3 worker isolation is reviewed).**
+**M0-M2 complete (merged to `main`, CI green). M3 (Background Protection) is in progress. Not production ready. M3 slice 1 (IPC/service host skeleton/watcher backend) is merged into `main` (PR #5 merged at `14263b8`, CI green). The slice 2 design is in `docs/development/m3-slice2-design.md` (merged via PR #7 at `7a1fa63`). Real-time/background protection is NOT active, there is no auto-quarantine on access, and `service.watcher_enabled` defaults to `false` (opt-in, experimental until Slice 3 worker isolation is reviewed).**
 
 - **M0 (Foundation):** Rust workspace, module architecture, configuration, logging, CLI foundation, CI, threat model.
 - **M1 (Detection Engine):** local on-demand file detection — SHA-256 hashing, manifest-verified signature database, YARA-X rules, bounded PE metadata/heuristics, detection aggregation.
 - **M2 (Scanner and Quarantine):** quick/full/custom scan modes, exclusions, identity-based scan cache, encrypted quarantine with restore/purge (admin-only, M2 eligibility gate), and an HMAC-chained audit log. `aegis scan`, `aegis quarantine ...`, and `aegis audit ...` are implemented; see the command reference below.
 
-M3 (Windows service, file/process monitoring, scheduling, IPC) is being implemented per `docs/development/m3-design.md` (decisions D-1..D-11 approved) and the slice 2 design in `docs/development/m3-slice2-design.md`. Slice 1 is merged into `main`; slice 2 remains design/wiring work on `m3-slice2` with real-time protection still not active. The service/driver/dashboard are not shipped.
+M3 (Windows service, file/process monitoring, scheduling, IPC) is being implemented per `docs/development/m3-design.md` (decisions D-1..D-11 approved) and the slice 2 design in `docs/development/m3-slice2-design.md` (merged via PR #7 at `7a1fa63`). Slice 1 is merged into `main`; slice 2 wiring is not landed and real-time protection is still not active. The service/driver/dashboard are not shipped.
 
 Do not rely on Aegis AV to protect a machine today.
 
