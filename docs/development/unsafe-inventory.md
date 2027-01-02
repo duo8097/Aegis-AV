@@ -27,9 +27,14 @@ Line numbers drift; this inventory is keyed by function/module. `scripts/check_u
 - `sddl_dacl_has_unprivileged_allow_ace` — ConvertStringSecurityDescriptorToSecurityDescriptorW/GetSecurityDescriptorDacl/LocalFree; delegates to `crate::win32::platform::verify_dacl` (M2 allowlist policy). SAFETY: SD freed, DACL pointer validated.
 
 ### win32_watch.rs
-- `DirWatcher::open` — CreateFileW/CreateEventW/OwnedHandle::from_raw_handle; SAFETY: handles checked, ownership transferred once.
-- `DirWatcher::poll` — ReadDirectoryChangesW/WaitForSingleObject/GetOverlappedResult/CancelIoEx/ResetEvent; SAFETY: OVERLAPPED+buffer live for async call, timeout cancels and drains before return.
-- `parse_notify` — read_unaligned for FILE_NOTIFY_INFORMATION fields; SAFETY: bounds checked, no unaligned references, malformed/overflow returns Overflow.
+- `DirWatcher::open` - CreateFileW/CreateEventW/OwnedHandle::from_raw_handle; SAFETY: handles checked, ownership transferred once.
+- `DirWatcher::poll` - ReadDirectoryChangesW/WaitForSingleObject/GetOverlappedResult/CancelIoEx/ResetEvent; SAFETY: OVERLAPPED+buffer live for async call, timeout cancels and drains before return.
+- `parse_notify` - read_unaligned for FILE_NOTIFY_INFORMATION fields; SAFETY: bounds checked, no unaligned references, malformed/overflow returns Overflow.
+
+### win32.rs (M3 F6 handle-verified read/write, ADR-018)
+- `verify_private_handle` - GetFileInformationByHandle + GetSecurityInfo(SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION) + LocalFree; SAFETY: `file` owns a valid handle, `BY_HANDLE_FILE_INFORMATION` is zeroed POD out-param, GetSecurityInfo out-params are valid and `descriptor` is freed exactly once on every exit path after pointers into it are no longer used; refuses reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`), directory (`FILE_ATTRIBUTE_DIRECTORY`), hard links (`nNumberOfLinks > 1`), null/untrusted owner SID, and any DACL not accepted by existing `verify_dacl` allowlist (SYSTEM/BUILTIN\Administrators only, no null/empty/unknown ACEs).
+- `open_verified_private_file` - CreateFileW(OPEN_EXISTING, FILE_READ_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL, FILE_SHARE_READ only, FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN) + File::from_raw_handle + `verify_private_handle`; SAFETY: NUL-terminated wide path lives for call, handle checked against INVALID_HANDLE_VALUE, ownership transferred to File once, verification runs on the same handle before return (reparse opened as itself and refused).
+- `write_private_file_atomic` - CreateFileW(CREATE_NEW, FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL, share 0, FILE_FLAG_OPEN_REPARSE_POINT) + File::from_raw_handle + `verify_private_handle` + MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH) + `open_verified_private_file` post-rename; SAFETY: NUL-terminated wide paths live for calls, temp handle checked/owned once, CREATE_NEW prevents truncating planted target, share 0 keeps temp exclusive, handle verification occurs before any write/rename, temp is best-effort removed on any error after creation, MoveFileExW uses live NUL-terminated buffers and errors are propagated (no silent parent-dir flush).
 
 ## Pre-existing win32.rs unsafe inventory (M0-M2, unchanged by M3 except module export)
 

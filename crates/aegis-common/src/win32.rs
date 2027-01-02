@@ -51,7 +51,9 @@ pub(crate) mod platform {
         CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
         INVALID_HANDLE_VALUE,
     };
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE,
         CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -66,10 +68,12 @@ pub(crate) mod platform {
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
         GetLogicalDrives, GetShortPathNameW, MoveFileExW, SetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_ID_INFO, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_DATA, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        OPEN_EXISTING, READ_CONTROL,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
@@ -703,7 +707,6 @@ pub(crate) mod platform {
     /// Whether metadata carries the reparse-point attribute.
     fn metadata_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
         use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
@@ -1496,6 +1499,226 @@ pub(crate) mod platform {
         result
     }
 
+    /// Verify an already-open file handle is a trusted private regular file.
+    ///
+    /// This binds the identity, attribute, owner, and DACL checks to the
+    /// handle itself (not a path that can be swapped). It refuses reparse
+    /// points, directories, and files with more than one hard link, then
+    /// requires the owner and DACL to satisfy the existing private-DACL
+    /// allowlist (SYSTEM and BUILTIN\Administrators only).
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied`/`InvalidInput` for an unsafe file object or
+    /// ACL, or the OS error if the handle cannot be inspected.
+    pub fn verify_private_handle(file: &File) -> io::Result<()> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is plain old data, so an
+        // all-zero value is a valid out-parameter for the call.
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: `file` owns a valid handle and `info` is correctly sized.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "reparse point refused",
+            ));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        if info.nNumberOfLinks > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file has multiple hard links",
+            ));
+        }
+
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `file` owns a valid handle; out-parameters are valid. On
+        // success `descriptor` owns the returned security descriptor.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner,
+                std::ptr::null_mut(),
+                &raw mut dacl,
+                std::ptr::null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+
+        let result = (|| {
+            if owner.is_null() || !is_trusted_sid(owner) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "path owner is not SYSTEM or Administrators",
+                ));
+            }
+            verify_dacl(dacl)
+        })();
+
+        // SAFETY: `descriptor` was allocated by GetSecurityInfo and is freed
+        // exactly once, after all pointers into it are no longer used.
+        unsafe {
+            LocalFree(descriptor.cast());
+        }
+        result
+    }
+
+    /// Open an existing file for reading and verify it by handle.
+    ///
+    /// The file is opened with `FILE_FLAG_OPEN_REPARSE_POINT` so a reparse
+    /// point is opened as itself (and then refused), with `FILE_SHARE_READ`
+    /// only so concurrent writers/renamers/deleters are blocked while the
+    /// handle is held, and verified on that same handle before it is returned.
+    ///
+    /// # Errors
+    /// Returns the OS error if the file cannot be opened or inspected, or a
+    /// permission/validation error when the handle is not a trusted private
+    /// regular file.
+    pub fn open_verified_private_file(path: &Path) -> io::Result<File> {
+        let name = wide(path)?;
+        // SAFETY: `name` is NUL-terminated and lives for the call. The
+        // returned handle is checked and immediately owned by `File`.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: `handle` is a valid owned handle and is transferred to `File`.
+        let file = unsafe { File::from_raw_handle(handle) };
+        verify_private_handle(&file)?;
+        Ok(file)
+    }
+
+    fn random_hex_16() -> String {
+        use rand::RngCore as _;
+        let mut bytes = [0u8; 16];
+        rand::rng().fill_bytes(&mut bytes);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(32);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    /// Atomically write a private file and return the post-rename verified handle.
+    ///
+    /// A random unique temp file is created in the target directory with
+    /// `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` and share mode 0, verified
+    /// on its handle before any bytes are written, flushed, then renamed over
+    /// the target with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`.
+    /// The replaced target is reopened and verified by handle before it is
+    /// returned. No parent-directory flush is attempted (see ADR-018).
+    ///
+    /// # Errors
+    /// Returns an I/O/permission error if the path is invalid, the temp file
+    /// cannot be created/verified/written, the rename fails, or post-rename
+    /// verification fails. The temp file is best-effort removed on error after
+    /// it was created.
+    pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<File> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must be absolute",
+            ));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+        })?;
+        let _file_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "file".to_owned());
+        let tmp = parent.join(format!(".aegis-{stem}-{}.tmp", random_hex_16()));
+        let tmp_wide = wide(&tmp)?;
+
+        // SAFETY: `tmp_wide` is NUL-terminated and lives for the call. The
+        // handle is checked and immediately owned by `File`. CREATE_NEW
+        // refuses to truncate an existing/planted file, share mode 0 keeps
+        // the temp exclusive, and FILE_FLAG_OPEN_REPARSE_POINT opens a
+        // reparse point as itself so `verify_private_handle` can refuse it.
+        let handle = unsafe {
+            CreateFileW(
+                tmp_wide.as_ptr(),
+                FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                0,
+                std::ptr::null(),
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: `handle` is a valid owned handle and is transferred to `File`.
+        let mut tmp_file = unsafe { File::from_raw_handle(handle) };
+
+        let write_result = (|| -> io::Result<()> {
+            // Verify the open temp handle before any write/rename.
+            verify_private_handle(&tmp_file)?;
+            use std::io::Write as _;
+            tmp_file.write_all(bytes)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(tmp_file);
+
+        let target_wide = wide(path)?;
+        // SAFETY: both strings are NUL-terminated and live for the call.
+        // MOVEFILE_WRITE_THROUGH flushes rename metadata synchronously;
+        // MOVEFILE_REPLACE_EXISTING atomically replaces the target.
+        let ok = unsafe {
+            MoveFileExW(
+                tmp_wide.as_ptr(),
+                target_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = last_error();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+
+        // Post-rename verification: open and verify the replaced target on
+        // its handle (reparse/regular/link/owner/DACL) before returning it.
+        open_verified_private_file(path)
+    }
+
     /// What an ACE in a DACL means for the private-path check.
     enum AceEffect {
         /// The ACE names access mask `mask` and trustee `sid`.
@@ -1933,25 +2156,51 @@ mod fallback {
     pub fn verify_private_directory(path: &Path) -> io::Result<()> {
         verify_private_path(path)
     }
+
+    /// Handle-based private-file verification is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn verify_private_handle(_file: &File) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Handle-verified private-file open is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn open_verified_private_file(_path: &Path) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    /// Handle-verified atomic private-file write is Windows-only.
+    ///
+    /// # Errors
+    /// Always returns `Unsupported` on other platforms.
+    pub fn write_private_file_atomic(_path: &Path, _bytes: &[u8]) -> io::Result<File> {
+        Err(unsupported())
+    }
 }
 
 #[cfg(not(windows))]
 pub use fallback::{
     apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
     final_path, fixed_drive_roots, handle_hard_link_count, hard_link_count, icacls_path,
-    is_elevated, open_for_quarantine, pin_path, program_data_directory, registry_string,
-    registry_subkeys, registry_values, reject_redirected_path, rename_write_through,
-    reset_path_acl, short_path, simplify_verbatim, system_directory, system_drive_root,
-    verify_private_directory, verify_private_path, windows_directory, PinnedPath,
+    is_elevated, open_for_quarantine, open_verified_private_file, pin_path, program_data_directory,
+    registry_string, registry_subkeys, registry_values, reject_redirected_path,
+    rename_write_through, reset_path_acl, short_path, simplify_verbatim, system_directory,
+    system_drive_root, verify_private_directory, verify_private_handle, verify_private_path,
+    windows_directory, write_private_file_atomic, PinnedPath,
 };
 #[cfg(windows)]
 pub use platform::{
     apply_private_dacl, delete_file_by_handle, dpapi_protect, dpapi_unprotect, file_fingerprint,
     final_path, fixed_drive_roots, handle_hard_link_count, hard_link_count, icacls_path,
-    is_elevated, open_for_quarantine, pin_path, program_data_directory, registry_string,
-    registry_subkeys, registry_values, reject_redirected_path, rename_write_through,
-    reset_path_acl, short_path, simplify_verbatim, system_directory, system_drive_root,
-    verify_private_directory, verify_private_path, windows_directory, PinnedPath,
+    is_elevated, open_for_quarantine, open_verified_private_file, pin_path, program_data_directory,
+    registry_string, registry_subkeys, registry_values, reject_redirected_path,
+    rename_write_through, reset_path_acl, short_path, simplify_verbatim, system_directory,
+    system_drive_root, verify_private_directory, verify_private_handle, verify_private_path,
+    windows_directory, write_private_file_atomic, PinnedPath,
 };
 
 #[cfg(all(test, windows))]

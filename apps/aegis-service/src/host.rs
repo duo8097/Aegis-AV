@@ -81,27 +81,13 @@ fn read_verified_private_file(
     aegis_common::win32::verify_private_directory(expected_data_dir)
         .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
 
-    let file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("metadata failed: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("path is not a regular file".to_owned());
-    }
-
-    // Bind to the opened handle: final path comes from the handle, not a re-read path.
+    let file = aegis_common::win32::open_verified_private_file(path)
+        .map_err(|e| format!("open/verify failed: {e}"))?;
     let final_path =
         aegis_common::win32::final_path(&file).map_err(|e| format!("final_path failed: {e}"))?;
-    let canon_dir = expected_data_dir
-        .canonicalize()
-        .map_err(|e| format!("canonicalize data_dir failed: {e}"))?;
-    if !final_path.starts_with(&canon_dir) {
+    if !aegis_quarantine::path_is_within(&final_path, expected_data_dir) {
         return Err("path is outside trusted data_dir".to_owned());
     }
-
-    // Verify ACL/owner on the bound path (handle is held; content read comes from this handle).
-    aegis_common::win32::verify_private_path(&final_path)
-        .map_err(|e| format!("path not trusted/private: {e}"))?;
 
     let mut buf = Vec::new();
     file.take(max_bytes + 1)
@@ -119,46 +105,28 @@ fn write_private_file_atomic(
     expected_data_dir: &Path,
     bytes: &[u8],
 ) -> Result<(), String> {
-    use std::io::Write;
-
-    aegis_common::win32::verify_private_directory(expected_data_dir)
-        .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
-    let canon_dir = expected_data_dir
-        .canonicalize()
-        .map_err(|e| format!("canonicalize data_dir failed: {e}"))?;
+    if !path.is_absolute() {
+        return Err("path must be absolute".to_owned());
+    }
+    if !expected_data_dir.is_absolute() {
+        return Err("data_dir must be absolute".to_owned());
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "path has no parent".to_owned())?;
-    let canon_parent = parent
-        .canonicalize()
-        .map_err(|e| format!("canonicalize parent failed: {e}"))?;
-    if !canon_parent.starts_with(&canon_dir) {
+    aegis_common::win32::verify_private_directory(expected_data_dir)
+        .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+    if !aegis_quarantine::path_is_within(parent, expected_data_dir) {
         return Err("path is outside trusted data_dir".to_owned());
     }
 
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| format!("write temp failed: {e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("write temp failed: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync temp failed: {e}"))?;
+    let reopened = aegis_common::win32::write_private_file_atomic(path, bytes)
+        .map_err(|e| format!("atomic write failed: {e}"))?;
+    let final_path = aegis_common::win32::final_path(&reopened)
+        .map_err(|e| format!("final_path failed: {e}"))?;
+    if !aegis_quarantine::path_is_within(&final_path, expected_data_dir) {
+        return Err("persisted file is outside trusted data_dir".to_owned());
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))?;
-
-    // Best-effort dir fsync on Windows: open directory handle and sync.
-    if let Ok(dir) = std::fs::File::open(&canon_parent) {
-        let _ = dir.sync_all();
-    }
-
-    // Post-write verification: tampered/inherited-bad ACL must not be trusted.
-    aegis_common::win32::verify_private_path(path)
-        .map_err(|e| format!("persisted file not trusted/private after write: {e}"))?;
     Ok(())
 }
 
@@ -172,13 +140,22 @@ pub fn load_persisted_crash_state(
     #[cfg(windows)]
     {
         let path = crash_state_path(data_dir);
-        if !path.exists() {
-            // Data dir must still be trusted before creating initial state.
-            aegis_common::win32::verify_private_directory(data_dir)
-                .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
-            let mut st = CrashLoopState::default();
-            st.record_start(now_ms, policy);
-            return Ok(st);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Data dir must still be trusted before creating initial state.
+                aegis_common::win32::verify_private_directory(data_dir)
+                    .map_err(|e| format!("data_dir not trusted/private: {e}"))?;
+                let mut st = CrashLoopState::default();
+                st.record_start(now_ms, policy);
+                return Ok(st);
+            }
+            Err(e) => {
+                return Err(format!("crash-state metadata failed (fail closed): {e}"));
+            }
+            Ok(_) => {
+                // Existing path (including broken symlink/reparse point): do not treat as
+                // missing. Verified handle-open below will refuse unsafe objects.
+            }
         }
         // F6: open+verify+read same handle to prevent verify-then-read swap/TOCTOU.
         let bytes = read_verified_private_file(&path, data_dir, 1024 * 1024)?;
@@ -551,11 +528,9 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn handle_read_unaffected_by_path_replacement() {
-        use std::io::{Read, Write};
+    fn create_private_test_dir(tag: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "aegis-f6-swap-{}-{}",
+            "aegis-f6-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -563,30 +538,9 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&base).expect("create temp dir");
-        let target = base.join("state.json");
-        let mut f = std::fs::File::create(&target).expect("create");
-        f.write_all(b"ORIGINAL").expect("write");
-        f.sync_all().expect("sync");
-        drop(f);
-
-        // Open handle first (this is the handle we would read after verification).
-        let mut handle = std::fs::File::open(&target).expect("open handle");
-        // Replace the path contents after the open/verify point by swapping in a different file.
-        let replacement = base.join("state.json.replacement");
-        std::fs::write(&replacement, b"REPLACED").expect("write replacement");
-        let backup = base.join("state.json.backup");
-        std::fs::rename(&target, &backup).expect("rename original aside");
-        std::fs::rename(&replacement, &target).expect("rename replacement into place");
-
-        let mut buf = String::new();
-        handle
-            .read_to_string(&mut buf)
-            .expect("read from original handle");
-        assert_eq!(
-            buf, "ORIGINAL",
-            "handle read must not observe swapped path content"
-        );
-        let _ = std::fs::remove_dir_all(&base);
+        aegis_common::win32::apply_private_dacl(&base, Some(&base))
+            .expect("apply_private_dacl must succeed (never skip)");
+        base
     }
 
     #[cfg(windows)]
@@ -647,5 +601,225 @@ mod tests {
         let res = load_trusted_config(&cfg_path, &base);
         let _ = std::fs::remove_dir_all(&base);
         assert!(res.is_err(), "untrusted config must fail closed: {res:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn f6_open_verified_private_file_refuses_reparse_point() {
+        use std::os::windows::fs::symlink_file;
+        let dir = create_private_test_dir("symlink");
+        let target = dir.join("service_state.json");
+        let bytes = br#"{"unclean_starts":1,"last_start_ms":1,"safe_mode":false}"#;
+        std::fs::write(&target, bytes).expect("write real state file");
+        aegis_common::win32::apply_private_dacl(&target, Some(&dir))
+            .expect("apply_private_dacl on file must succeed");
+
+        let link = dir.join("state-link.json");
+        symlink_file(&target, &link).expect("create symlink (must not skip)");
+        let err = super::read_verified_private_file(&link, &dir, 1024 * 1024)
+            .expect_err("symlink must be refused");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("reparse") || msg.contains("refused"),
+            "error must mention reparse/refused: {err}"
+        );
+
+        let err2 = aegis_common::win32::open_verified_private_file(&link)
+            .expect_err("open_verified_private_file must refuse symlink");
+        let msg2 = err2.to_string().to_ascii_lowercase();
+        assert!(
+            msg2.contains("reparse") || msg2.contains("refused"),
+            "error must mention reparse/refused: {err2}"
+        );
+
+        // Broken symlink must NOT be treated as missing/default state.
+        let broken = dir.join("broken-link.json");
+        symlink_file(dir.join("missing-target.json"), &broken)
+            .expect("create broken symlink (must not skip)");
+        let broken_target = broken.clone();
+        // Point load_persisted_crash_state at the broken symlink path by placing
+        // it at the expected crash-state name in a separate private dir.
+        let dir2 = create_private_test_dir("broken-symlink");
+        let crash_path = crash_state_path(&dir2);
+        symlink_file(dir2.join("missing-target.json"), &crash_path)
+            .expect("create broken crash-state symlink (must not skip)");
+        let res = load_persisted_crash_state(&dir2, &CrashLoopPolicy::default(), 1);
+        assert!(
+            res.is_err(),
+            "broken symlink crash-state must fail closed, not default: {res:?}"
+        );
+        let _ = broken_target;
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn f6_open_verified_private_file_refuses_multiple_hard_links() {
+        let dir = create_private_test_dir("hardlink");
+        let target = dir.join("service_state.json");
+        std::fs::write(
+            &target,
+            br#"{"unclean_starts":1,"last_start_ms":1,"safe_mode":false}"#,
+        )
+        .expect("write real state file");
+        aegis_common::win32::apply_private_dacl(&target, Some(&dir))
+            .expect("apply_private_dacl on file must succeed");
+        let link = dir.join("hardlink.json");
+        std::fs::hard_link(&target, &link).expect("create hard link (must not skip)");
+
+        let err = aegis_common::win32::open_verified_private_file(&target)
+            .expect_err("hard-linked file must be refused");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("hard link"),
+            "error must mention hard link: {err}"
+        );
+
+        let err2 = super::read_verified_private_file(&target, &dir, 1024 * 1024)
+            .expect_err("read must refuse hard-linked file");
+        let msg2 = err2.to_string().to_ascii_lowercase();
+        assert!(
+            msg2.contains("hard link"),
+            "error must mention hard link: {err2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn f6_open_verified_private_file_refuses_untrusted_acl() {
+        let dir = create_private_test_dir("acl");
+        let target = dir.join("service_state.json");
+        std::fs::write(
+            &target,
+            br#"{"unclean_starts":1,"last_start_ms":1,"safe_mode":false}"#,
+        )
+        .expect("write real state file");
+        // Make the file private first so we start from a known state, then widen it.
+        aegis_common::win32::apply_private_dacl(&target, Some(&dir))
+            .expect("apply_private_dacl on file must succeed");
+
+        let icacls = aegis_common::win32::icacls_path().expect("resolve icacls");
+        let status = std::process::Command::new(&icacls)
+            .arg(&target)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:R")
+            .status()
+            .expect("run icacls grant");
+        assert!(
+            status.success(),
+            "icacls grant must succeed (must not skip)"
+        );
+
+        let err = aegis_common::win32::open_verified_private_file(&target)
+            .expect_err("untrusted ACL must be refused");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "expected PermissionDenied, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn f6_open_verified_private_file_blocks_concurrent_replace_and_reads_original() {
+        use std::io::Read;
+        let dir = create_private_test_dir("share");
+        let target = dir.join("service_state.json");
+        std::fs::write(&target, b"ORIGINAL").expect("write original");
+        aegis_common::win32::apply_private_dacl(&target, Some(&dir))
+            .expect("apply_private_dacl on file must succeed");
+
+        let mut handle = aegis_common::win32::open_verified_private_file(&target)
+            .expect("open verified private file");
+
+        // Attempt to replace/move target while the verified read handle is held.
+        let replacement = dir.join("replacement.json");
+        std::fs::write(&replacement, b"REPLACED").expect("write replacement");
+        let rename_result = std::fs::rename(&replacement, &target);
+        assert!(
+            rename_result.is_err(),
+            "rename/replace must be denied while FILE_SHARE_READ-only handle is held"
+        );
+
+        // Attempt to open for write while the verified read handle is held.
+        let write_result = std::fs::OpenOptions::new().write(true).open(&target);
+        assert!(
+            write_result.is_err(),
+            "write open must be denied while FILE_SHARE_READ-only handle is held"
+        );
+
+        let mut buf = Vec::new();
+        handle
+            .read_to_end(&mut buf)
+            .expect("read from verified handle");
+        assert_eq!(buf, b"ORIGINAL", "handle must read original bytes");
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn f6_persist_and_load_crash_state_round_trip_no_leftover_temp() {
+        let dir = create_private_test_dir("roundtrip");
+        let policy = CrashLoopPolicy {
+            max_unclean_starts: 5,
+            window_ms: 60_000,
+        };
+        let mut st = CrashLoopState::default();
+        st.record_start(100, &policy);
+        persist_crash_state(&dir, &st).expect("persist must succeed on private dir");
+
+        let loaded = load_persisted_crash_state(&dir, &policy, 200)
+            .expect("load must succeed on private dir");
+        assert_eq!(loaded.unclean_starts, 2, "record_start must increment");
+        assert_eq!(loaded.last_start_ms, Some(200));
+        assert!(!loaded.safe_mode);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp leftovers must remain: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires admin/private-dir setup on Windows CI runner"]
+    fn f6_load_trusted_config_accepts_private_file_and_checks_case_insensitive_containment() {
+        let dir = create_private_test_dir("config-case");
+        let cfg_path = dir.join("config.json");
+        let mut cfg = aegis_common::Config::default();
+        cfg.data_dir = dir.clone();
+        let json = serde_json::to_vec(&cfg).expect("serialize config");
+        std::fs::write(&cfg_path, &json).expect("write config");
+        aegis_common::win32::apply_private_dacl(&cfg_path, Some(&dir))
+            .expect("apply_private_dacl on config must succeed");
+
+        // Exercise case-insensitive containment: use an uppercased config path
+        // (same file) while expected_data_dir matches cfg.data_dir exactly.
+        let upper = PathBuf::from(cfg_path.display().to_string().to_uppercase());
+        let config_path = if upper.exists() {
+            upper
+        } else {
+            cfg_path.clone()
+        };
+        let loaded = load_trusted_config(&config_path, &dir)
+            .expect("trusted config load must succeed on private dir");
+        assert_eq!(loaded.data_dir, dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
