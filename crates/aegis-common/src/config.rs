@@ -130,6 +130,10 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Enable the file watcher (on-access notification).
+    ///
+    /// Defaults to `false` (opt-in, experimental). Slice 2 scans untrusted
+    /// files in-process under `LocalSystem` without worker isolation;
+    /// reconsider the default only after Slice 3 worker isolation is reviewed.
     pub watcher_enabled: bool,
     /// Enable polling process monitoring.
     pub process_monitor_enabled: bool,
@@ -156,7 +160,7 @@ pub struct ServiceConfig {
 impl Default for ServiceConfig {
     fn default() -> Self {
         Self {
-            watcher_enabled: true,
+            watcher_enabled: false,
             process_monitor_enabled: true,
             process_poll_interval_ms: 10_000,
             watcher_debounce_ms: 1_500,
@@ -1128,5 +1132,13 @@ mod tests {
             ..valid_config()
         };
         assert_eq!(tiny.scan_workers(), 1);
+    }
+
+    #[test]
+    fn service_watcher_enabled_defaults_to_false_opt_in() {
+        assert!(!ServiceConfig::default().watcher_enabled);
+        assert!(!Config::default().service.watcher_enabled);
+        let from_empty_json: Config = serde_json::from_str("{}").expect("empty JSON config");
+        assert!(!from_empty_json.service.watcher_enabled);
     }
 }
