@@ -634,10 +634,6 @@ mod tests {
         );
 
         // Broken symlink must NOT be treated as missing/default state.
-        let broken = dir.join("broken-link.json");
-        symlink_file(dir.join("missing-target.json"), &broken)
-            .expect("create broken symlink (must not skip)");
-        let broken_target = broken.clone();
         // Point load_persisted_crash_state at the broken symlink path by placing
         // it at the expected crash-state name in a separate private dir.
         let dir2 = create_private_test_dir("broken-symlink");
@@ -649,7 +645,6 @@ mod tests {
             res.is_err(),
             "broken symlink crash-state must fail closed, not default: {res:?}"
         );
-        let _ = broken_target;
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -802,8 +797,10 @@ mod tests {
     fn f6_load_trusted_config_accepts_private_file_and_checks_case_insensitive_containment() {
         let dir = create_private_test_dir("config-case");
         let cfg_path = dir.join("config.json");
-        let mut cfg = aegis_common::Config::default();
-        cfg.data_dir = dir.clone();
+        let cfg = aegis_common::Config {
+            data_dir: dir.clone(),
+            ..Default::default()
+        };
         let json = serde_json::to_vec(&cfg).expect("serialize config");
         std::fs::write(&cfg_path, &json).expect("write config");
         aegis_common::win32::apply_private_dacl(&cfg_path, Some(&dir))
